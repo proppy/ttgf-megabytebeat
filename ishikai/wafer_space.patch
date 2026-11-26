@@ -1,5 +1,5 @@
 diff --git a/chip/cocotb/chip_top_tb.py b/chip/cocotb/chip_top_tb.py
-index af7c0fe..b6173b4 100644
+index af7c0fe..c9856ab 100644
 --- a/chip/cocotb/chip_top_tb.py
 +++ b/chip/cocotb/chip_top_tb.py
 @@ -2,18 +2,21 @@
@@ -121,18 +121,19 @@ index af7c0fe..b6173b4 100644
              if hasattr(dut, p):
                  getattr(dut, p).value = v
  
-@@ -72,8 +138,9 @@ async def init_chip(dut):
+@@ -72,8 +138,10 @@ async def init_chip(dut):
      dut.bb_clk_PAD.value = 0
      dut.bb_rst_n_PAD.value = 0
      dut.bb_ena_PAD.value = 0
 -    dut.bb_ui_PAD.value = 0
++    dut.bb_ui_bpm_PAD.value = 0
      dut.bb_uio_PAD.value = 0
 +    for ch in range(4):
 +        dut.bb_ua_PAD[ch].value = 0
  
      await Timer(500, unit="ns")
      dut.rst_n_PAD.value = 1
-@@ -104,9 +171,14 @@ async def spi_transfer(dut, tx_word: int) -> int:
+@@ -104,9 +172,14 @@ async def spi_transfer(dut, tx_word: int) -> int:
  
  @cocotb.test()
  async def test_gnss_spi_and_megabytebeat(dut):
@@ -148,7 +149,7 @@ index af7c0fe..b6173b4 100644
      # ------------------------------------------------------------ 1. GNSS SPI test
      # First frame reads back reset default {ID=5'b10101, ctl=19'h08000} = 0xA88000
      w1 = 0x05A3C5  # ctl = 19'h5A3C5
-@@ -121,21 +193,27 @@ async def test_gnss_spi_and_megabytebeat(dut):
+@@ -121,21 +194,27 @@ async def test_gnss_spi_and_megabytebeat(dut):
      cocotb.log.info(f"GNSS SPI PASS: reset=0x{rd0:06X}, frame1=0x{rd1:06X}")
  
      # ------------------------------------------------------------ 2. megabytebeat bb_ena=0 test
@@ -187,7 +188,7 @@ index af7c0fe..b6173b4 100644
      # Enable on falling edge so first posedge sees clean ena=1, rst_n=1
      await FallingEdge(dut.bb_clk_PAD)
      dut.bb_rst_n_PAD.value = 0
-@@ -143,43 +221,75 @@ async def test_gnss_spi_and_megabytebeat(dut):
+@@ -143,43 +222,75 @@ async def test_gnss_spi_and_megabytebeat(dut):
      await ClockCycles(dut.bb_clk_PAD, 4)
      await FallingEdge(dut.bb_clk_PAD)
      dut.bb_rst_n_PAD.value = 1
@@ -286,7 +287,7 @@ index af7c0fe..b6173b4 100644
      includes = [proj_path / "../src/"]
  
      defines[f"PDK_{pdk.replace('-', '_')}"] = True
-@@ -188,18 +298,33 @@ def chip_top_runner():
+@@ -188,18 +299,33 @@ def chip_top_runner():
      defines[f"SRAM_{sram}"] = True
  
      if gl:
@@ -323,7 +324,7 @@ index af7c0fe..b6173b4 100644
              proj_path / "../macros/megabytebeat/src/megabytebeat_macro.sv",
          ]
  
-@@ -214,7 +339,9 @@ def chip_top_runner():
+@@ -214,7 +340,9 @@ def chip_top_runner():
          proj_path / "../ip/gf180mcu_ws_ip__project_id/vh/gf180mcu_ws_ip__project_id.v",
      ]
  
@@ -335,7 +336,7 @@ index af7c0fe..b6173b4 100644
      runner.build(
          sources=sources,
 diff --git a/chip/librelane/chip_top.sdc b/chip/librelane/chip_top.sdc
-index 8c2b8bd..0b690f7 100644
+index 8c2b8bd..75fe54e 100644
 --- a/chip/librelane/chip_top.sdc
 +++ b/chip/librelane/chip_top.sdc
 @@ -62,18 +62,22 @@ set clk_core_input_ports [get_ports {
@@ -354,7 +355,7 @@ index 8c2b8bd..0b690f7 100644
  
 -    set bb_in_ports [get_ports {bb_rst_n_PAD bb_ena_PAD bb_ui_PAD[*] bb_uio_PAD[*]}]
 -    set bb_out_ports [get_ports {bb_uo_PAD[*]}]
-+    set bb_in_ports [get_ports {bb_rst_n_PAD bb_ena_PAD bb_uio_PAD[*]}]
++    set bb_in_ports [get_ports {bb_rst_n_PAD bb_ena_PAD bb_ui_bpm_PAD bb_uio_PAD[*]}]
      set_input_delay -min 5.0 -clock [get_clocks bb_clk] $bb_in_ports
 -    set_input_delay -max 97.6 -clock [get_clocks bb_clk] $bb_in_ports
 -    set_output_delay 97.6 -clock [get_clocks bb_clk] $bb_out_ports
@@ -369,7 +370,7 @@ index 8c2b8bd..0b690f7 100644
      set_clock_uncertainty $::env(CLOCK_UNCERTAINTY_CONSTRAINT) [get_clocks bb_clk]
      set_clock_transition $::env(CLOCK_TRANSITION_CONSTRAINT) [get_clocks bb_clk]
 diff --git a/chip/librelane/pad_cfg.tcl b/chip/librelane/pad_cfg.tcl
-index 466913e..eec1415 100644
+index 466913e..1e80cb2 100644
 --- a/chip/librelane/pad_cfg.tcl
 +++ b/chip/librelane/pad_cfg.tcl
 @@ -195,7 +195,7 @@ if { [set afe [$block findInst afe_rf_pad]] != "NULL" } {
@@ -397,7 +398,7 @@ index 466913e..eec1415 100644
 -    set ref_w0 [$block findInst {bb_ui_pads\[1\].pad}]
 -    set ref_w1 [$block findInst {bb_ui_pads\[2\].pad}]
 -    set ref_w2 [$block findInst {bb_ui_pads\[4\].pad}]
-+    set ref_w0 [$block findInst {nc_bb\[6\].pad}]
++    set ref_w0 [$block findInst {nc_bb\[5\].pad}]
 +    set ref_w1 [$block findInst {bb_ua_pads\[0\].pad}]
 +    set ref_w2 [$block findInst {bb_ua_pads\[2\].pad}]
      set loc_w0 [round_um_nm [expr double([[$ref_w0 getBBox] yMax]) / $units + 13.0]]
@@ -541,7 +542,7 @@ index 8a5e59c..de0cc6f 100644
  
  if __name__ == "__main__":
 diff --git a/chip/librelane/slots/slot_0p5x1.yaml b/chip/librelane/slots/slot_0p5x1.yaml
-index 70b99f4..34baaf6 100644
+index 70b99f4..e229af4 100644
 --- a/chip/librelane/slots/slot_0p5x1.yaml
 +++ b/chip/librelane/slots/slot_0p5x1.yaml
 @@ -1,5 +1,5 @@
@@ -601,7 +602,7 @@ index 70b99f4..34baaf6 100644
  
  # West (south -> north, 26 pads):
 -#   0..12:  VDD_BB domain (BB_UI[0..7], nc_bb[0..2], DVSS, DVDD_BB)
-+#   0..12:  VDD_BB domain (nc_bb[5..6], BB_UA[0..3] ADC0..3, nc_bb[7..11], DVSS, DVDD_BB)
++#   0..12:  VDD_BB domain (BB_UI_BPM, nc_bb[5], BB_UA[0..3] ADC0..3, nc_bb[6..10], DVSS, DVDD_BB)
  #   [brk_vdd_w = fill10_noVDD placed in gap between pad 12 and pad 13]
  #   13..25: GNSS VDD domain (SCLK, RST_N, SDI, CS_N, SDO, nc[7..10], DVSS, DVDD, nc[11..12])
  PAD_WEST: [
@@ -616,22 +617,22 @@ index 70b99f4..34baaf6 100644
 -    "nc_bb\\[0\\].pad",
 -    "nc_bb\\[1\\].pad",
 -    "nc_bb\\[2\\].pad",
++    bb_ui_bpm_pad,
 +    "nc_bb\\[5\\].pad",
-+    "nc_bb\\[6\\].pad",
 +    "bb_ua_pads\\[0\\].pad",
 +    "bb_ua_pads\\[1\\].pad",
 +    "bb_ua_pads\\[2\\].pad",
 +    "bb_ua_pads\\[3\\].pad",
++    "nc_bb\\[6\\].pad",
 +    "nc_bb\\[7\\].pad",
 +    "nc_bb\\[8\\].pad",
 +    "nc_bb\\[9\\].pad",
 +    "nc_bb\\[10\\].pad",
-+    "nc_bb\\[11\\].pad",
  
      "dvss_bb_pads\\[2\\].pad",
      "dvdd_bb_pads\\[2\\].pad",
 diff --git a/chip/src/chip_core.sv b/chip/src/chip_core.sv
-index fbddeef..bf81405 100644
+index fbddeef..2dfbc9c 100644
 --- a/chip/src/chip_core.sv
 +++ b/chip/src/chip_core.sv
 @@ -5,9 +5,11 @@
@@ -660,39 +661,37 @@ index fbddeef..bf81405 100644
      )(
      `ifdef USE_POWER_PINS
      inout  wire VDD,
-@@ -55,13 +61,10 @@ module chip_core #(
+@@ -55,11 +61,10 @@ module chip_core #(
      input  wire       bb_clk,
      input  wire       bb_rst_n,
      input  wire       bb_ena,
 -    input  wire [7:0] bb_ui_in,
 -    input  wire [7:0] bb_uio_in,
 -    output wire [4:0] bb_uo_out,
++    input  wire       bb_ui_bpm,
 +    input  wire [5:0] bb_uio_in,
 +    inout  wire [NUM_BB_ANALOG_PADS-1:0] bb_ua,
      output wire       bb_vdd_hi_s,
 -    output wire       bb_vdd_hi_e,
      output wire       bb_vss_lo_s,
--    output wire       bb_vss_lo_w,
+     output wire       bb_vss_lo_w,
      output wire       bb_vss_lo_e
- `endif
- );
-@@ -163,13 +166,10 @@ module chip_core #(
+@@ -163,11 +168,10 @@ module chip_core #(
          .clk         (bb_clk),
          .rst_n       (bb_rst_n),
          .ena         (bb_ena),
 -        .ui_in       (bb_ui_in),
++        .ui_bpm      (bb_ui_bpm),
          .uio_in      (bb_uio_in),
 -        .uo_pwm      (bb_uo_out),
 +        .ua          (bb_ua),
          .vdd_bb_hi_s (bb_vdd_hi_s),
 -        .vdd_bb_hi_e (bb_vdd_hi_e),
          .vss_lo_s    (bb_vss_lo_s),
--        .vss_lo_w    (bb_vss_lo_w),
+         .vss_lo_w    (bb_vss_lo_w),
          .vss_lo_e    (bb_vss_lo_e)
-     );
- `endif
 diff --git a/chip/src/chip_top.sv b/chip/src/chip_top.sv
-index 4360994..69681cf 100644
+index 4360994..0876ad4 100644
 --- a/chip/src/chip_top.sv
 +++ b/chip/src/chip_top.sv
 @@ -39,7 +39,10 @@ module chip_top #(
@@ -715,7 +714,7 @@ index 4360994..69681cf 100644
      inout  wire DVDD_BB,    // megabytebeat padring supply (shorted to VDD_BB in gf180mcu_fd_io)
      `endif
      `endif
-@@ -77,14 +80,16 @@ module chip_top #(
+@@ -77,14 +80,17 @@ module chip_top #(
      inout  wire [NUM_NC_PADS-1:0] nc_PAD
  `ifdef HAS_MEGABYTEBEAT
      ,
@@ -726,6 +725,7 @@ index 4360994..69681cf 100644
 -    inout  wire [7:0]  bb_ui_PAD,     // megabytebeat param {b[3:0], a[3:0]} (VDD_BB domain)
 -    inout  wire [7:0]  bb_uio_PAD,    // megabytebeat param {d[3:0], c[3:0]} (VDD_BB domain)
 -    inout  wire [4:0]  bb_uo_PAD,     // megabytebeat PWM audio {trk7, trk3, trk2, trk1, trk0} (VDD_BB)
++    inout  wire        bb_ui_bpm_PAD, // megabytebeat BPM / tap-tempo sync (VDD_BB domain)
 +    inout  wire [5:0]  bb_uio_PAD,    // megabytebeat DAC track select {dac1[2:0], dac0[2:0]}
 +    inout  wire [NUM_BB_ANALOG_PADS-1:0] bb_ua_PAD  // megabytebeat 4x ADC in + 2x DAC out
 +`ifdef HAS_NC_BB_PADS
@@ -736,7 +736,7 @@ index 4360994..69681cf 100644
  );
  
      wire clk_PAD2CORE;
-@@ -109,14 +114,9 @@ module chip_top #(
+@@ -109,12 +115,9 @@ module chip_top #(
      wire        bb_clk_PAD2CORE;
      wire        bb_rst_n_PAD2CORE;
      wire        bb_ena_PAD2CORE;
@@ -744,15 +744,14 @@ index 4360994..69681cf 100644
 -    wire [7:0]  bb_uio_PAD2CORE;
 -    wire [4:0]  bb_uo_CORE2PAD;
 -    wire [4:0]  bb_uo_PAD2CORE_unused;
++    wire        bb_ui_bpm_PAD2CORE;
 +    wire [5:0]  bb_uio_PAD2CORE;
      wire        bb_vdd_hi_s;
 -    wire        bb_vdd_hi_e;
      wire        bb_vss_lo_s;
--    wire        bb_vss_lo_w;
+     wire        bb_vss_lo_w;
      wire        bb_vss_lo_e;
- `endif
- 
-@@ -139,7 +139,9 @@ module chip_top #(
+@@ -139,7 +142,9 @@ module chip_top #(
              `ifdef USE_POWER_PINS
              .DVDD   (DVDD),
              .DVSS   (DVSS),
@@ -762,7 +761,7 @@ index 4360994..69681cf 100644
              .VSS    (VSS)
              `endif
          );
-@@ -150,8 +152,10 @@ module chip_top #(
+@@ -150,8 +155,10 @@ module chip_top #(
              `ifdef USE_POWER_PINS
              .DVDD   (DVDD),
              .DVSS   (DVSS),
@@ -775,7 +774,7 @@ index 4360994..69681cf 100644
              `endif
          );
      end
-@@ -161,7 +165,9 @@ module chip_top #(
+@@ -161,7 +168,9 @@ module chip_top #(
              `ifdef USE_POWER_PINS
              .DVDD   (DVDD),
              .DVSS   (DVSS),
@@ -785,7 +784,7 @@ index 4360994..69681cf 100644
              .VSS    (VSS)
              `endif
          );
-@@ -172,8 +178,10 @@ module chip_top #(
+@@ -172,8 +181,10 @@ module chip_top #(
              `ifdef USE_POWER_PINS
              .DVDD   (DVDD),
              .DVSS   (DVSS),
@@ -798,7 +797,7 @@ index 4360994..69681cf 100644
              `endif
          );
      end
-@@ -188,7 +196,9 @@ module chip_top #(
+@@ -188,7 +199,9 @@ module chip_top #(
              `ifdef USE_POWER_PINS
              .DVDD   (DVDD_BB),
              .DVSS   (DVSS),
@@ -808,7 +807,7 @@ index 4360994..69681cf 100644
              .VSS    (VSS)
              `endif
          );
-@@ -199,8 +209,10 @@ module chip_top #(
+@@ -199,8 +212,10 @@ module chip_top #(
              `ifdef USE_POWER_PINS
              .DVDD   (DVDD_BB),
              .DVSS   (DVSS),
@@ -821,9 +820,21 @@ index 4360994..69681cf 100644
              `endif
          );
      end
-@@ -382,19 +394,7 @@ module chip_top #(
+@@ -381,20 +396,19 @@ module chip_top #(
+         .PD   (bb_vdd_hi_s)
      );
  
++    (* keep *)
++    `gf180mcu_xxx_io__in_s bb_ui_bpm_pad (
++        `ifdef USE_POWER_PINS
++        .DVDD (DVDD_BB), .DVSS (DVSS), .VDD (VDD_BB), .VSS (VSS),
++        `endif
++        .Y    (bb_ui_bpm_PAD2CORE),
++        .PAD  (bb_ui_bpm_PAD),
++        .PU   (bb_vss_lo_w),
++        .PD   (bb_vss_lo_w)
++    );
++
      generate
 -    for (genvar i=0; i<8; i++) begin : bb_ui_pads
 -        (* keep *)
@@ -842,7 +853,7 @@ index 4360994..69681cf 100644
          (* keep *)
          `gf180mcu_xxx_io__in_s pad (
              `ifdef USE_POWER_PINS
-@@ -406,25 +406,19 @@ module chip_top #(
+@@ -406,25 +420,19 @@ module chip_top #(
              .PD   (bb_vss_lo_e)
          );
      end
@@ -876,7 +887,7 @@ index 4360994..69681cf 100644
      for (genvar i=0; i<NUM_NC_BB_PADS; i++) begin : nc_bb
          (* keep *)
          `gf180mcu_xxx_io__asig_5p0 pad (
-@@ -437,6 +431,7 @@ module chip_top #(
+@@ -437,6 +445,7 @@ module chip_top #(
              .ASIG5V (nc_bb_PAD[i])
          );
      end
@@ -884,7 +895,7 @@ index 4360994..69681cf 100644
      endgenerate
  `endif
  
-@@ -491,6 +486,10 @@ module chip_top #(
+@@ -491,6 +500,10 @@ module chip_top #(
          .NUM_INPUT_PADS  (NUM_INPUT_PADS),
          .NUM_BIDIR_PADS  (NUM_BIDIR_PADS),
          .NUM_ANALOG_PADS (NUM_ANALOG_PADS)
@@ -895,36 +906,36 @@ index 4360994..69681cf 100644
      ) i_chip_core (
          `ifdef USE_POWER_PINS
          .VDD        (VDD),
-@@ -528,13 +527,10 @@ module chip_top #(
+@@ -528,11 +541,10 @@ module chip_top #(
          .bb_clk       (bb_clk_PAD2CORE),
          .bb_rst_n     (bb_rst_n_PAD2CORE),
          .bb_ena       (bb_ena_PAD2CORE),
 -        .bb_ui_in     (bb_ui_PAD2CORE),
++        .bb_ui_bpm    (bb_ui_bpm_PAD2CORE),
          .bb_uio_in    (bb_uio_PAD2CORE),
 -        .bb_uo_out    (bb_uo_CORE2PAD),
 +        .bb_ua        (bb_ua_PAD),
          .bb_vdd_hi_s  (bb_vdd_hi_s),
 -        .bb_vdd_hi_e  (bb_vdd_hi_e),
          .bb_vss_lo_s  (bb_vss_lo_s),
--        .bb_vss_lo_w  (bb_vss_lo_w),
+         .bb_vss_lo_w  (bb_vss_lo_w),
          .bb_vss_lo_e  (bb_vss_lo_e)
- `endif
-     );
 diff --git a/chip/src/slot_defines.svh b/chip/src/slot_defines.svh
-index f512ba8..fbcdcbe 100644
+index f512ba8..74dfd4a 100644
 --- a/chip/src/slot_defines.svh
 +++ b/chip/src/slot_defines.svh
-@@ -23,6 +23,9 @@
+@@ -23,6 +23,10 @@
  //   * megabytebeat: VDD_BB / DVDD_BB (3 pads) + shared VSS / DVSS, separated from
  //                   GNSS digital VDD via fill10_noVDD (east & west) and fed into
  //                   megabytebeat_macro via 6x fill10_supplyVDD
-+//   * Mixed-signal 4x 4-bit ramp ADC + 2x 8-bit R-2R DAC stage (32.768 kHz native tick):
++//   * Mixed-signal 4x 4-bit ramp ADC + 2x 8-bit R-2R DAC + BPM sync stage (32.768 kHz):
 +//     6x asig_5p0 analog pads (bb_ua_PAD[3:0] = ADC CV in, bb_ua_PAD[5:4] = DAC audio out),
-+//     6x DAC track-select inputs (bb_uio_PAD[5:0]), and 12x VDD_BB NC pads (nc_bb_PAD[11:0]).
++//     1x BPM sync input (bb_ui_bpm_PAD), 6x DAC track-select inputs (bb_uio_PAD[5:0]),
++//     and 11x VDD_BB NC pads (nc_bb_PAD[10:0]).
  `define HAS_MEGABYTEBEAT
  
  // Power/ground pads for I/O + core (gf180mcu_fd_io shorts DVDD=VDD, DVSS=VSS)
-@@ -39,9 +42,13 @@
+@@ -39,9 +43,13 @@
  `define NUM_BIDIR_PADS 6
  `define NUM_ANALOG_PADS 3
  
@@ -932,7 +943,7 @@ index f512ba8..fbcdcbe 100644
 +// megabytebeat analog (4x ADC + 2x DAC) and unused VDD_BB pads
 +`define NUM_BB_ANALOG_PADS 6
 +`define HAS_NC_BB_PADS
-+`define NUM_NC_BB_PADS 12
++`define NUM_NC_BB_PADS 11
 +
 +// Unused pad positions in GNSS VDD ring (asig_5p0, kept for fixed 73-pad 0p5x1 bonding frame)
  `define NUM_NC_PADS 13
