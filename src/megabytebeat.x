@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Unified Mixed-Signal Multi-Track Bytebeat Synthesizer Proc.
-// Composes 4x 4-bit ramp ADCs (`adc_ramp::AdcRamp::step` via #[extern_verilog]),
+// Composes 4x 4-bit ramp ADCs (`adc_ramp::AdcState::step` via #[extern_verilog]),
 // 5 canonical bytebeat formulas from `src/bytebeat.x` (single shared `t: u32` counter
 // enabling XLS cross-track CSE), and 2x 8-bit poly R-2R DACs (`dac::r2r_dac_bank<u32:2>`
 // via #[extern_verilog]) with combinational `en` standby power-gating.
@@ -14,12 +14,12 @@ import bytebeat;
 import dac;
 
 pub struct State {
-    // Flopped ramp-ADC state (`step`, `done`, and per-channel crossing latches `vals`):
+    // Flopped ramp-ADC state (`count`, `done`, and per-channel crossing latches `vals`):
     // each 4-bit conversion sweeps 16 ticks, and registering comparator results isolates
     // raw analog `sc_adc_ramp_1ch_4b` transitions from the bytebeat/DAC combinational
     // paths under `--flop_outputs=false`.
     adc: adc_ramp::AdcState,
-    // Last completed 16-step ADC sweep, latched atomically on `step == 15` so mid-sweep
+    // Last completed 16-step ADC sweep, latched atomically on `count == 15` so mid-sweep
     // updates to `adc.vals` never tear parameters across channels.
     params: u16,
     t: u32,
@@ -64,7 +64,7 @@ impl MegaBytebeat {
             pcm_s,
             dac_s,
             state: State {
-                adc: adc_ramp::ADC_INIT_STATE,
+                adc: adc_ramp::AdcState::new(),
                 params: u16:0x0a2a,  // a=0xa, b=0x2, c=0xa, d=0x0
                 t: u32:0,
                 pcm: u8[5]:[0, ...],
@@ -79,10 +79,10 @@ impl MegaBytebeat {
         let (tok_d, dac_sel) = recv(join(), self.dac_sel_r);
         let tok = join(tok_e, tok_a, tok_d);
 
-        let (next_adc, _, adc_vld, adc_params) = adc_ramp::AdcRamp::step(state.adc, en, adc_in);
+        let (next_adc, _, adc_vld, adc_params) = state.adc.step(en, adc_in);
         let params = if adc_vld { adc_params } else { state.params };
         // Advance sample every 4 ticks (/64 * 4 = /256, aligned with 256-clock PWM frames).
-        let sample_tick = (state.adc.step & u4:3) == u4:3;
+        let sample_tick = (state.adc.count & u4:3) == u4:3;
         let next_pcm = if sample_tick { Self::samples(state.t, params) } else { state.pcm };
         let next_t = if sample_tick { state.t + u32:1 } else { state.t };
 

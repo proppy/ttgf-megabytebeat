@@ -41,25 +41,6 @@ jobs:
       - name: Verify native tool versions match LibreLane
         run: uv run python src/tools.py
 
-      - name: Verify 4-bit Ramp ADC DSLX & SystemVerilog FFI codegen (adc_ramp.x)
-        uses: ./.github/actions/xls-action
-        with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
-          dslx-path: src/adc_ramp.x
-          dslx-top: AdcRamp
-          ir-path: /tmp/adc_ramp.ir
-          opt-ir-path: /tmp/adc_ramp.opt.ir
-          verilog-path: /tmp/adc_ramp.sv
-          verilog-module-name: adc_ramp
-          verilog-reset-signal-name: reset
-          use-system-verilog: true
-          clock-period-ps: 30517500
-          delay-model: gf180mcu_3v3
-          area-model: gf180mcu_3v3
-          ffi-fallback-delay-ps: 500
-          artifact-name: xls-generated-adc-ramp
-
       - name: Verify R-2R ladder, 8-bit DAC & 4-bit Ramp ADC (DRC, LVS, Magic PEX, PVT ngspice, render)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
@@ -85,6 +66,13 @@ jobs:
           area-model: gf180mcu_3v3
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat
+
+      - name: Run DSLX unit tests (adc_ramp.x, dac.x, bytebeat.x)
+        run: |
+          XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
+          for f in src/adc_ramp.x src/dac.x src/bytebeat.x; do
+            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
+          done
 
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
