@@ -41,12 +41,12 @@ jobs:
       - name: Verify native tool versions match LibreLane
         run: uv run python src/tools.py
 
-      - name: Verify R-2R ladder & 8-bit DAC (DRC, LVS, Magic PEX, 256-code PVT ngspice, render)
+      - name: Verify R-2R ladder, 8-bit DAC & 4-bit Ramp ADC (DRC, LVS, Magic PEX, PVT ngspice, render)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
-          uv run python src/dac.py --width 4 --l-1r 6.0 --l-2r 5.42 --sum-res --out-dir gen/r2r4
           uv run python src/dac.py
+          uv run python src/adc.py
 
       - name: Generate SystemVerilog for megabytebeat
         uses: ./.github/actions/xls-action
@@ -54,7 +54,7 @@ jobs:
           xls-repo: proppy/xls
           xls-version: v0.0.0-11264-g628b096fe
           dslx-path: src/megabytebeat.x
-          dslx-top: megabytebeat
+          dslx-top: MegaBytebeat
           ir-path: src/megabytebeat.ir
           opt-ir-path: src/megabytebeat.opt.ir
           verilog-path: src/megabytebeat.sv
@@ -66,6 +66,13 @@ jobs:
           area-model: gf180mcu_3v3
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat
+
+      - name: Run DSLX unit tests (adc_ramp.x, dac.x, bytebeat.x)
+        run: |
+          XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
+          for f in src/adc_ramp.x src/dac.x src/bytebeat.x; do
+            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
+          done
 
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
