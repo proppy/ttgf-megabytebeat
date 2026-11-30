@@ -113,7 +113,7 @@ fn megabytebeat_samples_test() {
 }
 
 #[test]
-proc MegaBytebeatTest {
+proc MegaBytebeatAdcSweepTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     adc_in_s: chan<u4[4]> out,
@@ -122,7 +122,7 @@ proc MegaBytebeatTest {
     dac_r: chan<u1[2]> in,
 }
 
-impl MegaBytebeatTest {
+impl MegaBytebeatAdcSweepTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
@@ -134,8 +134,8 @@ impl MegaBytebeatTest {
     }
 
     fn next(self) {
-        // Sweep 1 (16 ticks): knobs [5, 1, 3, 0] -> 0x0315 on tick 15; DAC0=track 2, DAC1=track 1.
-        let (tok, t_cnt, held_pcm) =
+        // 16-tick ADC sweep latches knobs [5, 1, 3, 0] -> 0x0315 on tick 15; DAC0=track 2, DAC1=track 1.
+        let (tok, _, held_pcm) =
             for (i, (tok, t_cnt, held_pcm)): (u32, (token, u32, u8[5])) in u32:0..u32:16 {
                 let tok = send(tok, self.en_s, true);
                 let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 0]);
@@ -152,20 +152,107 @@ impl MegaBytebeatTest {
                 }
             }((join(), u32:0, u8[5]:[0, ...]));
 
-        // Tick 16 observes the latched 0x0315 sweep result; out-of-range selectors [7, 6]
-        // fall back to [track 0, track 1]; standby en=false clamps both DACs to 0.
+        // Tick 16 observes the latched 0x0315 sweep result from tick 15.
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[7, 6]);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[2, 1]);
         let (tok, got_pcm) = recv(tok, self.pcm_r);
         let (tok, got_dac) = recv(tok, self.dac_r);
         assert_eq(got_pcm, held_pcm);
         assert_eq(got_pcm, MegaBytebeat::samples(u32:3, u16:0x0315));
-        assert_eq(got_dac, u1[2]:[held_pcm[0][7+:u1], held_pcm[1][7+:u1]]);
+        assert_eq(got_dac, u1[2]:[held_pcm[2][7+:u1], held_pcm[1][7+:u1]]);
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+proc MegaBytebeatDacSelectorFallbackTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    dac_sel_s: chan<u3[2]> out,
+    pcm_r: chan<u8[5]> in,
+    dac_r: chan<u1[2]> in,
+}
+
+impl MegaBytebeatDacSelectorFallbackTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
+        let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
+        let (dac_s, dac_r) = chan<u1[2]>("dac");
+        MegaBytebeat::new(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s).spawn();
+        Self { terminator, en_s, adc_in_s, dac_sel_s, pcm_r, dac_r }
+    }
+
+    fn next(self) {
+        // Advance 16 ticks so State.pcm holds non-zero samples from the latched 0x0315 sweep.
+        let tok = for (_, tok): (u32, token) in u32:0..u32:16 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 0]);
+            let tok = send(tok, self.dac_sel_s, u3[2]:[0, 1]);
+            let (tok, _) = recv(tok, self.pcm_r);
+            let (tok, _) = recv(tok, self.dac_r);
+            tok
+        }(join());
+
+        // Out-of-range selectors [7, 6] fall back to [track 0, track 1].
+        let exp_pcm = MegaBytebeat::samples(u32:3, u16:0x0315);
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 0]);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[7, 6]);
+        let (tok, got_pcm) = recv(tok, self.pcm_r);
+        let (tok, got_dac) = recv(tok, self.dac_r);
+        assert_eq(got_pcm, exp_pcm);
+        assert_eq(got_dac, u1[2]:[exp_pcm[0][7+:u1], exp_pcm[1][7+:u1]]);
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+proc MegaBytebeatStandbyGatingTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    dac_sel_s: chan<u3[2]> out,
+    pcm_r: chan<u8[5]> in,
+    dac_r: chan<u1[2]> in,
+}
+
+impl MegaBytebeatStandbyGatingTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
+        let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
+        let (dac_s, dac_r) = chan<u1[2]>("dac");
+        MegaBytebeat::new(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s).spawn();
+        Self { terminator, en_s, adc_in_s, dac_sel_s, pcm_r, dac_r }
+    }
+
+    fn next(self) {
+        // Advance 12 ticks (to t=2 with init params 0x0a2a) so untitleddroid (track 2) has MSB=1.
+        let tok = for (_, tok): (u32, token) in u32:0..u32:12 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
+            let tok = send(tok, self.dac_sel_s, u3[2]:[2, 2]);
+            let (tok, _) = recv(tok, self.pcm_r);
+            let (tok, _) = recv(tok, self.dac_r);
+            tok
+        }(join());
+
+        // Active en=true outputs track 2's MSB=1 on both DACs; en=false clamps both to 0.
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[2, 2]);
+        let (tok, _) = recv(tok, self.pcm_r);
+        let (tok, got_dac_on) = recv(tok, self.dac_r);
+        assert_eq(got_dac_on, u1[2]:[1, 1]);
 
         let tok = send(tok, self.en_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[2, 1]);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[2, 2]);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, got_dac_off) = recv(tok, self.dac_r);
         assert_eq(got_dac_off, u1[2]:[0, 0]);
