@@ -21,7 +21,7 @@ if { [info exists ::env(MAX_CAPACITANCE_CONSTRAINT)] } {
 }
 
 set clocks [get_clocks clk]
-set dig_inputs [get_ports {ui_bpm uio_in[*] ena rst_n}]
+set dig_inputs [get_ports {ui_in[*] ena rst_n}]
 set dig_outputs [get_ports {vdd_bb_hi_s vss_lo_s vss_lo_w vss_lo_e}]
 set ana_ports [get_ports {ua[*]}]
 

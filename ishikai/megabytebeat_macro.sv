@@ -28,8 +28,7 @@ module megabytebeat_macro (
     input  wire       clk,
     input  wire       rst_n,
     input  wire       ena,
-    input  wire       ui_bpm,
-    input  wire [5:0] uio_in,
+    input  wire [6:0] ui_in,      // [0]=bpm_in, [3:1]=dac0_sel, [6:4]=dac1_sel
     inout  wire [5:0] ua,
     output wire       vdd_bb_hi_s,
     output wire       vss_lo_s,
@@ -90,22 +89,22 @@ module megabytebeat_macro (
     wire rst       = !eff_rst_n;
     wire analog_en = eff_rst_n;
 
-    // 2-FF synchronizer for external BPM / tap-tempo clock input (ui_bpm) into 32.768 kHz gclk
+    // 2-FF synchronizer for external BPM / tap-tempo clock input (ui_in[0]) into 32.768 kHz gclk
     reg bpm_ff0, bpm_ff1;
     always @(posedge gclk) begin
         if (rst) begin
             bpm_ff0 <= 1'b0;
             bpm_ff1 <= 1'b0;
         end else begin
-            bpm_ff0 <= ui_bpm;
+            bpm_ff0 <= ui_in[0];
             bpm_ff1 <= bpm_ff0;
         end
     end
 
     // Fused XLS core runs 1:1 on 32.768 kHz gclk:
     //   - 16-step ramp ADC sweep -> 32.768 kHz / 16 = 2.048 kHz CV update rate
-    //   - Bresenham BPM sync (default /4 = 8.192 kHz audio, locks to external ui_bpm)
-    //   - 2x 8-bit poly R-2R DACs on ua[5:4] selected by uio_in[2:0] / uio_in[5:3]
+    //   - Bresenham BPM sync (default /4 = 8.192 kHz audio, locks to external ui_in[0])
+    //   - 2x 8-bit poly R-2R DACs on ua[5:4] selected by ui_in[3:1] / ui_in[6:4]
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};
     wire [39:0] pcm_bus;
     wire        pcm_vld;
@@ -127,7 +126,7 @@ module megabytebeat_macro (
         ._adc_in_r     (adc_in_packed),
         ._adc_in_r_vld (1'b1),
         ._adc_in_r_rdy (adc_rdy),
-        ._dac_sel_r    (uio_in),
+        ._dac_sel_r    (ui_in[6:1]),
         ._dac_sel_r_vld(1'b1),
         ._dac_sel_r_rdy(dac_sel_rdy),
         ._pcm_s        (pcm_bus),
