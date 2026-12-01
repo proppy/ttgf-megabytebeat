@@ -27,6 +27,7 @@ import tarfile
 from types import SimpleNamespace
 from typing import Any
 import urllib.request
+import zipfile
 
 import cocotb
 from cocotb.clock import Clock
@@ -35,6 +36,7 @@ import yaml
 
 import analog
 import gf180
+import tools
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -43,9 +45,12 @@ ISHIKAI_DIR = REPO_ROOT / "ishikai"
 
 XLS_REPO = "proppy/xls"
 XLS_VERSION = "v0.0.0-11264-g628b096fe"
+_VLT_VER = tools.NATIVE_MIN_TOOL_VERSIONS["verilator"]
+VERILATOR_VERSION = f"v{_VLT_VER}"
+MIN_VERILATOR_VERSION = tuple(int(x) for x in _VLT_VER.split("."))
 RSZ_DONT_TOUCH_RX = (
     r".*(u_tiel|u_tieh|u_term|u_buf|u_inv|u_cmp|u_r2r"
-    r"|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|cmp_raw|dac_out|adc_in|^ua\[).*"
+    r"|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|cmp_raw|dac_out|dac_bus|adc_in|^ua\[).*"
 )
 
 # Shared GF180MCU 7T 5V0 analog macro & placement constants
@@ -660,25 +665,34 @@ async def test_megabytebeat_chip_core(dut) -> None:
     from analog_model import R2RAdcModel, R2RDacModel
 
     adc_model = R2RAdcModel(dut, drive_handle=dut.adc_in, expected_channels=4, vdd=5.0)
-    dac_model = R2RDacModel(dut, expected_channels=5, vdd=5.0)
+    dac_model = R2RDacModel(dut, expected_channels=None, vdd=5.0)
+    tracks = dac_model.channels
+    assert tracks in (2, 5), f"Unexpected DAC channel count: {tracks}"
 
-    cocotb.start_soon(Clock(dut.clk, 100, unit="ns").start())
+    for pwr in ("VPWR", "VDD"):
+        if hasattr(dut, pwr):
+            getattr(dut, pwr).value = 1
+    for gnd in ("VGND", "VSS"):
+        if hasattr(dut, gnd):
+            getattr(dut, gnd).value = 0
+
+    cocotb.start_soon(Clock(dut.clk, 2000, unit="ns").start())
     dut.rst_n.value = 0
     dut.bpm_in.value = 0
     dut.adc_in.value = 0
     for _ in range(4):
         await RisingEdge(dut.clk)
 
-    # Reset standby power-gating: all 4 ADC ladders and 5 DAC ladders clamped to 0 V.
+    # Reset standby power-gating: all 4 ADC ladders and all DAC ladders clamped to 0 V.
     assert adc_model.ladder_codes() == [0] * 4
-    assert dac_model.codes() == [0] * 5
+    assert dac_model.codes() == [0] * tracks
 
     # Drive 4 analog CV voltages (a=5, b=1, c=3, d=0) via event-driven R2RAdcModel.
     adc_model.set_codes([5, 1, 3, 0])
     adc_model.start()
     dut.rst_n.value = 1
 
-    # Verify exact 5-track 8-bit DAC codes across 2 sweeps (32 clocks = 8 samples at 120 BPM).
+    # Verify exact 8-bit DAC codes across 2 sweeps (32 clocks = 8 samples at 120 BPM).
     # First 3 samples (t=0..2) use init params 0x0a2a; tick 15 latches [5,1,3,0] for t>=3.
     # Each sample latches into State.pcm on the rising edge of ticks 3,7,11,15,19,23,27,31.
     t_idx = 0
@@ -686,7 +700,7 @@ async def test_megabytebeat_chip_core(dut) -> None:
         await RisingEdge(dut.clk)
         if cyc >= 4 and (cyc - 4) % 4 == 0 and t_idx < 8:
             params = (5, 1, 3, 0) if t_idx >= 3 else (10, 2, 10, 0)
-            exp = _eval_tracks_py(t_idx, *params)
+            exp = _eval_tracks_py(t_idx, *params)[:tracks]
             got = dac_model.codes()
             assert got == exp, f"t={t_idx} DAC mismatch: got {got}, expected {exp}"
             t_idx += 1
@@ -694,7 +708,7 @@ async def test_megabytebeat_chip_core(dut) -> None:
 
     # Run extended closed-loop sweep with live CV change + BPM pulse and check full 8-bit activity.
     adc_model.set_codes([10, 2, 10, 0])
-    unique_codes = [set() for _ in range(5)]
+    unique_codes = [set() for _ in range(tracks)]
     for cyc in range(600):
         dut.bpm_in.value = 1 if cyc in (100, 1200) else 0
         await RisingEdge(dut.clk)
@@ -702,7 +716,7 @@ async def test_megabytebeat_chip_core(dut) -> None:
             unique_codes[ch].add(code)
 
     adc_model.stop()
-    dut._log.info(f"5x 8-bit DAC unique codes seen: {[len(s) for s in unique_codes]}")
+    dut._log.info(f"{tracks}x 8-bit DAC unique codes seen: {[len(s) for s in unique_codes]}")
     assert all(len(s) >= 4 for s in unique_codes), f"Low DAC activity: {unique_codes}"
 
 
@@ -730,6 +744,59 @@ def find_or_fetch_xls_bin_dir() -> Path:
     return cache_dir
 
 
+def _parse_verilator_version(bin_path: str | Path) -> tuple[int, int] | None:
+    try:
+        out = subprocess.check_output([str(bin_path), "--version"], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    m = re.search(r"Verilator\s+(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def ensure_modern_verilator() -> Path:
+    """Ensure Verilator >= 5.054 is on PATH/VERILATOR_ROOT (auto-caching prebuilt zip if needed)."""
+    existing = shutil.which("verilator")
+    if existing:
+        ver = _parse_verilator_version(existing)
+        if ver is not None and ver >= MIN_VERILATOR_VERSION:
+            return Path(existing).resolve().parent
+
+    cache_dir = Path.home() / ".cache/verilator" / VERILATOR_VERSION
+    vlt_bin = cache_dir / "bin/verilator"
+    if not vlt_bin.exists():
+        asset = (
+            "verilator-macos-15.zip" if sys.platform == "darwin" else "verilator-ubuntu-24.04.zip"
+        )
+        url = (
+            f"https://github.com/veryl-lang/verilator-package/releases/download/"
+            f"{VERILATOR_VERSION}/{asset}"
+        )
+        print(f"[verilator] Fetching Verilator {VERILATOR_VERSION} ({asset}) -> {cache_dir} ...")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(url) as resp:
+            data = resp.read()
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for info in zf.infolist():
+                target = Path(zf.extract(info, cache_dir))
+                mode = info.external_attr >> 16
+                if mode:
+                    target.chmod(mode)
+    vlt_mk = cache_dir / "include/verilated.mk"
+    if vlt_mk.exists():
+        mk_txt = vlt_mk.read_text()
+        if shutil.which("mold") is None:
+            mk_txt = mk_txt.replace("-fuse-ld=mold", "")
+        if shutil.which("ccache") is None:
+            mk_txt = re.sub(r"(?m)^OBJCACHE\s*\?=.*ccache.*$", "OBJCACHE ?=", mk_txt)
+        vlt_mk.write_text(mk_txt)
+
+    os.environ["VERILATOR_ROOT"] = str(cache_dir)
+    bin_dir = str(cache_dir / "bin")
+    if bin_dir not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    return cache_dir / "bin"
+
+
 def compile_xls_core(
     dslx_path: Path,
     top: str,
@@ -738,7 +805,7 @@ def compile_xls_core(
     check: bool = True,
     delay_model: str = "gf180mcu_5v0",
 ) -> Path:
-    """Compile fused DSLX proc (with #[extern_verilog] ADC/DAC FFI) -> Verilog via XLS CLI."""
+    """Compile fused DSLX proc (with #[extern_verilog] ADC/DAC FFI) -> SystemVerilog via XLS CLI."""
     out_dir.mkdir(parents=True, exist_ok=True)
     xls_bin = find_or_fetch_xls_bin_dir()
     stdlib_dir = xls_bin / "xls/dslx/stdlib"
@@ -758,7 +825,7 @@ def compile_xls_core(
 
     ir_path = out_dir / f"{module_name}.ir"
     opt_ir_path = out_dir / f"{module_name}.opt.ir"
-    v_path = out_dir / f"{module_name}.v"
+    sv_path = out_dir / f"{module_name}.sv"
 
     ir_path.write_text(
         subprocess.run(
@@ -787,16 +854,16 @@ def compile_xls_core(
             text=True,
         ).stdout
     )
-    v_path.write_text(
+    sv_path.write_text(
         subprocess.run(
             [
                 str(xls_bin / "codegen_main"),
                 f"--delay_model={delay_model}",
-                "--clock_period_ps=488281",
+                "--clock_period_ps=476837",
                 "--ffi_fallback_delay_ps=500",
                 f"--module_name={module_name}",
                 "--reset=reset",
-                "--use_system_verilog=false",
+                "--use_system_verilog=true",
                 str(opt_ir_path),
             ],
             check=True,
@@ -804,7 +871,7 @@ def compile_xls_core(
             text=True,
         ).stdout
     )
-    return v_path
+    return sv_path
 
 
 def _rel_dir_ref(path: Path, base_dir: Path) -> str:
@@ -868,11 +935,20 @@ def run_rtl_and_gl_sim(
     core_v: Path,
     tracks: int,
     gl_netlist: Path | None = None,
+    sim_tool: str | None = None,
 ) -> None:
-    """Run in-file @cocotb.test() via cocotb_tools.runner (Icarus Verilog) on RTL and GL."""
-    from cocotb_tools.runner import get_runner
+    """Run in-file @cocotb.test() via cocotb_tools.runner (default: Verilator) on RTL and GL."""
+    from cocotb_tools.runner import VerilatorControlFile, get_runner
+
+    sim_name = (sim_tool or os.environ.get("SIM") or "verilator").lower()
+    is_verilator = sim_name == "verilator"
+    if is_verilator:
+        ensure_modern_verilator()
+    vlt_cfg = [VerilatorControlFile(TEST_DIR / "verilator.vlt")] if is_verilator else []
+    vlt_args = ["--no-public-flat-rw", "--no-timing"] if is_verilator else []
 
     rtl_sources = [
+        *vlt_cfg,
         chip_core_v,
         core_v,
         adc_col.wrapper_verilog,
@@ -880,30 +956,41 @@ def run_rtl_and_gl_sim(
         adc_col.macro_verilog,
         dac_col.macro_verilog,
     ]
-    runner = get_runner("icarus")
+    rtl_build_dir = out_dir / "sim_build_rtl"
+    runner = get_runner(sim_name)
     runner.build(
         sources=rtl_sources,
         hdl_toplevel="megabytebeat_chip_core",
         parameters={"TRACKS": tracks},
         defines={"SIM": 1},
+        build_args=vlt_args,
         timescale=("1ns", "1ps"),
-        build_dir=out_dir / "sim_build_rtl",
+        build_dir=rtl_build_dir,
         always=True,
     )
     res_xml = runner.test(
         hdl_toplevel="megabytebeat_chip_core",
         test_module="chip",
-        build_dir=out_dir / "sim_build_rtl",
+        build_dir=rtl_build_dir,
         test_dir=SRC_DIR,
+        results_xml=rtl_build_dir / "results.xml",
+        extra_env={"R2R_SPICE": str(dac_col.pex_spice.resolve()), "SIM": sim_name},
     )
     assert "<failure" not in Path(res_xml).read_text(), "RTL cocotb test failed!"
 
     if gl_netlist is not None and gl_netlist.exists():
         sc_v = gf180.SC_DIR / "verilog/gf180mcu_fd_sc_mcu7t5v0.v"
         prim_v = gf180.SC_DIR / "verilog/primitives.v"
-        runner_gl = get_runner("icarus")
+        gl_defines: dict[str, int | str] = {"SIM": 1, "FUNCTIONAL": 1}
+        if not is_verilator:
+            gl_defines["UNIT_DELAY"] = "#1"
+        if gl_netlist.name.endswith(".pnl.v"):
+            gl_defines["USE_POWER_PINS"] = 1
+        gl_build_dir = out_dir / "sim_build_gl"
+        runner_gl = get_runner(sim_name)
         runner_gl.build(
             sources=[
+                *vlt_cfg,
                 gl_netlist,
                 adc_col.macro_verilog,
                 dac_col.macro_verilog,
@@ -911,16 +998,26 @@ def run_rtl_and_gl_sim(
                 sc_v,
             ],
             hdl_toplevel="megabytebeat_chip_core",
-            defines={"SIM": 1, "FUNCTIONAL": 1, "UNIT_DELAY": "#1"},
+            defines=gl_defines,
+            build_args=vlt_args,
             timescale=("1ns", "1ps"),
-            build_dir=out_dir / "sim_build_gl",
+            build_dir=gl_build_dir,
             always=True,
         )
+        gl_env = {
+            "R2R_SPICE": str(dac_col.pex_spice.resolve()),
+            "GATES": "yes",
+            "SIM": sim_name,
+        }
+        if (out_dir / "final/spef").is_dir():
+            gl_env["SPEF_FILE"] = str((out_dir / "final/spef").resolve())
         res_gl_xml = runner_gl.test(
             hdl_toplevel="megabytebeat_chip_core",
             test_module="chip",
-            build_dir=out_dir / "sim_build_gl",
+            build_dir=gl_build_dir,
             test_dir=SRC_DIR,
+            results_xml=gl_build_dir / "results.xml",
+            extra_env=gl_env,
         )
         assert "<failure" not in Path(res_gl_xml).read_text(), "GL cocotb test failed!"
 
@@ -954,9 +1051,13 @@ def run_stock_librelane(
         path: {"location": [round(180.0 + t * 56.0, 2), 298.8], "orientation": "N"}
         for t, path in enumerate(dac_paths)
     }
+    sdc_ref = _rel_dir_ref(SRC_DIR / "megabytebeat_chip_core.sdc", out_dir)
     cfg = {
         "DESIGN_NAME": "megabytebeat_chip_core",
+        "USE_SLANG": True,
         "VERILOG_FILES": v_files,
+        "PNR_SDC_FILE": sdc_ref,
+        "SIGNOFF_SDC_FILE": sdc_ref,
         "MACROS": {
             adc_col.cell_name: {
                 "gds": [_rel_dir_ref(adc_col.gds, out_dir)],
@@ -975,8 +1076,10 @@ def run_stock_librelane(
                 "instances": dac_insts,
             },
         },
-        "FP_MACRO_HORIZONTAL_HALO": 4.0,
-        "FP_MACRO_VERTICAL_HALO": 4.0,
+        "FP_MACRO_HORIZONTAL_HALO": FP_MACRO_HORIZONTAL_HALO,
+        "FP_MACRO_VERTICAL_HALO": FP_MACRO_VERTICAL_HALO,
+        "IGNORE_DISCONNECTED_MODULES": [DAC_CELL_NAME, ADC_CELL_NAME],
+        "EXTRA_EXCLUDED_CELLS": list(DLY_EXCLUDED_CELLS),
         "CLOCK_PORT": "clk",
         "CLOCK_PERIOD": 30517.5,
         "FP_SIZING": "absolute",
@@ -1029,6 +1132,7 @@ def build_waferspace_chip(
     dac_bits: int = 8,
     out_dir: Path = REPO_ROOT / "gen",
     sim: bool = False,
+    sim_tool: str | None = None,
     cosim: bool = False,
     spef_path: Path | None = None,
     run_ll: bool = False,
@@ -1097,8 +1201,18 @@ def build_waferspace_chip(
         )
         spef_dir = out_dir / "final/spef"
         if spef_dir.is_dir():
+            in_nets = [f"adc_in[{ch}]" for ch in range(adc_channels)]
+            out_nets = [f"dac_out[{ch}]" for ch in range(tracks)]
             for spef in sorted(spef_dir.rglob("*.spef")):
-                spef_res = dac.check_dac_parasitics(spef, channels=tracks)
+                adc_spef_res = adc.check_adc_parasitics(
+                    spef, channels=adc_channels, in_nets=in_nets
+                )
+                assert adc_spef_res.ok, "; ".join(adc_spef_res.violations)
+                print(
+                    f"  [ADC SPEF check | {spef.name}] OK: "
+                    f"{adc.format_parasitics_summary(adc_spef_res.channels)}"
+                )
+                spef_res = dac.check_dac_parasitics(spef, channels=tracks, out_nets=out_nets)
                 assert spef_res.ok, "; ".join(spef_res.violations)
                 print(
                     f"  [SPEF check | {spef.name}] OK: "
@@ -1106,9 +1220,19 @@ def build_waferspace_chip(
                 )
 
     if sim:
-        run_rtl_and_gl_sim(out_dir, chip_core_v, adc_col, dac_col, core_v, tracks, gl_netlist=gl_nl)
+        run_rtl_and_gl_sim(
+            out_dir,
+            chip_core_v,
+            adc_col,
+            dac_col,
+            core_v,
+            tracks,
+            gl_netlist=gl_nl,
+            sim_tool=sim_tool,
+        )
 
     if cosim:
+        ensure_modern_verilator()
         from cosim import run_eurorack_cosim
 
         run_eurorack_cosim(gen_dir=out_dir, tracks=tracks, spef_path=spef_path)
@@ -1173,7 +1297,13 @@ def main() -> None:
     ap.add_argument(
         "--sim",
         action="store_true",
-        help="Run waferspace Verilog RTL simulation (and GL simulation if netlist built)",
+        help="Run waferspace SystemVerilog RTL simulation (and GL simulation if netlist built)",
+    )
+    ap.add_argument(
+        "--sim-tool",
+        choices=("verilator", "icarus"),
+        default=None,
+        help="cocotb HDL simulator for waferspace target (default: $SIM or verilator)",
     )
     ap.add_argument(
         "--cosim",
@@ -1202,6 +1332,7 @@ def main() -> None:
             dac_bits=args.dac_bits,
             out_dir=args.out_dir,
             sim=args.sim,
+            sim_tool=args.sim_tool,
             cosim=args.cosim,
             spef_path=args.spef,
             run_ll=args.librelane,

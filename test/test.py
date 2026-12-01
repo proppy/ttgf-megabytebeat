@@ -1,11 +1,12 @@
 # Copyright 2025-2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end cocotb verification for mixed-signal `tt_um_proppy_megabytebeat`.
+"""End-to-end cocotb verification for TTGF26c mixed-signal `tt_um_proppy_megabytebeat`.
 
 Uses the Python bytebeat reference models (`FORMULAS`), `analog_model.R2RAdcModel` /
 `analog_model.R2RDacModel`, and live `libngspice0` `AdcAmsBridge` / `DacAmsBridge` /
 `MixedSignalAmsBridge` (`cocotbext-ams`) to verify the full analog-in -> 4x4b ramp ADC ->
-5-track bytebeat -> 5x PWM & 2x 8-bit R-2R DAC datapath bit-for-bit on RTL and Gate-Level.
+Bresenham BPM sync -> 5-track bytebeat -> 5x PWM & 2x 8-bit R-2R DAC datapath bit-for-bit
+on RTL and Gate-Level.
 """
 
 import array
@@ -36,10 +37,10 @@ if str(SRC_DIR) not in sys.path:
 
 import analog  # noqa: E402
 
-SAMPLE_RATE = 8000
+SAMPLE_RATE = 8192
 PWM_PERIOD = 256
 FREQ = SAMPLE_RATE * PWM_PERIOD
-PERIOD_PS = 488280  # ~2.048 MHz (= 64 * 32 kHz core tick = 256 * 8 kHz PWM)
+PERIOD_PS = 476838  # ~2.097152 MHz (= 64 * 32.768 kHz core tick = 256 * 8.192 kHz PWM)
 PWM_PINS = (0, 1, 2, 3, 7)
 ADC_IN_NETS = ("ua[0]", "ua[1]", "ua[2]", "ua[3]")
 DAC_OUT_NETS = ("ua[4]", "ua[5]")
@@ -225,8 +226,8 @@ async def init_dut(dut, dac0_sel: int = 0, dac1_sel: int = 1, vdd: float = 3.3):
     cocotb.start_soon(clock.start())
     dut.ena.value = 1
     dut.rst_n.value = 0
-    dut.ui_in.value = 0
-    dut.uio_in.value = ((dac1_sel & 0x7) << 3) | (dac0_sel & 0x7)
+    dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
+    dut.uio_in.value = 0
     dut.ua_in.value = 0
     await ClockCycles(dut.clk, 4)
     return adc, dac
@@ -381,12 +382,12 @@ async def test_end_to_end_mixed_signal(dut):
             if frame_idx == 4:
                 mid_cv = [0, 0, 0, 0]
                 dac0_sel, dac1_sel = 0, 4  # the42melody on DAC0, sierpinskiharmony on DAC1
-                dut.uio_in.value = ((dac1_sel & 0x7) << 3) | (dac0_sel & 0x7)
+                dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
             elif frame_idx == 8:
                 mid_cv = [15, 15, 15, 15]
             elif frame_idx == 12:
                 dac0_sel, dac1_sel = 2, 1  # untitleddroid (255) on DAC0, fractaltrees on DAC1
-                dut.uio_in.value = ((dac1_sel & 0x7) << 3) | (dac0_sel & 0x7)
+                dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
 
             pwm_frame, dac_mid, ua_mid, v_spice_mid = await _run_frame(mid_cv=mid_cv)
             if frame_idx == 0:
@@ -887,6 +888,7 @@ async def test_wav(dut):
 async def test_bpm_tap_tempo_lock(dut):
     """Verify ui_in[0] BPM pulse stretching, glitch rejection, and 120 -> 480 BPM lock on DACs."""
     dac0_sel, dac1_sel = 1, 2  # fractaltrees & untitleddroid
+    sel_bits = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
     adc, dac = await init_dut(dut, dac0_sel=dac0_sel, dac1_sel=dac1_sel)
     adc.set_codes([5, 1, 3, 0])
     adc.start()
@@ -915,9 +917,9 @@ async def test_bpm_tap_tempo_lock(dut):
         for tick in range(total_ticks):
             pulse = tick in pulse_ticks
             if pulse:
-                dut.ui_in.value = 1
+                dut.ui_in.value = sel_bits | 1
                 await ClockCycles(dut.clk, 4)
-                dut.ui_in.value = 0
+                dut.ui_in.value = sel_bits
                 await ClockCycles(dut.clk, 28)
             else:
                 await ClockCycles(dut.clk, 32)
