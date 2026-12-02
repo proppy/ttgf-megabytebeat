@@ -8,13 +8,13 @@
 //       * 4x 4-bit resistive-summing ramp ADCs (`ua[3:0]`, instantiated inside XLS via #[extern_verilog])
 //       * 5-track 8-bit bytebeat synthesizer (advances every 4 ticks = /256 clocks)
 //       * 2x 8-bit poly R-2R DACs (`ua[5:4]`, instantiated inside XLS via #[extern_verilog],
-//         selected by `uio_in[2:0]` and `uio_in[5:3]`)
+//         selected by `ui_in[3:1]` and `ui_in[6:4]`)
 //   - 5x 8-bit PWM audio outputs on `uo_out[{7,3,2,1,0}]`
 //   - Combinational zero-standby power-gating (`rst || !ena`) clamps all 4 ADC and 2 DAC ladders to 0 V.
 module tt_um_proppy_megabytebeat (
-    input  wire [7:0] ui_in,    // [0]=reserved(bpm_in), [7:1]=unused
+    input  wire [7:0] ui_in,    // [0]=reserved(bpm_in), [3:1]=dac0_sel, [6:4]=dac1_sel, [7]=unused
     output wire [7:0] uo_out,   // [0..3,7]=5x PWM audio, [6:4]=0
-    input  wire [7:0] uio_in,   // [2:0]=dac0_sel, [5:3]=dac1_sel, [7:6]=unused
+    input  wire [7:0] uio_in,   // unused
     output wire [7:0] uio_out,  // 0
     output wire [7:0] uio_oe,   // 0 (all inputs)
     /* verilator lint_off UNUSEDSIGNAL */
@@ -50,7 +50,7 @@ module tt_um_proppy_megabytebeat (
         ._adc_in_r(adc_in_packed),
         ._adc_in_r_vld(tick_en),
         ._adc_in_r_rdy(),
-        ._dac_sel_r(uio_in[5:0]),
+        ._dac_sel_r(ui_in[6:1]),
         ._dac_sel_r_vld(tick_en),
         ._dac_sel_r_rdy(),
         ._pcm_s(pcm_bus),
@@ -72,7 +72,7 @@ module tt_um_proppy_megabytebeat (
     assign uio_out = 8'h00;
     assign uio_oe  = 8'h00;
 
-    wire _unused = &{ui_in, uio_in[7:6], 1'b0};
+    wire _unused = &{ui_in[7], ui_in[0], uio_in, 1'b0};
 endmodule
 
 `default_nettype wire
