@@ -36,10 +36,10 @@ if str(SRC_DIR) not in sys.path:
 
 import analog  # noqa: E402
 
-SAMPLE_RATE = 8000
+SAMPLE_RATE = 8192
 PWM_PERIOD = 256
 FREQ = SAMPLE_RATE * PWM_PERIOD
-PERIOD_PS = 488280  # ~2.048 MHz (= 64 * 32 kHz core tick = 256 * 8 kHz PWM)
+PERIOD_PS = 476838  # ~2.097152 MHz (= 64 * 32.768 kHz core tick = 256 * 8.192 kHz PWM)
 PWM_PINS = (0, 1, 2, 3, 7)
 ADC_IN_NETS = ("ua[0]", "ua[1]", "ua[2]", "ua[3]")
 DAC_OUT_NETS = ("ua[4]", "ua[5]")

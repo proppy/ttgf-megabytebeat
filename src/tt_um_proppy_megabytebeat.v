@@ -23,13 +23,13 @@ module tt_um_proppy_megabytebeat (
     /* verilator lint_on UNDRIVEN */
     /* verilator lint_on UNUSEDSIGNAL */
     input  wire       ena,      // high when project is selected; 0 clamps analog ladders to 0 V
-    input  wire       clk,      // clock (= 256 * sample_rate = 64 * core_tick)
+    input  wire       clk,      // 2.097152 MHz (= 64 * 32.768 kHz core tick = 256 * 8.192 kHz PWM)
     input  wire       rst_n     // active-low synchronous reset
 );
     wire rst       = !rst_n;
     wire analog_en = rst_n && ena;
 
-    // /64 tick divider: drives ADC ramp and core tick (aligned with /256 PWM frames)
+    // /64 tick divider: 2.097152 MHz -> 32.768 kHz core tick (aligned with /256 PWM frames)
     reg [5:0] div64;
     always @(posedge clk) begin
         if (rst) div64 <= 6'h00;

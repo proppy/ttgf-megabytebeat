@@ -42,7 +42,7 @@ Extended Play of some of the 2011's BYTEBEAT greatest hits on-a-chip:
 
 ## How it works
 
-The unified XLS core digitizes 4× analog CV inputs (`a = ua[0]`, `b = ua[1]`, `c = ua[2]`, `d = ua[3]`) via four on-chip **4-bit resistive-summing ramp ADCs** (`r2r_ladder_4bit_sum`, `16`-step ramp at `32 kHz` → `2 kHz` parameter refresh) and computes 5 concurrent 8-bit PCM bytebeat streams at `8 kHz` (`2.048 MHz / 256`):
+The unified XLS core digitizes 4× analog CV inputs (`a = ua[0]`, `b = ua[1]`, `c = ua[2]`, `d = ua[3]`) via four on-chip **4-bit resistive-summing ramp ADCs** (`r2r_ladder_4bit_sum`, `16`-step ramp at `32.768 kHz` → `2.048 kHz` parameter refresh) and computes 5 concurrent 8-bit PCM bytebeat streams at `8.192 kHz` (`2.097152 MHz / 256`):
 
 | Track (`uio` sel) | PWM Pin | Formula | Original Params |
 | ----------------- | ------- | ------- | --------------- |
@@ -53,7 +53,7 @@ The unified XLS core digitizes 4× analog CV inputs (`a = ua[0]`, `b = ua[1]`, `
 | `4` | `uo[7]` | `t*a&(t>>b)\|t*c&(t>>d)` | `a=0x5,b=0x7,c=0x3,d=0xa` |
 
 Outputs are available simultaneously as:
-- **Digital 8-bit PWM** on `uo[0..3]` and `uo[7]` (`256`-clock frames at `2.048 MHz`).
+- **Digital 8-bit PWM** on `uo[0..3]` and `uo[7]` (`256`-clock frames at `2.097152 MHz`).
 - **Dual analog outputs** on `ua[4]` (DAC0) and `ua[5]` (DAC1) via two on-chip **8-bit poly-resistor R-2R DACs** (`r2r_ladder_8bit`, `~20.7 kΩ` output impedance, `0..VDD` swing). Select any of the 5 tracks per DAC using `uio[2:0]` (`dac0_sel`, defaults to track `0` for `5..7`) and `uio[5:3]` (`dac1_sel`, defaults to track `1` for `5..7`).
 
 Samples are registered inside the XLS core for glitch-free updates at frame boundaries, and holding reset (`rst_n = 0`) or deselecting the project (`ena = 0`) combinationally clamps all 4 ADC ladders and both DAC ladders to `0 V` for near-zero standby leakage.
