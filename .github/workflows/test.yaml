@@ -67,10 +67,10 @@ jobs:
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat
 
-      - name: Run DSLX unit tests (adc_ramp.x, dac.x, bytebeat.x)
+      - name: Run DSLX unit tests (adc_ramp.x, bpm_sync.x, dac.x, bytebeat.x)
         run: |
           XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
-          for f in src/adc_ramp.x src/dac.x src/bytebeat.x; do
+          for f in src/adc_ramp.x src/bpm_sync.x src/dac.x src/bytebeat.x; do
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
 
