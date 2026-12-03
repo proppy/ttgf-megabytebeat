@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Timing constraints for ISHI-KAI 5.0 V VDD_BB `megabytebeat_macro`
-# (32.768 kHz, 1:1 ADC tick = 2.048 kHz CV refresh, /4 = 8.192 kHz DAC audio, 4x ADC + 2x DAC).
+# (8.000 MHz external clk, /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz ADC refresh,
+#  /4 = 8000.000 Hz exact DAC audio, 4x ADC + 2x DAC).
 # Excludes passive analog inout ports `ua[5:0]` from digital delay/load/driving-cell checks.
-# At 30,517.5 ns (32.768 kHz), single-cycle timing closes with >29,000 ns slack.
+# Keeps div250, ena_q, and u_icg strictly at 1-cycle (125 ns) while constraining u_megabytebeat
+# registers (clock-gated at 32.000 kHz) as a 250-cycle multicycle path (31.25 us).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
 
@@ -48,6 +50,27 @@ set_load $cap_load $dig_outputs
 # Analog pins ua[5:0] (4x passive ramp ADC sum_in + 2x passive R-2R DAC out) are non-timed.
 set_false_path -from $ana_ports
 set_false_path -to $ana_ports
+
+# u_megabytebeat registers update strictly once every 250 clk cycles (gclk = 32.000 kHz -> 31.25 us).
+# Keeping div250, ena_q, and u_icg out of u_megabytebeat_regs holds them strictly at 1-cycle (125 ns).
+set u_megabytebeat_regs {}
+foreach pin [all_registers -output_pins] {
+    set net [get_nets -quiet -of_objects $pin]
+    if { $net ne "" } {
+        set net_name [get_full_name [lindex $net 0]]
+        if { [string match "*u_megabytebeat.*" $net_name] || [string match "*pcm_bus*" $net_name] } {
+            set cell [lindex [get_cells -quiet -of_objects $pin] 0]
+            if { $cell ne "" && [lsearch -exact $u_megabytebeat_regs $cell] < 0 } {
+                lappend u_megabytebeat_regs $cell
+            }
+        }
+    }
+}
+if { [llength $u_megabytebeat_regs] > 0 } {
+    puts "\[INFO\] Applying 250-cycle multicycle path to [llength $u_megabytebeat_regs] u_megabytebeat state registers."
+    set_multicycle_path -setup 250 -from $u_megabytebeat_regs -to $u_megabytebeat_regs
+    set_multicycle_path -hold  249 -from $u_megabytebeat_regs -to $u_megabytebeat_regs
+}
 
 set_clock_uncertainty $::env(CLOCK_UNCERTAINTY_CONSTRAINT) $clocks
 set_clock_transition $::env(CLOCK_TRANSITION_CONSTRAINT) $clocks

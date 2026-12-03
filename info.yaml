@@ -5,7 +5,7 @@ project:
   discord:      "proppy"
   description:  "Mixed-signal bytebeat synth: 4x 4-bit ramp ADCs, 5-track XLS core, 2x 8-bit poly R-2R DACs, and 5x PWM."
   language:     "xls"
-  clock_hz:     2048000  # 8000 * 256
+  clock_hz:     8000000  # 8.000 MHz (= 250 * 32 kHz core tick = 1000 * 8 kHz audio; 31.25 kHz PWM)
   tiles: "2x2"
   analog_pins: 6
   uses_vapwr: false

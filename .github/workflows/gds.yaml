@@ -26,7 +26,7 @@ jobs:
           verilog-module-name: megabytebeat
           verilog-reset-signal-name: reset
           use-system-verilog: true
-          clock-period-ps: 488281
+          clock-period-ps: 31250000
           delay-model: gf180mcu_3v3
           area-model: gf180mcu_3v3
           ffi-fallback-delay-ps: 500
