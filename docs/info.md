@@ -61,12 +61,13 @@ Samples are registered inside the XLS core for glitch-free updates at frame boun
 ## How to test
 
 - **Analog CV inputs (`ua[0..3]`):** Drive `ua[0..3]` with `0..3.3 V` analog control voltages (e.g., potentiometers or buffered CV sources with low source impedance, `< 1 kΩ` recommended; the Tiny Tapeout analog mux adds `~300–500 Ω` in series with the `6.3 kΩ` summing resistor, shifting the bottom trip point down by ~0.5 LSB while remaining monotonic).
+- **BPM / tap-tempo sync (`ui[0]`):** Leave low for the default `8 kHz` (`120 BPM` at `2.097 MHz` / `117.2 BPM` at `2.048 MHz`) free-running rate, or drive `ui[0]` with external clock / tap-tempo pulses (clamped `>= 1024` core ticks) to lock the bytebeat sample rate via the Bresenham accumulator (`1024` samples per beat).
 - **Analog R-2R DACs (`ua[4..5]`):** Connect `ua[4]` and `ua[5]` through a high-impedance buffer, op-amp, or line-in (`>= 100 kΩ` input impedance; do not drive a low-impedance speaker directly from the `~20.7 kΩ` passive R-2R ladder). Use `ui[3:1]` and `ui[6:4]` to choose which tracks are routed to `ua[4]` and `ua[5]`.
 - **Digital PWM (`uo[0..3]`, `uo[7]`):** Connect a speaker or Tiny Tapeout Audio PMOD to the PWM pin you want to play.
 
 ## External hardware
 
 - 4× potentiometers (e.g. `1–5 kΩ` wired between `GND` and `3.3 V`, or buffered CV sources) on `ua[0..3]` for parameters `a..d`.
-- DIP switches or jumpers on `ui[6:1]` for `dac0_sel` / `dac1_sel`.
+- DIP switches or jumpers on `ui[6:1]` for `dac0_sel` / `dac1_sel`, and an optional tap-tempo button or clock sync pulse on `ui[0]` (`bpm_in`).
 - Op-amp buffer / audio amplifier / line-in for `ua[4..5]` analog outputs.
 - Speakers or [TinyTapeout Audio PMOD](https://github.com/MichaelBell/tt-audio-pmod) if you want to hear `uo[7]`.
