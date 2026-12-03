@@ -74,6 +74,11 @@ jobs:
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
 
+      - name: Verify closed-loop Eurorack mixed-signal co-simulation (ngspice d_cosim + Verilator + Magic PEX)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: uv run python src/cosim.py --gen-dir gen --core-rtl src/megabytebeat.sv --tracks 5 --cv-r-src 100
+
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
