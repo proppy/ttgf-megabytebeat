@@ -28,10 +28,12 @@ module megabytebeat_macro (
     input  wire       clk,
     input  wire       rst_n,
     input  wire       ena,
+    input  wire       ui_bpm,
     input  wire [5:0] uio_in,
     inout  wire [5:0] ua,
     output wire       vdd_bb_hi_s,
     output wire       vss_lo_s,
+    output wire       vss_lo_w,
     output wire       vss_lo_e
 );
 
@@ -56,12 +58,14 @@ module megabytebeat_macro (
         .Q   (gclk)
     );
 
-    wire tieh_s_raw, tiel_s_raw, tiel_e_raw;
+    wire tieh_s_raw, tiel_s_raw, tiel_w_raw, tiel_e_raw;
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__tieh  u_tieh_s (.Z(tieh_s_raw));
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufh_s (.I(tieh_s_raw), .Z(vdd_bb_hi_s));
 
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__tiel  u_tiel_s (.ZN(tiel_s_raw));
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufl_s (.I(tiel_s_raw), .Z(vss_lo_s));
+    (* keep *) gf180mcu_fd_sc_mcu7t5v0__tiel  u_tiel_w (.ZN(tiel_w_raw));
+    (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufl_w (.I(tiel_w_raw), .Z(vss_lo_w));
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__tiel  u_tiel_e (.ZN(tiel_e_raw));
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufl_e (.I(tiel_e_raw), .Z(vss_lo_e));
     /* verilator lint_on PINMISSING */
@@ -78,6 +82,7 @@ module megabytebeat_macro (
 
     assign vdd_bb_hi_s = 1'b1;
     assign vss_lo_s    = 1'b0;
+    assign vss_lo_w    = 1'b0;
     assign vss_lo_e    = 1'b0;
 `endif
 
@@ -85,15 +90,28 @@ module megabytebeat_macro (
     wire rst       = !eff_rst_n;
     wire analog_en = eff_rst_n;
 
+    // 2-FF synchronizer for external BPM / tap-tempo clock input (ui_bpm) into 32.768 kHz gclk
+    reg bpm_ff0, bpm_ff1;
+    always @(posedge gclk) begin
+        if (rst) begin
+            bpm_ff0 <= 1'b0;
+            bpm_ff1 <= 1'b0;
+        end else begin
+            bpm_ff0 <= ui_bpm;
+            bpm_ff1 <= bpm_ff0;
+        end
+    end
+
     // Fused XLS core runs 1:1 on 32.768 kHz gclk:
     //   - 16-step ramp ADC sweep -> 32.768 kHz / 16 = 2.048 kHz CV update rate
-    //   - 5-track bytebeat synth advances every 4 ticks -> 32.768 kHz / 4 = 8.192 kHz audio
+    //   - Bresenham BPM sync (default /4 = 8.192 kHz audio, locks to external ui_bpm)
     //   - 2x 8-bit poly R-2R DACs on ua[5:4] selected by uio_in[2:0] / uio_in[5:3]
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};
     wire [39:0] pcm_bus;
     wire        pcm_vld;
     wire        dac_vld;
     wire        en_rdy;
+    wire        bpm_rdy;
     wire        adc_rdy;
     wire        dac_sel_rdy;
 
@@ -103,6 +121,9 @@ module megabytebeat_macro (
         ._en_r         (analog_en),
         ._en_r_vld     (1'b1),
         ._en_r_rdy     (en_rdy),
+        ._bpm_r        (bpm_ff1),
+        ._bpm_r_vld    (1'b1),
+        ._bpm_r_rdy    (bpm_rdy),
         ._adc_in_r     (adc_in_packed),
         ._adc_in_r_vld (1'b1),
         ._adc_in_r_rdy (adc_rdy),
@@ -117,7 +138,7 @@ module megabytebeat_macro (
         ._dac_s_rdy    (1'b1)
     );
 
-    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, 1'b0};
+    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, bpm_rdy, adc_rdy, dac_sel_rdy, 1'b0};
 
 endmodule
 
