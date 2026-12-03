@@ -225,8 +225,8 @@ async def init_dut(dut, dac0_sel: int = 0, dac1_sel: int = 1, vdd: float = 3.3):
     cocotb.start_soon(clock.start())
     dut.ena.value = 1
     dut.rst_n.value = 0
-    dut.ui_in.value = 0
-    dut.uio_in.value = ((dac1_sel & 0x7) << 3) | (dac0_sel & 0x7)
+    dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
+    dut.uio_in.value = 0
     dut.ua_in.value = 0
     await ClockCycles(dut.clk, 4)
     return adc, dac
@@ -381,12 +381,12 @@ async def test_end_to_end_mixed_signal(dut):
             if frame_idx == 4:
                 mid_cv = [0, 0, 0, 0]
                 dac0_sel, dac1_sel = 0, 4  # the42melody on DAC0, sierpinskiharmony on DAC1
-                dut.uio_in.value = ((dac1_sel & 0x7) << 3) | (dac0_sel & 0x7)
+                dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
             elif frame_idx == 8:
                 mid_cv = [15, 15, 15, 15]
             elif frame_idx == 12:
                 dac0_sel, dac1_sel = 2, 1  # untitleddroid (255) on DAC0, fractaltrees on DAC1
-                dut.uio_in.value = ((dac1_sel & 0x7) << 3) | (dac0_sel & 0x7)
+                dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
 
             pwm_frame, dac_mid, ua_mid, v_spice_mid = await _run_frame(mid_cv=mid_cv)
             if frame_idx == 0:
