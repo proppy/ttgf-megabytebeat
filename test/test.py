@@ -424,7 +424,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
         max_standby_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
-            await Timer(25, unit="us")
+            await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (< 1 core tick = 250 clks)
             standby_v = dac_ams.voltages()
             max_standby_mv = max(abs(v) for v in standby_v) * 1e3
             assert max_standby_mv < 1.0, f"Standby V_spice={standby_v} exceeds 1 mV"
@@ -437,7 +437,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [(c >> 7) & 1 for c in active_codes]
         max_ena_recover_lsb = 0.0
         if mixed_ams is not None and dac_ams is not None:
-            await Timer(25, unit="us")
+            await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (still within same audio frame)
             lsb = dac_ams.vdd / 256.0
             for ch, (code, v_got) in enumerate(zip(active_codes, dac_ams.voltages(), strict=True)):
                 err_lsb = abs(v_got - code * lsb) / lsb
@@ -457,7 +457,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
         max_reset_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
-            await Timer(25, unit="us")
+            await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz
             reset_v = dac_ams.voltages()
             max_reset_mv = max(abs(v) for v in reset_v) * 1e3
             assert max_reset_mv < 1.0, f"Mid-stream rst_n=0 V_spice={reset_v} exceeds 1 mV"
