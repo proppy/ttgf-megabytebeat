@@ -881,3 +881,89 @@ async def test_wav(dut):
             f"AMS WAV check ({num_samples} samples = {num_samples / SAMPLE_RATE:.3f}s, SPICE DC LUT): "
             f"max|V_ams - V_ideal|={max_ams_err_lsb:.4f} LSB, rms={rms_err_lsb:.4f} LSB"
         )
+
+
+@cocotb.test()
+async def test_step_freeze_and_t_reset(dut):
+    """Verify ui_in[7] step_mode freeze, ui_in[0] +1 grain stepping, and uio_in[0] t_reset."""
+    dac0_sel, dac1_sel = 0, 1  # the42melody & fractaltrees
+    sel_bits = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
+    adc, dac = await init_dut(dut, dac0_sel=dac0_sel, dac1_sel=dac1_sel)
+    adc.set_codes([10, 2, 10, 0])  # original the42melody params (a=10, b=2, c=10, d=0)
+    adc.start()
+
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+
+    # Golden model matching AdcState + MegaBytebeat::advance_t
+    prev_step = False
+    t_val = 0
+    active_params = (10, 2, 10, 0)
+    held_pcm = [0] * 5
+
+    # Scenario timeline (in /64 core ticks; 1 audio sample = 4 core ticks):
+    #   ticks   0..19 : free-run (step_mode=0) -> sequential t=0..4
+    #   ticks  20..35 : step_mode=1, step_in=0 -> frozen on grain 0 while low byte keeps advancing
+    #   tick       24 : short 4-clock step_in pulse -> pulse stretcher advances grain 0 -> 1
+    #   ticks  28..35 : long 2-tick step_in HIGH (50% duty) -> advances grain 1 -> 2 only once
+    #   tick       36 : short 4-clock t_reset pulse on uio_in[0] -> resets t = 0
+    #   ticks  40..47 : hold t_reset HIGH -> holds t = 0 cleanly without resetting ADCs/DACs
+    total_ticks = 52
+    seen_grain_values: set[int] = set()
+
+    try:
+        for tick in range(total_ticks):
+            step_mode = tick >= 20
+            short_step = tick == 24
+            long_step = tick in (28, 29)
+            short_rst = tick == 36
+            hold_rst = 40 <= tick <= 47
+
+            step_in = short_step or long_step
+            t_rst = short_rst or hold_rst
+
+            mode_bit = 0x80 if step_mode else 0
+            dut.ui_in.value = mode_bit | sel_bits | (1 if step_in else 0)
+            dut.uio_in.value = 1 if t_rst else 0
+
+            if short_step or short_rst:
+                await ClockCycles(dut.clk, 4)
+                dut.ui_in.value = mode_bit | sel_bits | (1 if long_step else 0)
+                dut.uio_in.value = 1 if hold_rst else 0
+                await ClockCycles(dut.clk, 28)
+            else:
+                await ClockCycles(dut.clk, 32)
+
+            # Sample both 8-bit R-2R DACs mid-tick and assert bit-exact match
+            exp_dacs = [held_pcm[dac0_sel], held_pcm[dac1_sel]]
+            got_dacs = dac.codes()
+            assert got_dacs == exp_dacs, (
+                f"Step/reset DAC mismatch at tick={tick} t=0x{t_val:08x}: "
+                f"got {got_dacs}, expected {exp_dacs}"
+            )
+            seen_grain_values.add((t_val >> 8) & 0xFFFFFF)
+
+            await ClockCycles(dut.clk, 32)
+
+            # Advance golden state at tick_en (clock 63 of this tick)
+            adc_vld = (tick % 16) == 15
+            if adc_vld:
+                active_params = (10, 2, 10, 0)
+            sample_tick = (tick % 4) == 3
+            if sample_tick:
+                held_pcm = [FORMULAS[p](t_val, *active_params) for p in PWM_PINS]
+
+            step_rising = step_in and not prev_step
+            if t_rst:
+                t_val = 0
+            elif step_mode:
+                grain = ((t_val >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
+                osc = ((t_val & 0xFF) + (1 if sample_tick else 0)) & 0xFF
+                t_val = (grain << 8) | osc
+            else:
+                t_val = (t_val + (1 if sample_tick else 0)) & 0xFFFFFFFF
+            prev_step = step_in
+    finally:
+        adc.stop()
+
+    assert seen_grain_values == {0, 1, 2}

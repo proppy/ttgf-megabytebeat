@@ -94,30 +94,42 @@ module megabytebeat_macro (
     wire        pcm_vld;
     wire        dac_vld;
     wire        en_rdy;
+    wire        step_rdy;
+    wire        step_mode_rdy;
+    wire        t_rst_rdy;
     wire        adc_rdy;
     wire        dac_sel_rdy;
 
     megabytebeat u_megabytebeat (
-        .clk           (gclk),
-        .reset         (rst),
-        ._en_r         (analog_en),
-        ._en_r_vld     (1'b1),
-        ._en_r_rdy     (en_rdy),
-        ._adc_in_r     (adc_in_packed),
-        ._adc_in_r_vld (1'b1),
-        ._adc_in_r_rdy (adc_rdy),
-        ._dac_sel_r    (uio_in),
-        ._dac_sel_r_vld(1'b1),
-        ._dac_sel_r_rdy(dac_sel_rdy),
-        ._pcm_s        (pcm_bus),
-        ._pcm_s_vld    (pcm_vld),
-        ._pcm_s_rdy    (1'b1),
-        ._dac_s        (ua[5:4]),
-        ._dac_s_vld    (dac_vld),
-        ._dac_s_rdy    (1'b1)
+        .clk             (gclk),
+        .reset           (rst),
+        ._en_r           (analog_en),
+        ._en_r_vld       (1'b1),
+        ._en_r_rdy       (en_rdy),
+        ._step_r         (1'b0),
+        ._step_r_vld     (1'b1),
+        ._step_r_rdy     (step_rdy),
+        ._step_mode_r    (1'b0),
+        ._step_mode_r_vld(1'b1),
+        ._step_mode_r_rdy(step_mode_rdy),
+        ._t_rst_r        (1'b0),
+        ._t_rst_r_vld    (1'b1),
+        ._t_rst_r_rdy    (t_rst_rdy),
+        ._adc_in_r       (adc_in_packed),
+        ._adc_in_r_vld   (1'b1),
+        ._adc_in_r_rdy   (adc_rdy),
+        ._dac_sel_r      (uio_in),
+        ._dac_sel_r_vld  (1'b1),
+        ._dac_sel_r_rdy  (dac_sel_rdy),
+        ._pcm_s          (pcm_bus),
+        ._pcm_s_vld      (pcm_vld),
+        ._pcm_s_rdy      (1'b1),
+        ._dac_s          (ua[5:4]),
+        ._dac_s_vld      (dac_vld),
+        ._dac_s_rdy      (1'b1)
     );
 
-    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, 1'b0};
+    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, dac_sel_rdy, 1'b0};
 
 endmodule
 
