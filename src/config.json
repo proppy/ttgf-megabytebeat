@@ -37,6 +37,7 @@
   "VERILOG_FILES": [
     "dir::tt_um_proppy_megabytebeat.v",
     "dir::pwm_audio.v",
+    "dir::clk_div.sv",
     "dir::megabytebeat.sv",
     "dir::sc_adc_ramp_1ch_4b.v",
     "dir::sc_r2r_dac_8bit.v"

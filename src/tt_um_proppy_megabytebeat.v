@@ -29,14 +29,18 @@ module tt_um_proppy_megabytebeat (
     wire rst       = !rst_n;
     wire analog_en = rst_n && ena;
 
-    // /250 tick divider: 8.000 MHz -> 32.000 kHz core tick (ADC ramp + /4 = 8000.000 Hz exact audio)
-    reg [7:0] div250;
-    always @(posedge clk) begin
-        if (rst)                  div250 <= 8'd0;
-        else if (div250 == 8'd249) div250 <= 8'd0;
-        else                      div250 <= div250 + 8'd1;
-    end
-    wire tick_en = (div250 == 8'd249);
+    // /250 tick divider (XLS parametric ClkDiv<250>): 8.000 MHz -> 32.000 kHz core tick
+    wire tick_en;
+    clk_div u_clk_div (
+        .clk(clk),
+        .reset(rst),
+        ._en_r(1'b1),
+        ._en_r_vld(1'b1),
+        ._en_r_rdy(),
+        ._tick_s(tick_en),
+        ._tick_s_vld(),
+        ._tick_s_rdy(1'b1)
+    );
 
     // Fused XLS core: 4x sc_adc_ramp_1ch_4b -> 5-track synth -> 2x sc_r2r_dac_8bit
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};

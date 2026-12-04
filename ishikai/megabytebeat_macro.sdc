@@ -5,7 +5,7 @@
 # (8.000 MHz external clk, /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz ADC refresh,
 #  /4 = 8000.000 Hz exact DAC audio, 4x ADC + 2x DAC).
 # Excludes passive analog inout ports `ua[5:0]` from digital delay/load/driving-cell checks.
-# Keeps div250, ena_q, and u_icg strictly at 1-cycle (125 ns) while constraining u_megabytebeat
+# Keeps u_clk_div, ena_q, and u_icg strictly at 1-cycle (125 ns) while constraining u_megabytebeat
 # registers (clock-gated at 32.000 kHz) as a 250-cycle multicycle path (31.25 us).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
@@ -52,7 +52,7 @@ set_false_path -from $ana_ports
 set_false_path -to $ana_ports
 
 # u_megabytebeat registers update strictly once every 250 clk cycles (gclk = 32.000 kHz -> 31.25 us).
-# Keeping div250, ena_q, and u_icg out of u_megabytebeat_regs holds them strictly at 1-cycle (125 ns).
+# Keeping u_clk_div, ena_q, and u_icg out of u_megabytebeat_regs holds them strictly at 1-cycle (125 ns).
 set u_megabytebeat_regs {}
 foreach pin [all_registers -output_pins] {
     set net [get_nets -quiet -of_objects $pin]

@@ -37,26 +37,31 @@ module megabytebeat_macro (
     output wire       vss_lo_e
 );
 
-    // /250 clock divider (8.000 MHz -> 32.000 kHz) + 1-cycle flush register for synchronous reset
-    reg [7:0] div250;
-    reg       ena_q;
+    // 1-cycle flush register so `ena 1 -> 0` delivers 1 final `gclk` pulse for synchronous reset
+    reg ena_q;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            ena_q  <= 1'b0;
-            div250 <= 8'd0;
-        end else begin
+        if (!rst_n)
+            ena_q <= 1'b0;
+        else
             ena_q <= ena;
-            if (!ena)
-                div250 <= 8'd0;
-            else if (div250 == 8'd249)
-                div250 <= 8'd0;
-            else
-                div250 <= div250 + 8'd1;
-        end
     end
 
-    wire tick_en = (div250 == 8'd249);
-    wire clk_en  = (ena & tick_en) | (~rst_n) | (ena_q & ~ena);
+    // /250 clock divider (XLS parametric ClkDiv<250>): 8.000 MHz -> 32.000 kHz tick gating u_icg
+    wire tick_en;
+    wire div_en_rdy;
+    wire div_tick_vld;
+    clk_div u_clk_div (
+        .clk        (clk),
+        .reset      (!rst_n),
+        ._en_r      (ena),
+        ._en_r_vld  (1'b1),
+        ._en_r_rdy  (div_en_rdy),
+        ._tick_s    (tick_en),
+        ._tick_s_vld(div_tick_vld),
+        ._tick_s_rdy(1'b1)
+    );
+
+    wire clk_en = tick_en | (~rst_n) | (ena_q & ~ena);
     wire gclk;
 
 `ifdef SYNTHESIS
@@ -129,7 +134,7 @@ module megabytebeat_macro (
         ._dac_s_rdy    (1'b1)
     );
 
-    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, 1'b0};
+    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, div_en_rdy, div_tick_vld, 1'b0};
 
 endmodule
 

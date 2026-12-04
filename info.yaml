@@ -13,6 +13,7 @@ project:
   source_files:
     - "tt_um_proppy_megabytebeat.v"
     - "pwm_audio.v"
+    - "clk_div.sv"
     - "megabytebeat.sv"
     - "sc_adc_ramp_1ch_4b.v"
     - "sc_r2r_dac_8bit.v"

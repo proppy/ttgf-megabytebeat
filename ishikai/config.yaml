@@ -4,6 +4,7 @@ meta:
 
 DESIGN_NAME: megabytebeat_macro
 VERILOG_FILES:
+  - dir::../src/clk_div.v
   - dir::../src/megabytebeat.v
   - dir::../src/sc_adc_ramp_1ch_4b.v
   - dir::../src/sc_r2r_dac_8bit.v
