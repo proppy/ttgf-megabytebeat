@@ -3,7 +3,7 @@ project:
   title:        "megabytebeat"
   author:       "proppy"
   discord:      "proppy"
-  description:  "Mixed-signal bytebeat synth: 4x 4-bit ramp ADCs, 5-track XLS core, 2x 8-bit poly R-2R DACs, and 5x PWM."
+  description:  "Mixed-signal bytebeat synth: 4x 4-bit ramp ADCs, grain-step & t_reset transport, 5-track XLS core, 2x 8-bit poly R-2R DACs, and 5x PWM."
   language:     "xls"
   clock_hz:     2048000  # 8000 * 256
   tiles: "2x2"
@@ -19,14 +19,14 @@ project:
 
 pinout:
   # Inputs
-  ui[0]: ""
+  ui[0]: "step_in (external grain-step trigger, +256 samples/edge when step_mode=1)"
   ui[1]: "dac0_sel[0] (DAC0 track select bit 0)"
   ui[2]: "dac0_sel[1] (DAC0 track select bit 1)"
   ui[3]: "dac0_sel[2] (DAC0 track select bit 2)"
   ui[4]: "dac1_sel[0] (DAC1 track select bit 0)"
   ui[5]: "dac1_sel[1] (DAC1 track select bit 1)"
   ui[6]: "dac1_sel[2] (DAC1 track select bit 2)"
-  ui[7]: ""
+  ui[7]: "step_mode (0=free-run, 1=external step / in-place freeze)"
 
   # Outputs
   uo[0]: "the42melody PWM audio"
@@ -38,8 +38,8 @@ pinout:
   uo[6]: ""
   uo[7]: "sierpinskiharmony PWM audio"
 
-  # Bidirectional pins (unused; uio_oe = 0x00)
-  uio[0]: ""
+  # Bidirectional pins (inputs; uio_oe = 0x00)
+  uio[0]: "t_reset (active-HIGH soft reset of t = 0)"
   uio[1]: ""
   uio[2]: ""
   uio[3]: ""
