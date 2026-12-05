@@ -1,13 +1,13 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 
-// Unified Mixed-Signal Multi-Track Bytebeat Synthesizer Procs (parametric on DAC count `N_DAC`).
+// Unified Mixed-Signal Multi-Track Bytebeat Synthesizer Proc (parametric on `N_DAC` & `DAC_SEL`).
 // Composes 4x 4-bit ramp ADCs (`adc_ramp::AdcState::step` via #[extern_verilog]),
 // 5 canonical bytebeat formulas from `src/bytebeat.x` (single shared `t: u32` counter
 // enabling XLS cross-track CSE), and `N_DAC` 8-bit poly R-2R DACs (`dac::r2r_dac_bank<N_DAC>`
 // via #[extern_verilog]) with combinational `en` standby power-gating:
-//   - `MegaBytebeat` (`MegaBytebeatN<u32:5>`): 5 simultaneous direct DACs (1 per track, ISHI-KAI)
-//   - `MegaBytebeatDacSel` (`MegaBytebeatDacSelN<u32:2>`): 2 muxed DACs via `dac_sel_r` (Tiny Tapeout)
+//   - `MegaBytebeat` (`MegaBytebeatN<u32:5, false>`): 5 simultaneous direct DACs (ISHI-KAI; XLS folds mux away)
+//   - `MegaBytebeatDacSel` (`MegaBytebeatN<u32:2, true>`): 2 muxed DACs via `dac_sel_r` (Tiny Tapeout)
 
 import adc_ramp;
 import bytebeat;
@@ -61,46 +61,11 @@ impl State {
     }
 }
 
-// Parametric direct-output synth proc: drives `N_DAC` simultaneous R-2R DACs (tracks 0..N_DAC-1).
-pub proc MegaBytebeatN<N_DAC: u32> {
-    en_r: chan<bool> in;
-    adc_in_r: chan<u4[4]> in;
-    pcm_s: chan<u8[5]> out;
-    dac_s: chan<u1[N_DAC]> out;
-
-    config(
-        en_r: chan<bool> in,
-        adc_in_r: chan<u4[4]> in,
-        pcm_s: chan<u8[5]> out,
-        dac_s: chan<u1[N_DAC]> out,
-    ) {
-        (en_r, adc_in_r, pcm_s, dac_s)
-    }
-
-    init { State::new() }
-
-    next(state: State) {
-        let (tok_e, en) = recv(join(), en_r);
-        let (tok_a, adc_in) = recv(join(), adc_in_r);
-        let tok = join(tok_e, tok_a);
-
-        let next_state = state.step(en, adc_in);
-        let dac_codes = for (i, acc): (u32, u8[N_DAC]) in u32:0..N_DAC {
-            update(acc, i, state.pcm[i])
-        }(u8[N_DAC]:[0, ...]);
-        let dacs = dac::r2r_dac_bank<N_DAC>(en, dac_codes);
-
-        send(tok, pcm_s, state.pcm);
-        send(tok, dac_s, dacs);
-        next_state
-    }
-}
-
-// Default 5-DAC simultaneous top (1 dedicated R-2R DAC per bytebeat track, zero dac_sel muxing).
-pub proc MegaBytebeat = MegaBytebeatN<u32:5>;
-
-// Parametric track-selectable synth proc: muxes any `N_DAC` of the 5 tracks via `dac_sel_r`.
-pub proc MegaBytebeatDacSelN<N_DAC: u32> {
+// Single parametric synth proc:
+//   - `N_DAC`: number of 8-bit R-2R DAC channels instantiated via `dac::r2r_dac_bank<N_DAC>`
+//   - `DAC_SEL`: when true, muxes each DAC via `dac_sel_r`; when false, wires tracks 0..N_DAC-1
+//     directly and XLS constant-folds the `recv_if` and selector muxes to zero gates.
+pub proc MegaBytebeatN<N_DAC: u32, DAC_SEL: bool> {
     en_r: chan<bool> in;
     adc_in_r: chan<u4[4]> in;
     dac_sel_r: chan<u3[N_DAC]> in;
@@ -122,12 +87,13 @@ pub proc MegaBytebeatDacSelN<N_DAC: u32> {
     next(state: State) {
         let (tok_e, en) = recv(join(), en_r);
         let (tok_a, adc_in) = recv(join(), adc_in_r);
-        let (tok_d, dac_sel) = recv(join(), dac_sel_r);
+        let (tok_d, dac_sel) = recv_if(join(), dac_sel_r, DAC_SEL, u3[N_DAC]:[0, ...]);
         let tok = join(tok_e, tok_a, tok_d);
 
         let next_state = state.step(en, adc_in);
         let dac_codes = for (i, acc): (u32, u8[N_DAC]) in u32:0..N_DAC {
-            let sel = if dac_sel[i] < u3:5 { dac_sel[i] } else { (i % u32:5) as u3 };
+            let fallback = (i % u32:5) as u3;
+            let sel = if DAC_SEL && (dac_sel[i] < u3:5) { dac_sel[i] } else { fallback };
             update(acc, i, state.pcm[sel])
         }(u8[N_DAC]:[0, ...]);
         let dacs = dac::r2r_dac_bank<N_DAC>(en, dac_codes);
@@ -138,8 +104,11 @@ pub proc MegaBytebeatDacSelN<N_DAC: u32> {
     }
 }
 
+// Default 5-DAC simultaneous top (1 dedicated R-2R DAC per bytebeat track, zero dac_sel muxing).
+pub proc MegaBytebeat = MegaBytebeatN<u32:5, false>;
+
 // Tiny Tapeout 2-DAC selectable top (`ui_in[6:1]` selects 2 of 5 tracks onto `ua[5:4]`).
-pub proc MegaBytebeatDacSel = MegaBytebeatDacSelN<u32:2>;
+pub proc MegaBytebeatDacSel = MegaBytebeatN<u32:2, true>;
 
 #[test]
 fn megabytebeat_samples_test() {
@@ -170,7 +139,7 @@ proc MegaBytebeatDacSelAdcSweepTest {
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
-        spawn MegaBytebeatDacSelN<u32:2>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
+        spawn MegaBytebeatN<u32:2, true>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
         (terminator, en_s, adc_in_s, dac_sel_s, pcm_r, dac_r)
     }
 
@@ -223,7 +192,7 @@ proc MegaBytebeatDacSelectorFallbackTest {
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
-        spawn MegaBytebeatDacSelN<u32:2>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
+        spawn MegaBytebeatN<u32:2, true>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
         (terminator, en_s, adc_in_s, dac_sel_s, pcm_r, dac_r)
     }
 
@@ -268,7 +237,7 @@ proc MegaBytebeatDacSelStandbyGatingTest {
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
-        spawn MegaBytebeatDacSelN<u32:2>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
+        spawn MegaBytebeatN<u32:2, true>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
         (terminator, en_s, adc_in_s, dac_sel_s, pcm_r, dac_r)
     }
 
@@ -314,9 +283,10 @@ proc MegaBytebeat5DacTest {
     config(terminator: chan<bool> out) {
         let (en_s, en_r) = chan<bool>("en");
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (_, dac_sel_r) = chan<u3[5]>("dac_sel");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[5]>("dac");
-        spawn MegaBytebeatN<u32:5>(en_r, adc_in_r, pcm_s, dac_s);
+        spawn MegaBytebeatN<u32:5, false>(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s);
         (terminator, en_s, adc_in_s, pcm_r, dac_r)
     }
 

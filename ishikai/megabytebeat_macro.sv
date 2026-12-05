@@ -90,6 +90,7 @@ module megabytebeat_macro (
     wire        dac_vld;
     wire        en_rdy;
     wire        adc_rdy;
+    wire        dac_sel_rdy;
 
     megabytebeat u_megabytebeat (
         .clk           (gclk),
@@ -100,6 +101,9 @@ module megabytebeat_macro (
         ._adc_in_r     (adc_in_packed),
         ._adc_in_r_vld (1'b1),
         ._adc_in_r_rdy (adc_rdy),
+        ._dac_sel_r    (15'd0),
+        ._dac_sel_r_vld(1'b0),
+        ._dac_sel_r_rdy(dac_sel_rdy),
         ._pcm_s        (pcm_bus),
         ._pcm_s_vld    (pcm_vld),
         ._pcm_s_rdy    (1'b1),
@@ -108,7 +112,7 @@ module megabytebeat_macro (
         ._dac_s_rdy    (1'b1)
     );
 
-    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, 1'b0};
+    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, 1'b0};
 
 endmodule
 
