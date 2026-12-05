@@ -225,8 +225,8 @@ def _plan_dac_driver_placements(
             for bi, (row_y, bx0, bx1, is_fs) in enumerate(bays):
                 if bi in used_bays:
                     continue
-                # Keep drivers close to their own macro (especially vertically stacked ladders)
-                if row_y < my + DAC_MACRO_H or row_y > my + DAC_MACRO_H + 55.0:
+                # Keep drivers close to their own macro (below for u_term/LSBs, above for MSBs)
+                if row_y < my - 25.0 or row_y > my + DAC_MACRO_H + 55.0:
                     continue
                 pos = _best_in_bay(bx0, bx1, row_y, is_fs, px, py)
                 if pos is None:
@@ -493,17 +493,29 @@ def plan_ishikai_placements(
             "orientation": "N",
         }
 
-    # Build tapcell-free driver row list: 6 normal rows directly above each DAC ladder's boundary
-    # row (skipping the macro-boundary row at my + 31.36 where OpenROAD inserts double-density taps).
+    # Build tapcell-free driver row list: 6 normal rows directly above and 2 normal rows directly
+    # below each DAC ladder's boundary rows (skipping macro-boundary rows where OpenROAD inserts
+    # double-density taps). Keeps bottom-pin `u_term` & LSB drivers close without overlapping
+    # adjacent stacked ladders (pitch = 20 * ROW_H = 78.4 um).
     dac_specs = [spec for spec in specs if spec.cell == DAC_CELL_NAME]
     rows: list[tuple[float, bool, float]] = []
+    bottom_boundary_y = round(row_y0 + ROW_H, 2)  # skip ROW_0 (double-density taps)
     top_boundary_y = round(row_y1 - ROW_H, 2)  # ROW_228 (925.12, double-density taps)
     for spec in dac_specs:
         _, my = coords_by_path[spec.path]
-        first_drv_y = _snap_up(my + DAC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
+        first_above_y = _snap_up(my + DAC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
         for r in range(6):
-            ry = round(first_drv_y + r * ROW_H, 2)
+            ry = round(first_above_y + r * ROW_H, 2)
             if ry >= top_boundary_y - 1e-6:
+                continue
+            row_idx = int(round((ry - row_y0) / ROW_H))
+            is_fs = row_idx % 2 == 1
+            tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
+            rows.append((ry, is_fs, tap0))
+        first_below_y = _snap_down(my - FP_MACRO_VERTICAL_HALO - ROW_H, ROW_H) - ROW_H
+        for r in range(2):
+            ry = round(first_below_y - r * ROW_H, 2)
+            if ry < bottom_boundary_y - 1e-6:
                 continue
             row_idx = int(round((ry - row_y0) / ROW_H))
             is_fs = row_idx % 2 == 1
