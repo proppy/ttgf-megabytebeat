@@ -1,24 +1,24 @@
 // SPDX-FileCopyrightText: © 2026 GNSS AFE + megabytebeat Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Hardened mixed-signal macro wrapper around XLS `megabytebeat`
-// (4x 4-bit ramp ADC on ua[3:0] + 5-track bytebeat + 2x selectable 8-bit R-2R DAC on ua[5:4])
+// Hardened mixed-signal macro wrapper around XLS `megabytebeat` (`MegaBytebeatIshikai`:
+// 4x 4-bit ramp ADC on ua[3:0] + 5-track bytebeat + 5x simultaneous 8-bit R-2R DAC on ua[8:4])
 // in a dedicated VDD_BB power domain (shared VSS), clocked externally at 8.000 MHz
 // (divided /250 via u_icg to 32.000 kHz gclk -> 2.000 kHz ADC CV refresh; /4 = 8000.000 Hz exact audio).
 //
 // Enable / quiet-by-default behavior:
 //   * The chip_top pad for `ena` (bb_ena_pad) has internal pull-down (PD=1 driven by
 //     VDD_BB-domain `vdd_bb_hi_s`), so when unconnected `ena` defaults to 0.
-//   * While `ena == 0` and `rst_n == 1`, `div250` is held at 0 and the integrated clock gate
+//   * While `ena == 0` and `rst_n == 1`, `u_clk_div` is held at 0 and the integrated clock gate
 //     shuts off `gclk` completely (zero dynamic switching during GNSS operation) while
-//     `analog_en == 0` combinationally clamps all 4 ADC and 2 DAC ladders to 0 V (< 2 nA/ch).
+//     `analog_en == 0` combinationally clamps all 4 ADC and all 5 DAC ladders to 0 V (< 2 nA/ch).
 //   * While `ena == 1`, `u_icg` gates `gclk` to 1 pulse per 250 `clk` cycles (32.000 kHz)
 //     so zero 8 MHz clock edges reach `u_megabytebeat` or the East R-2R DAC drivers.
 //   * On a 1 -> 0 transition of `ena`, `ena_q` keeps `gclk` alive for 1 cycle so the
 //     synchronous reset inside XLS `megabytebeat` clears all FFs cleanly before `gclk` stops.
-//   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s, vss_lo_e) drive all
-//     static control pins (PD, PU) of the megabytebeat I/O pads, guaranteeing ZERO GNSS-VDD
-//     cells on any megabytebeat net.
+//   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s) drive all
+//     static control pins (PD, PU) of the megabytebeat South digital I/O pads, guaranteeing
+//     ZERO GNSS-VDD cells on any megabytebeat net.
 
 `default_nettype none
 
@@ -30,11 +30,9 @@ module megabytebeat_macro (
     input  wire       clk,
     input  wire       rst_n,
     input  wire       ena,
-    input  wire [5:0] uio_in,
-    inout  wire [5:0] ua,
+    inout  wire [8:0] ua,
     output wire       vdd_bb_hi_s,
-    output wire       vss_lo_s,
-    output wire       vss_lo_e
+    output wire       vss_lo_s
 );
 
     // 1-cycle flush register so `ena 1 -> 0` delivers 1 final `gclk` pulse for synchronous reset
@@ -73,14 +71,12 @@ module megabytebeat_macro (
         .Q   (gclk)
     );
 
-    wire tieh_s_raw, tiel_s_raw, tiel_e_raw;
+    wire tieh_s_raw, tiel_s_raw;
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__tieh  u_tieh_s (.Z(tieh_s_raw));
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufh_s (.I(tieh_s_raw), .Z(vdd_bb_hi_s));
 
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__tiel  u_tiel_s (.ZN(tiel_s_raw));
     (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufl_s (.I(tiel_s_raw), .Z(vss_lo_s));
-    (* keep *) gf180mcu_fd_sc_mcu7t5v0__tiel  u_tiel_e (.ZN(tiel_e_raw));
-    (* keep *) gf180mcu_fd_sc_mcu7t5v0__buf_8 u_bufl_e (.I(tiel_e_raw), .Z(vss_lo_e));
     /* verilator lint_on PINMISSING */
 `else
     // Behavioral equivalent of positive-edge integrated clock gate (low-phase latch)
@@ -95,7 +91,6 @@ module megabytebeat_macro (
 
     assign vdd_bb_hi_s = 1'b1;
     assign vss_lo_s    = 1'b0;
-    assign vss_lo_e    = 1'b0;
 `endif
 
     wire eff_rst_n = rst_n & ena;
@@ -105,7 +100,7 @@ module megabytebeat_macro (
     // Fused XLS core runs 1:1 on clock-gated 32.000 kHz gclk (8.000 MHz / 250):
     //   - 16-step ramp ADC sweep -> 32.000 kHz / 16 = 2.000 kHz CV update rate
     //   - 5-track bytebeat synth advances every 4 ticks -> 32.000 kHz / 4 = 8000.000 Hz exact audio
-    //   - 2x 8-bit poly R-2R DACs on ua[5:4] selected by uio_in[2:0] / uio_in[5:3]
+    //   - 5x simultaneous 8-bit poly R-2R DACs on ua[8:4] (1 DAC per track, zero dac_sel)
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};
     wire [39:0] pcm_bus;
     wire        pcm_vld;
@@ -123,13 +118,14 @@ module megabytebeat_macro (
         ._adc_in_r     (adc_in_packed),
         ._adc_in_r_vld (1'b1),
         ._adc_in_r_rdy (adc_rdy),
-        ._dac_sel_r    (uio_in),
-        ._dac_sel_r_vld(1'b1),
+        // Unused: MegaBytebeatIshikai (DAC_SEL = false) constant-folds dac_sel_r away.
+        ._dac_sel_r    (15'd0),
+        ._dac_sel_r_vld(1'b0),
         ._dac_sel_r_rdy(dac_sel_rdy),
         ._pcm_s        (pcm_bus),
         ._pcm_s_vld    (pcm_vld),
         ._pcm_s_rdy    (1'b1),
-        ._dac_s        (ua[5:4]),
+        ._dac_s        (ua[8:4]),
         ._dac_s_vld    (dac_vld),
         ._dac_s_rdy    (1'b1)
     );

@@ -53,8 +53,8 @@ jobs:
         with:
           xls-repo: proppy/xls
           xls-version: v0.0.0-11264-g628b096fe
-          dslx-path: src/megabytebeat.x
-          dslx-top: MegaBytebeat
+          dslx-path: src/tt_megabytebeat.x
+          dslx-top: MegaBytebeatTT
           ir-path: src/megabytebeat.ir
           opt-ir-path: src/megabytebeat.opt.ir
           verilog-path: src/megabytebeat.sv
@@ -85,10 +85,10 @@ jobs:
           area-model: gf180mcu_3v3
           artifact-name: xls-generated-clk-div
 
-      - name: Run DSLX unit tests (adc_ramp.x, dac.x, bytebeat.x)
+      - name: Run DSLX unit tests (adc_ramp.x, dac.x, bytebeat.x, megabytebeat.x)
         run: |
           XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
-          for f in src/adc_ramp.x src/dac.x src/bytebeat.x; do
+          for f in src/adc_ramp.x src/dac.x src/bytebeat.x src/megabytebeat.x; do
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
 
