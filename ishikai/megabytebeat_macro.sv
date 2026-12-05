@@ -3,15 +3,17 @@
 //
 // Hardened mixed-signal macro wrapper around XLS `megabytebeat`
 // (4x 4-bit ramp ADC on ua[3:0] + 5-track bytebeat + 2x selectable 8-bit R-2R DAC on ua[5:4])
-// in a dedicated VDD_BB power domain (shared VSS), clocked natively at 32.768 kHz
-// (1:1 ADC ramp tick -> 2.048 kHz CV refresh; /4 = 8.192 kHz DAC audio sample rate).
+// in a dedicated VDD_BB power domain (shared VSS), clocked externally at 8.000 MHz
+// (divided /250 via u_icg to 32.000 kHz gclk -> 2.000 kHz ADC CV refresh; /4 = 8000.000 Hz exact audio).
 //
 // Enable / quiet-by-default behavior:
 //   * The chip_top pad for `ena` (bb_ena_pad) has internal pull-down (PD=1 driven by
 //     VDD_BB-domain `vdd_bb_hi_s`), so when unconnected `ena` defaults to 0.
-//   * While `ena == 0` and `rst_n == 1`, the integrated clock gate shuts off `gclk`
-//     completely (zero dynamic switching during GNSS operation) and `analog_en == 0`
-//     combinationally clamps all 4 ADC ladders and both DAC ladders to 0 V (< 2 nA/ch leakage).
+//   * While `ena == 0` and `rst_n == 1`, `div250` is held at 0 and the integrated clock gate
+//     shuts off `gclk` completely (zero dynamic switching during GNSS operation) while
+//     `analog_en == 0` combinationally clamps all 4 ADC and 2 DAC ladders to 0 V (< 2 nA/ch).
+//   * While `ena == 1`, `u_icg` gates `gclk` to 1 pulse per 250 `clk` cycles (32.000 kHz)
+//     so zero 8 MHz clock edges reach `u_megabytebeat` or the East R-2R DAC drivers.
 //   * On a 1 -> 0 transition of `ena`, `ena_q` keeps `gclk` alive for 1 cycle so the
 //     synchronous reset inside XLS `megabytebeat` clears all FFs cleanly before `gclk` stops.
 //   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s, vss_lo_e) drive all
@@ -35,7 +37,7 @@ module megabytebeat_macro (
     output wire       vss_lo_e
 );
 
-    // 1-cycle flush register so synchronous reset clears all FFs when ena drops 1 -> 0
+    // 1-cycle flush register so `ena 1 -> 0` delivers 1 final `gclk` pulse for synchronous reset
     reg ena_q;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
@@ -44,7 +46,22 @@ module megabytebeat_macro (
             ena_q <= ena;
     end
 
-    wire clk_en = ena | (~rst_n) | ena_q;
+    // /250 clock divider (XLS parametric ClkDiv<250>): 8.000 MHz -> 32.000 kHz tick gating u_icg
+    wire tick_en;
+    wire div_en_rdy;
+    wire div_tick_vld;
+    clk_div u_clk_div (
+        .clk        (clk),
+        .reset      (!rst_n),
+        ._en_r      (ena),
+        ._en_r_vld  (1'b1),
+        ._en_r_rdy  (div_en_rdy),
+        ._tick_s    (tick_en),
+        ._tick_s_vld(div_tick_vld),
+        ._tick_s_rdy(1'b1)
+    );
+
+    wire clk_en = tick_en | (~rst_n) | (ena_q & ~ena);
     wire gclk;
 
 `ifdef SYNTHESIS
@@ -85,9 +102,9 @@ module megabytebeat_macro (
     wire rst       = !eff_rst_n;
     wire analog_en = eff_rst_n;
 
-    // Fused XLS core runs 1:1 on 32.768 kHz gclk:
-    //   - 16-step ramp ADC sweep -> 32.768 kHz / 16 = 2.048 kHz CV update rate
-    //   - 5-track bytebeat synth advances every 4 ticks -> 32.768 kHz / 4 = 8.192 kHz audio
+    // Fused XLS core runs 1:1 on clock-gated 32.000 kHz gclk (8.000 MHz / 250):
+    //   - 16-step ramp ADC sweep -> 32.000 kHz / 16 = 2.000 kHz CV update rate
+    //   - 5-track bytebeat synth advances every 4 ticks -> 32.000 kHz / 4 = 8000.000 Hz exact audio
     //   - 2x 8-bit poly R-2R DACs on ua[5:4] selected by uio_in[2:0] / uio_in[5:3]
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};
     wire [39:0] pcm_bus;
@@ -117,7 +134,7 @@ module megabytebeat_macro (
         ._dac_s_rdy    (1'b1)
     );
 
-    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, 1'b0};
+    wire _unused = &{pcm_bus, pcm_vld, dac_vld, en_rdy, adc_rdy, dac_sel_rdy, div_en_rdy, div_tick_vld, 1'b0};
 
 endmodule
 
