@@ -13,12 +13,16 @@ pub proc MegaBytebeatTT {}
 impl MegaBytebeatTT {
     pub fn new(
         en_r: chan<bool> in,
+        step_r: chan<bool> in,
+        step_mode_r: chan<bool> in,
+        t_rst_r: chan<bool> in,
         adc_in_r: chan<u4[4]> in,
         dac_sel_r: chan<megabytebeat::TrackSel[2]> in,
         pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
         dac_s: chan<u1[2]> out,
     ) -> Self {
-        megabytebeat::MegaBytebeat<u32:2, true>::new(en_r, adc_in_r, dac_sel_r, pcm_s, dac_s)
+        megabytebeat::MegaBytebeat<u32:2, true>::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, pcm_s, dac_s)
             .spawn();
         Self {}
     }

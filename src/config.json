@@ -36,6 +36,7 @@
   "USE_SLANG": true,
   "VERILOG_FILES": [
     "dir::tt_um_proppy_megabytebeat.v",
+    "dir::input_sync.v",
     "dir::pwm_audio.v",
     "dir::clk_div.sv",
     "dir::megabytebeat.sv",

@@ -5,7 +5,7 @@
 # Mirrors LibreLane's base.sdc for digital I/O while:
 #   1. Excluding passive analog inout ports `ua[*]` from digital delay/load/driving-cell checks.
 #   2. Constraining `u_megabytebeat`'s /250 tick-enabled state registers as a 250-cycle multicycle path
-#      (keeping div250, rst_n, and 5x ultrasonic PWM strictly at 1-cycle 125 ns).
+#      (keeping u_clk_div, u_sync_*, rst_n, and 5x ultrasonic PWM strictly at 1-cycle 125 ns).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
 

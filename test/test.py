@@ -903,3 +903,139 @@ async def test_wav(dut):
             f"AMS WAV check ({num_samples} samples = {num_samples / SAMPLE_RATE:.3f}s, SPICE DC LUT): "
             f"max|V_ams - V_ideal|={max_ams_err_lsb:.4f} LSB, rms={rms_err_lsb:.4f} LSB"
         )
+
+
+async def _run_transport_scenario(dut, total_ticks: int, drive_tick) -> tuple[int, set[int]]:
+    """Run a /TICK_DIV-tick transport timeline and assert bit-exact DAC codes against the golden model.
+
+    `drive_tick(tick)` returns `(step_mode, short_step, hold_step, short_rst, hold_rst)`.
+    Returns `(final_t, seen_grain_values)`.
+    """
+    dac0_sel, dac1_sel = 0, 1  # the42melody & fractaltrees
+    sel_bits = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
+    adc, dac = await init_dut(dut, dac0_sel=dac0_sel, dac1_sel=dac1_sel)
+    adc.set_codes([10, 2, 10, 0])  # original the42melody params (a=10, b=2, c=10, d=0)
+    adc.start()
+
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+
+    half_tick = TICK_DIV // 2
+    rem_tick = TICK_DIV - half_tick
+    pulse_clks = 4
+
+    prev_step_high = False
+    t_val = 0
+    active_params = (10, 2, 10, 0)
+    held_pcm = [0] * 5
+    seen_grains: set[int] = set()
+
+    try:
+        for tick in range(total_ticks):
+            step_mode, short_step, hold_step, short_rst, hold_rst = drive_tick(tick)
+            step_in = short_step or hold_step
+            t_rst = short_rst or hold_rst
+
+            mode_bit = 0x80 if step_mode else 0
+            dut.ui_in.value = mode_bit | sel_bits | (1 if step_in else 0)
+            dut.uio_in.value = 1 if t_rst else 0
+
+            if short_step or short_rst:
+                await ClockCycles(dut.clk, pulse_clks)
+                dut.ui_in.value = mode_bit | sel_bits | (1 if hold_step else 0)
+                dut.uio_in.value = 1 if hold_rst else 0
+                await ClockCycles(dut.clk, half_tick - pulse_clks)
+            else:
+                await ClockCycles(dut.clk, half_tick)
+
+            exp_dacs = [held_pcm[dac0_sel], held_pcm[dac1_sel]]
+            got_dacs = dac.codes()
+            assert got_dacs == exp_dacs, (
+                f"Transport DAC mismatch at tick={tick} t=0x{t_val:08x}: "
+                f"got {got_dacs}, expected {exp_dacs}"
+            )
+            seen_grains.add((t_val >> 8) & 0xFFFFFF)
+
+            await ClockCycles(dut.clk, rem_tick)
+
+            # Advance golden state at tick_en (clock TICK_DIV - 1 of this tick)
+            if (tick % 16) == 15:
+                active_params = (10, 2, 10, 0)
+            sample_tick = (tick % 4) == 3
+            if sample_tick:
+                held_pcm = [FORMULAS[p](t_val, *active_params) for p in PWM_PINS]
+
+            step_rising = step_in and not prev_step_high
+            if t_rst:
+                t_val = 0
+            elif step_mode:
+                grain = ((t_val >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
+                osc = ((t_val & 0xFF) + (1 if sample_tick else 0)) & 0xFF
+                t_val = (grain << 8) | osc
+            else:
+                t_val = (t_val + (1 if sample_tick else 0)) & 0xFFFFFFFF
+            prev_step_high = hold_step
+    finally:
+        adc.stop()
+
+    return t_val, seen_grains
+
+
+@cocotb.test()
+async def test_step_mode_freeze(dut):
+    """Verify ui_in[7] step_mode=1 freezes grain while low byte t[7:0] keeps advancing."""
+    final_t, seen_grains = await _run_transport_scenario(
+        dut,
+        total_ticks=32,
+        drive_tick=lambda tick: (tick >= 16, False, False, False, False),
+    )
+    assert seen_grains == {0}
+    assert final_t == 8
+
+
+@cocotb.test()
+async def test_step_in_short_pulse(dut):
+    """Verify a narrow 4-clock ui_in[0] step_in pulse is stretched and steps grain +1 once."""
+    final_t, seen_grains = await _run_transport_scenario(
+        dut,
+        total_ticks=24,
+        drive_tick=lambda tick: (True, tick == 8, False, False, False),
+    )
+    assert seen_grains == {0, 1}
+    assert (final_t >> 8) == 1
+
+
+@cocotb.test()
+async def test_step_in_held_high_single_edge(dut):
+    """Verify a multi-tick held-HIGH ui_in[0] step_in advances grain once per rising edge."""
+    final_t, seen_grains = await _run_transport_scenario(
+        dut,
+        total_ticks=28,
+        drive_tick=lambda tick: (
+            True,
+            False,
+            (8 <= tick <= 11) or (16 <= tick <= 19),
+            False,
+            False,
+        ),
+    )
+    assert seen_grains == {0, 1, 2}
+    assert (final_t >> 8) == 2
+
+
+@cocotb.test()
+async def test_t_reset_pulse_and_hold(dut):
+    """Verify narrow uio_in[0] t_reset pulse and multi-tick hold reset/hold t = 0 cleanly."""
+    final_t, seen_grains = await _run_transport_scenario(
+        dut,
+        total_ticks=40,
+        drive_tick=lambda tick: (
+            True,
+            tick in (8, 20),
+            False,
+            tick == 16,
+            24 <= tick <= 31,
+        ),
+    )
+    assert seen_grains == {0, 1}
+    assert final_t == 2
