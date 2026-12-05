@@ -9,10 +9,12 @@ Uses the Python bytebeat reference models (`FORMULAS`), `analog_model.R2RAdcMode
 """
 
 import array
+import difflib
 import filecmp
 import math
 import os
 from pathlib import Path
+import pprint
 import sys
 import wave
 
@@ -133,11 +135,12 @@ async def _wait_frames(dut, num_frames: int) -> None:
 
 
 async def collect_pwm(dut, num_samples: int):
-    """Capture one complete 256-clock ultrasonic PWM window inside each 1000-clock audio sample."""
+    """Capture one complete 256-clock ultrasonic PWM cycle inside each 1000-clock audio sample."""
+    # 1 audio sample = SAMPLE_CLKS (1000 clks @ 8 MHz = 8 kHz), while 1 PWM cycle = PWM_PERIOD
+    # (256 clks = 31.25 kHz). Wait 1 clock for registered pwm_audio output latency after State.pcm
+    # updates, capture 256 consecutive clocks (visiting count 0..255 once), then skip the rest.
     tail_clks = SAMPLE_CLKS - PWM_PERIOD - 1
     for _ in range(num_samples):
-        # Wait 1 clock for registered pwm_audio output to reflect the new sample, then capture
-        # 256 consecutive clocks (visiting every pwm_audio.count 0..255 exactly once).
         await RisingEdge(dut.clk)
         frame = []
         for _ in range(PWM_PERIOD):
@@ -302,14 +305,27 @@ async def test_end_to_end_mixed_signal(dut):
         label: str,
         exp_sample: list[int],
         pwm_frame: list[int],
+        pwm_phase: int,
         dac_mid: list[int],
         ua_mid: list[int],
         v_spice_mid: list[float] | None,
         cur_sels: tuple[int, int],
     ) -> tuple[float, float]:
-        got_sample = [sum((v >> ch) & 1 for v in pwm_frame) for ch in range(len(FORMULAS))]
-        assert got_sample == exp_sample, (
-            f"{label} PWM duty mismatch: got {got_sample}, expected {exp_sample}"
+        exp_frame = [
+            sum(
+                (((pwm_phase + k) % PWM_PERIOD) < exp_sample[ch]) << ch
+                for ch in range(len(FORMULAS))
+            )
+            for k in range(PWM_PERIOD)
+        ]
+        assert pwm_frame == exp_frame, f"{label} PWM mismatch:\n" + "\n".join(
+            difflib.unified_diff(
+                pprint.pformat(exp_frame).splitlines(),
+                pprint.pformat(pwm_frame).splitlines(),
+                fromfile="golden",
+                tofile=SIM_SUFFIX,
+                lineterm="",
+            )
         )
         exp_tracks = [exp_sample[p] for p in PWM_PINS]
         exp_dacs = [exp_tracks[cur_sels[0]], exp_tracks[cur_sels[1]]]
@@ -342,6 +358,8 @@ async def test_end_to_end_mixed_signal(dut):
         v_spice_mid: list[float] | None = None
         for cyc in range(SAMPLE_CLKS):
             await RisingEdge(dut.clk)
+            # Capture one complete 256-clock PWM cycle inside this 1000-clock audio sample
+            # (skipping cyc=0 for pwm_audio's 1-clock output register latency; 1000 % 256 != 0).
             if 1 <= cyc <= PWM_PERIOD:
                 assert dut.uo_out.value.is_resolvable
                 pwm_frame.append(int(dut.uo_out.value))
@@ -406,6 +424,7 @@ async def test_end_to_end_mixed_signal(dut):
                 f"Frame {frame_idx}",
                 exp_sample,
                 pwm_frame,
+                (frame_idx * SAMPLE_CLKS + 1) % PWM_PERIOD,
                 dac_mid,
                 ua_mid,
                 v_spice_mid,
@@ -475,6 +494,7 @@ async def test_end_to_end_mixed_signal(dut):
                 f"Restart frame {restart_idx}",
                 exp_sample,
                 pwm_frame,
+                (restart_idx * SAMPLE_CLKS + 1) % PWM_PERIOD,
                 dac_mid,
                 ua_mid,
                 v_spice_mid,
@@ -748,6 +768,8 @@ async def test_adc_ams_pvt(
             for cyc in range(SAMPLE_CLKS):
                 await RisingEdge(dut.clk)
                 if frame in (4, 8):
+                    # Count high clocks over one complete 256-clock PWM cycle inside this
+                    # 1000-clock audio sample (cyc=0 holds the prior sample's registered PWM bit).
                     if 1 <= cyc <= PWM_PERIOD:
                         uo = int(dut.uo_out.value)
                         for ch in range(len(FORMULAS)):
