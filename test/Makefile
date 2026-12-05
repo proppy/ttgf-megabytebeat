@@ -6,7 +6,7 @@ SIM ?= verilator
 FST ?= -fst # Use more efficient FST format (Icarus)
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = tt_um_proppy_megabytebeat.v pwm_audio.v megabytebeat.sv sc_adc_ramp_1ch_4b.v sc_r2r_dac_8bit.v r2r_ladder_4bit_sum.v r2r_ladder_8bit.v
+PROJECT_SOURCES = tt_um_proppy_megabytebeat.v pwm_audio.v clk_div.sv megabytebeat.sv sc_adc_ramp_1ch_4b.v sc_r2r_dac_8bit.v r2r_ladder_4bit_sum.v r2r_ladder_8bit.v
 
 ifneq ($(GATES),yes)
 

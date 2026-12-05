@@ -1,11 +1,11 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Timing constraints for TTGF26c 2x2 mixed-signal `tt_um_proppy_megabytebeat` (2.048 MHz).
+# Timing constraints for TTGF26c 2x2 mixed-signal `tt_um_proppy_megabytebeat` (8.000 MHz).
 # Mirrors LibreLane's base.sdc for digital I/O while:
 #   1. Excluding passive analog inout ports `ua[*]` from digital delay/load/driving-cell checks.
-#   2. Constraining `u_megabytebeat`'s /64 tick-enabled state registers as a 64-cycle multicycle path
-#      (keeping div64, rst_n, and 5x PWM strictly at 1-cycle).
+#   2. Constraining `u_megabytebeat`'s /250 tick-enabled state registers as a 250-cycle multicycle path
+#      (keeping div250, rst_n, and 5x ultrasonic PWM strictly at 1-cycle 125 ns).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
 
@@ -50,8 +50,8 @@ set_load $cap_load $dig_outputs
 set_false_path -from $ana_ports
 set_false_path -to $ana_ports
 
-# u_megabytebeat registers (state, t, pcm_bus) update strictly on tick_en = (div64 == 6'h3f) -> 64 cycles.
-# Keeping div64, rst_n, and 5x u_pwm* out of u_megabytebeat_regs holds them strictly at 1-cycle.
+# u_megabytebeat registers (state, t, pcm_bus) update strictly on tick_en = (div250 == 8'd249) -> 250 cycles (31.25 us).
+# Keeping div250, rst_n, and 5x u_pwm* out of u_megabytebeat_regs holds them strictly at 1-cycle (125 ns).
 set u_megabytebeat_regs {}
 foreach pin [all_registers -output_pins] {
     set net [get_nets -quiet -of_objects $pin]
@@ -66,9 +66,9 @@ foreach pin [all_registers -output_pins] {
     }
 }
 if { [llength $u_megabytebeat_regs] > 0 } {
-    puts "\[INFO\] Applying 64-cycle multicycle path to [llength $u_megabytebeat_regs] u_megabytebeat state registers."
-    set_multicycle_path -setup 64 -from $u_megabytebeat_regs -to $u_megabytebeat_regs
-    set_multicycle_path -hold  63 -from $u_megabytebeat_regs -to $u_megabytebeat_regs
+    puts "\[INFO\] Applying 250-cycle multicycle path to [llength $u_megabytebeat_regs] u_megabytebeat state registers."
+    set_multicycle_path -setup 250 -from $u_megabytebeat_regs -to $u_megabytebeat_regs
+    set_multicycle_path -hold  249 -from $u_megabytebeat_regs -to $u_megabytebeat_regs
 }
 
 set_clock_uncertainty $::env(CLOCK_UNCERTAINTY_CONSTRAINT) $clocks

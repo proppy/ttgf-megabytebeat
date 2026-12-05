@@ -38,8 +38,10 @@ import analog  # noqa: E402
 
 SAMPLE_RATE = 8000
 PWM_PERIOD = 256
-FREQ = SAMPLE_RATE * PWM_PERIOD
-PERIOD_PS = 488280  # ~2.048 MHz (= 64 * 32 kHz core tick = 256 * 8 kHz PWM)
+TICK_DIV = 250  # 8.000 MHz / 250 = 32.000 kHz core tick
+SAMPLE_CLKS = 4 * TICK_DIV  # 1000 clocks per exact 8000 Hz audio sample
+FREQ = SAMPLE_RATE * SAMPLE_CLKS  # 8.000 MHz
+PERIOD_PS = 125_000  # 8.000 MHz (= 250 * 32 kHz core tick = 1000 * 8 kHz audio; 31.25 kHz PWM)
 PWM_PINS = (0, 1, 2, 3, 7)
 ADC_IN_NETS = ("ua[0]", "ua[1]", "ua[2]", "ua[3]")
 DAC_OUT_NETS = ("ua[4]", "ua[5]")
@@ -128,29 +130,37 @@ def write_wav_16bit(path: Path, voltages: list[float], vdd: float) -> None:
 
 async def _wait_frames(dut, num_frames: int) -> None:
     if num_frames > 0:
-        await Timer(num_frames * PWM_PERIOD * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await Timer(num_frames * SAMPLE_CLKS * PERIOD_PS - PERIOD_PS // 2, unit="ps")
         await RisingEdge(dut.clk)
 
 
 async def collect_pwm(dut, num_samples: int):
+    """Capture one complete 256-clock ultrasonic PWM cycle inside each 1000-clock audio sample."""
+    # 1 audio sample = SAMPLE_CLKS (1000 clks @ 8 MHz = 8 kHz), while 1 PWM cycle = PWM_PERIOD
+    # (256 clks = 31.25 kHz). Wait 1 clock for registered pwm_audio output latency after State.pcm
+    # updates, capture 256 consecutive clocks (visiting count 0..255 once), then skip the rest.
+    tail_clks = SAMPLE_CLKS - PWM_PERIOD - 1
     for _ in range(num_samples):
+        await RisingEdge(dut.clk)
         frame = []
         for _ in range(PWM_PERIOD):
             await RisingEdge(dut.clk)
             assert dut.uo_out.value.is_resolvable
             frame.append(int(dut.uo_out.value))
         yield frame
+        await Timer(tail_clks * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
 
 
 async def collect_sample(dut, num_samples: int):
     async for frame in collect_pwm(dut, num_samples):
-        # count high cycles over each 256-clock period to recover the PWM duty cycle (8-bit PCM sample)
+        # count high cycles over each 256-clock window to recover the exact 8-bit PCM sample
         yield [sum((val >> ch) & 1 for val in frame) for ch in range(len(FORMULAS))]
 
 
 async def collect_dac(dut, dac: R2RDacModel, num_samples: int):
-    """Collect 2x 8-bit R-2R DAC codes and `ua[5:4]` MSBs once per PWM frame."""
-    half = PWM_PERIOD // 2
+    """Collect 2x 8-bit R-2R DAC codes and `ua[5:4]` MSBs once per 1000-clock audio sample."""
+    half = SAMPLE_CLKS // 2
     for _ in range(num_samples):
         await Timer(half * PERIOD_PS - PERIOD_PS // 2, unit="ps")
         await RisingEdge(dut.clk)
@@ -158,18 +168,18 @@ async def collect_dac(dut, dac: R2RDacModel, num_samples: int):
             dac.codes(),
             [int(dut.ua.value[4]), int(dut.ua.value[5])],
         )
-        await Timer((PWM_PERIOD - half) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await Timer((SAMPLE_CLKS - half) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
         await RisingEdge(dut.clk)
 
 
 async def collect_dac_ams(dut, ams: DacAmsBridge, num_samples: int):
-    """Collect continuous live `libngspice0` DAC voltages once per PWM frame."""
-    half = PWM_PERIOD // 2
+    """Collect continuous live `libngspice0` DAC voltages once per 1000-clock audio sample."""
+    half = SAMPLE_CLKS // 2
     for _ in range(num_samples):
         await Timer(half * PERIOD_PS - PERIOD_PS // 2, unit="ps")
         await RisingEdge(dut.clk)
         yield ams.voltages()
-        await Timer((PWM_PERIOD - half) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await Timer((SAMPLE_CLKS - half) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
         await RisingEdge(dut.clk)
 
 
@@ -249,7 +259,7 @@ async def test_reset_and_standby_power_gating(dut):
     adc.start()
     try:
         dut.rst_n.value = 1
-        await ClockCycles(dut.clk, 3 * PWM_PERIOD + 128)
+        await ClockCycles(dut.clk, 3 * SAMPLE_CLKS + SAMPLE_CLKS // 2)
         assert any(c != 0 for c in dac.codes()), f"Expected active DAC output, got {dac.codes()}"
 
         # Deselecting project (ena=0) combinationally clamps both DACs and all 4 ADCs without a clock edge.
@@ -295,14 +305,18 @@ async def test_end_to_end_mixed_signal(dut):
         label: str,
         exp_sample: list[int],
         pwm_frame: list[int],
+        pwm_phase: int,
         dac_mid: list[int],
         ua_mid: list[int],
         v_spice_mid: list[float] | None,
         cur_sels: tuple[int, int],
     ) -> tuple[float, float]:
         exp_frame = [
-            sum((count < exp_sample[ch]) << ch for ch in range(len(FORMULAS)))
-            for count in range(PWM_PERIOD)
+            sum(
+                (((pwm_phase + k) % PWM_PERIOD) < exp_sample[ch]) << ch
+                for ch in range(len(FORMULAS))
+            )
+            for k in range(PWM_PERIOD)
         ]
         assert pwm_frame == exp_frame, f"{label} PWM mismatch:\n" + "\n".join(
             difflib.unified_diff(
@@ -342,15 +356,18 @@ async def test_end_to_end_mixed_signal(dut):
         dac_mid: list[int] = []
         ua_mid: list[int] = []
         v_spice_mid: list[float] | None = None
-        for cyc in range(PWM_PERIOD):
+        for cyc in range(SAMPLE_CLKS):
             await RisingEdge(dut.clk)
-            assert dut.uo_out.value.is_resolvable
-            pwm_frame.append(int(dut.uo_out.value))
-            # Mid-frame CV update (clock 32, before tick_en at clock 63): verifies registered
+            # Capture one complete 256-clock PWM cycle inside this 1000-clock audio sample
+            # (skipping cyc=0 for pwm_audio's 1-clock output register latency; 1000 % 256 != 0).
+            if 1 <= cyc <= PWM_PERIOD:
+                assert dut.uo_out.value.is_resolvable
+                pwm_frame.append(int(dut.uo_out.value))
+            # Mid-tick CV update (clock 125, before tick_en at clock 249): verifies registered
             # State.pcm holds the in-flight PWM/DAC frame glitch-free while the new sweep starts.
-            if mid_cv is not None and cyc == 32:
+            if mid_cv is not None and cyc == TICK_DIV // 2:
                 _drive_cv(mid_cv)
-            if cyc == PWM_PERIOD // 2:
+            if cyc == SAMPLE_CLKS // 2:
                 dac_mid = dac.codes()
                 ua_mid = [int(dut.ua.value[4]), int(dut.ua.value[5])]
                 if mixed_ams is not None and dac_ams is not None:
@@ -407,6 +424,7 @@ async def test_end_to_end_mixed_signal(dut):
                 f"Frame {frame_idx}",
                 exp_sample,
                 pwm_frame,
+                (frame_idx * SAMPLE_CLKS + 1) % PWM_PERIOD,
                 dac_mid,
                 ua_mid,
                 v_spice_mid,
@@ -425,7 +443,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
         max_standby_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
-            await Timer(25, unit="us")
+            await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (< 1 core tick = 250 clks)
             standby_v = dac_ams.voltages()
             max_standby_mv = max(abs(v) for v in standby_v) * 1e3
             assert max_standby_mv < 1.0, f"Standby V_spice={standby_v} exceeds 1 mV"
@@ -438,7 +456,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [(c >> 7) & 1 for c in active_codes]
         max_ena_recover_lsb = 0.0
         if mixed_ams is not None and dac_ams is not None:
-            await Timer(25, unit="us")
+            await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (still within same audio frame)
             lsb = dac_ams.vdd / 256.0
             for ch, (code, v_got) in enumerate(zip(active_codes, dac_ams.voltages(), strict=True)):
                 err_lsb = abs(v_got - code * lsb) / lsb
@@ -458,7 +476,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
         max_reset_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
-            await Timer(25, unit="us")
+            await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz
             reset_v = dac_ams.voltages()
             max_reset_mv = max(abs(v) for v in reset_v) * 1e3
             assert max_reset_mv < 1.0, f"Mid-stream rst_n=0 V_spice={reset_v} exceeds 1 mV"
@@ -476,6 +494,7 @@ async def test_end_to_end_mixed_signal(dut):
                 f"Restart frame {restart_idx}",
                 exp_sample,
                 pwm_frame,
+                (restart_idx * SAMPLE_CLKS + 1) % PWM_PERIOD,
                 dac_mid,
                 ua_mid,
                 v_spice_mid,
@@ -526,7 +545,7 @@ async def test_dac_ams_dc_vs_tran(dut, start: int, end: int):
         await _wait_frames(dut, 1 + start)
 
         count = end - start
-        win_ns = (count + 4) * PWM_PERIOD * PERIOD_PS / 1000.0
+        win_ns = (count + 4) * SAMPLE_CLKS * PERIOD_PS / 1000.0
         await ams.start(duration_ns=win_ns, analog_vcd=None)
         try:
             dac_task = cocotb.start_soon(_collect(collect_dac(dut, dac, count)))
@@ -612,7 +631,7 @@ async def test_dac_ams_pvt(
         await _wait_frames(dut, 1 + start)
 
         count = end - start
-        win_ns = (count + 4) * PWM_PERIOD * PERIOD_PS / 1000.0
+        win_ns = (count + 4) * SAMPLE_CLKS * PERIOD_PS / 1000.0
         await ams.start(duration_ns=win_ns, analog_vcd=None)
         try:
             dac_task = cocotb.start_soon(_collect(collect_dac(dut, dac, count)))
@@ -746,13 +765,16 @@ async def test_adc_ams_pvt(
 
             pwm_ones = [0] * len(FORMULAS)
             dac_mid = None
-            for cyc in range(PWM_PERIOD):
+            for cyc in range(SAMPLE_CLKS):
                 await RisingEdge(dut.clk)
                 if frame in (4, 8):
-                    uo = int(dut.uo_out.value)
-                    for ch in range(len(FORMULAS)):
-                        pwm_ones[ch] += (uo >> ch) & 1
-                    if cyc == PWM_PERIOD // 2:
+                    # Count high clocks over one complete 256-clock PWM cycle inside this
+                    # 1000-clock audio sample (cyc=0 holds the prior sample's registered PWM bit).
+                    if 1 <= cyc <= PWM_PERIOD:
+                        uo = int(dut.uo_out.value)
+                        for ch in range(len(FORMULAS)):
+                            pwm_ones[ch] += (uo >> ch) & 1
+                    if cyc == SAMPLE_CLKS // 2:
                         dac_mid = dac.codes()
 
             if frame == 4:
@@ -799,7 +821,7 @@ async def test_wav(dut):
     try:
         dut.rst_n.value = 1
         # Advance to the first posedge sampling rst_n == 1, then skip Frame 0 (reset State.pcm == 0).
-        await ClockCycles(dut.clk, 1 + PWM_PERIOD)
+        await ClockCycles(dut.clk, 1 + SAMPLE_CLKS)
 
         pwm_task = cocotb.start_soon(_collect(collect_sample(dut, num_samples)))
         dac_task = cocotb.start_soon(_collect(collect_dac(dut, dac, num_samples)))

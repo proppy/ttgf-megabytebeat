@@ -18,7 +18,7 @@
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
-  "CLOCK_PERIOD": 488,
+  "CLOCK_PERIOD": 125,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
@@ -37,6 +37,7 @@
   "VERILOG_FILES": [
     "dir::tt_um_proppy_megabytebeat.v",
     "dir::pwm_audio.v",
+    "dir::clk_div.sv",
     "dir::megabytebeat.sv",
     "dir::sc_adc_ramp_1ch_4b.v",
     "dir::sc_r2r_dac_8bit.v"

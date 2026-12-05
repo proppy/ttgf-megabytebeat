@@ -12,6 +12,8 @@ from pathlib import Path
 REQUIRED_SRC_FILES = (
     "adc_ramp.x",
     "bytebeat.x",
+    "clk_div.x",
+    "clk_div.v",
     "dac.x",
     "megabytebeat.x",
     "megabytebeat.ir",

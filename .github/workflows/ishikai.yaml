@@ -26,11 +26,29 @@ jobs:
           verilog-module-name: megabytebeat
           verilog-reset-signal-name: reset
           use-system-verilog: false
-          clock-period-ps: 30517500
+          clock-period-ps: 31250000
           delay-model: gf180mcu_5v0
           area-model: gf180mcu_5v0
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat-ishikai
+
+      - name: Generate Verilog for clk_div
+        uses: ./.github/actions/xls-action
+        with:
+          xls-repo: proppy/xls
+          xls-version: v0.0.0-11264-g628b096fe
+          dslx-path: src/clk_div.x
+          dslx-top: ClkDiv250
+          ir-path: src/clk_div.ir
+          opt-ir-path: src/clk_div.opt.ir
+          verilog-path: src/clk_div.v
+          verilog-module-name: clk_div
+          verilog-reset-signal-name: reset
+          use-system-verilog: false
+          clock-period-ps: 125000
+          delay-model: gf180mcu_5v0
+          area-model: gf180mcu_5v0
+          artifact-name: xls-generated-clk-div-ishikai
 
       - name: Setup GF180MCU PDK (ISHI-KAI LibreLane 3.1)
         uses: TinyTapeout/ciel-action@v1
