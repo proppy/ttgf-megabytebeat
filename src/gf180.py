@@ -31,6 +31,7 @@ LYP_PATH = GF180_DIR / "libs.tech/klayout/tech/gf180mcu.lyp"
 # GF180MCU 7T 5V0 standard cells used by mixed-signal ADC/DAC wrappers
 CLKBUF_20_CELL = f"{SC_LIB}__clkbuf_20"
 CLKINV_12_CELL = f"{SC_LIB}__clkinv_12"
+TIEH_CELL = f"{SC_LIB}__tieh"
 TIEL_CELL = f"{SC_LIB}__tiel"
 AOI21_1_CELL = f"{SC_LIB}__aoi21_1"
 INV_1_CELL = f"{SC_LIB}__inv_1"
