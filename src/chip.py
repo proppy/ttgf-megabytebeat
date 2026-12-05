@@ -86,22 +86,41 @@ def _xls_inst_key(name: str) -> list[int | str]:
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", norm)]
 
 
+def _find_macro_instances(verilog_path: Path, core_inst: str, cell_name: str) -> list[str]:
+    """Walk Verilog module hierarchy from `megabytebeat` to find all `cell_name` instances."""
+    text = verilog_path.read_text(encoding="utf-8")
+    modules: dict[str, str] = {
+        m.group(1): m.group(2)
+        for m in re.finditer(r"\bmodule\s+(\w+)\b[\s\S]*?;([\s\S]*?)\bendmodule\b", text)
+    }
+    top = "megabytebeat" if "megabytebeat" in modules else next(reversed(modules), "")
+    found: list[tuple[str, str]] = []
+
+    def _walk(mod_name: str, prefix: str) -> None:
+        body = modules.get(mod_name, "")
+        for inst in re.findall(rf"\b{re.escape(cell_name)}\s+(\w+)\s*\(", body):
+            found.append((inst, f"{prefix}.{inst}.u_r2r"))
+        for sub_mod in modules:
+            if sub_mod == mod_name:
+                continue
+            for sub_inst in re.findall(rf"\b{re.escape(sub_mod)}\s+(\w+)\s*\(", body):
+                _walk(sub_mod, f"{prefix}.{sub_inst}")
+
+    _walk(top, core_inst)
+    return [path for _, path in sorted(found, key=lambda item: _xls_inst_key(item[0]))]
+
+
 def find_adc_macro_instances(verilog_path: Path, core_inst: str) -> list[str]:
     """Discover XLS #[extern_verilog] `sc_adc_ramp_1ch_4b` instance paths in channel order."""
-    matches = re.findall(
-        r"\bsc_adc_ramp_1ch_4b\s+(\w+)\s*\(", verilog_path.read_text(encoding="utf-8")
-    )
-    return [f"{core_inst}.{inst}.u_r2r" for inst in sorted(matches, key=_xls_inst_key)]
+    return _find_macro_instances(verilog_path, core_inst, "sc_adc_ramp_1ch_4b")
 
 
 def find_dac_macro_instances(verilog_path: Path, core_inst: str) -> list[str]:
     """Discover XLS #[extern_verilog] `sc_r2r_dac_8bit` instance paths in natural channel order."""
-    matches = re.findall(
-        r"\bsc_r2r_dac_8bit\s+(\w+)\s*\(", verilog_path.read_text(encoding="utf-8")
-    )
-    if not matches:
+    paths = _find_macro_instances(verilog_path, core_inst, "sc_r2r_dac_8bit")
+    if not paths:
         raise RuntimeError(f"No sc_r2r_dac_8bit instances found in {verilog_path}")
-    return [f"{core_inst}.{inst}.u_r2r" for inst in sorted(matches, key=_xls_inst_key)]
+    return paths
 
 
 def _build_macro_specs(verilog_path: Path, core_inst: str) -> list[_AnalogMacroSpec]:

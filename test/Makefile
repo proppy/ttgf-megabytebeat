@@ -55,8 +55,10 @@ COCOTB_TEST_MODULES = test
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
 # Override cocotb's global --public-flat-rw after Makefile.sim includes it, using scoped verilator.vlt.
+# Raise Verilator's symbol-hashing threshold above 128 chars so 4-dot escaped GL macro paths
+# (from spawned parametric sub-procs) keep distinct VPI scope names instead of hashing to `u_r2r`.
 ifeq ($(SIM),verilator)
-COMPILE_ARGS += --no-public-flat-rw --no-timing
+COMPILE_ARGS += --no-public-flat-rw --no-timing --comp-limit-syms 256
 BUILD_ARGS   += -j$(shell nproc)
 ifeq ($(GATES),yes)
 BUILD_ARGS   += OPT_FAST=-O1 OPT_GLOBAL=-O1
