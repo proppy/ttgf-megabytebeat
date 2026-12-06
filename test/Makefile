@@ -8,6 +8,25 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = tt_um_proppy_megabytebeat.v input_sync.v pwm_audio.v clk_div.sv megabytebeat.sv sc_adc_ramp_1ch_4b.v sc_r2r_dac_8bit.v r2r_ladder_4bit_sum.v r2r_ladder_8bit.v
 
+SDF_HEADER := (DELAYFILE
+ifneq ($(SDF_FILE),)
+ifneq ($(GATES),yes)
+$(error SDF_FILE requires GATES=yes)
+endif
+ifneq ($(SIM),icarus)
+$(error SDF_FILE is only supported with SIM=icarus, not SIM=$(SIM))
+endif
+ifneq ($(words $(SDF_FILE)),1)
+$(error SDF_FILE path must not contain whitespace: '$(SDF_FILE)')
+endif
+ifeq ($(shell test -f '$(SDF_FILE)' && test -r '$(SDF_FILE)' && echo ok),)
+$(error SDF_FILE '$(SDF_FILE)' does not exist or is not a readable regular file)
+endif
+ifeq ($(shell test -s '$(SDF_FILE)' && grep -qF '$(SDF_HEADER)' '$(SDF_FILE)' && echo ok),)
+$(error SDF_FILE '$(SDF_FILE)' is empty or missing $(SDF_HEADER) header)
+endif
+endif
+
 ifneq ($(GATES),yes)
 
 # RTL simulation:
@@ -24,12 +43,6 @@ COMPILE_ARGS    += -DGL_TEST
 COMPILE_ARGS    += -DUSE_POWER_PINS
 COMPILE_ARGS    += -DSIM
 ifneq ($(SDF_FILE),)
-ifeq ($(SIM),verilator)
-$(error SDF_FILE is only supported with SIM=icarus, not SIM=verilator)
-endif
-ifeq ($(wildcard $(SDF_FILE)),)
-$(error SDF_FILE '$(SDF_FILE)' does not exist)
-endif
 SDF_TIMING      ?= max
 ifeq ($(filter $(SDF_TIMING),min typ max),)
 $(error SDF_TIMING must be one of: min typ max (got '$(SDF_TIMING)'))

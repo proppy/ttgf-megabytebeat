@@ -565,3 +565,134 @@ def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     out_fail = capsys.readouterr()
     assert rc_fail == 1
     assert "SDC Multicycle Audit FAIL" in out_fail.err
+
+
+# ---------------------------------------------------------------------------
+# 5. Soundness & evaluator edge-case tests
+# ---------------------------------------------------------------------------
+
+
+def test_rejects_duplicate_combinational_drivers_on_same_net(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    dup = """\
+      gf180mcu_fd_sc_mcu7t5v0__tieh u_bad_short (.Z(tick_en));
+    """
+    nl = tmp_path / "dup_comb.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=dup), encoding="utf-8")
+
+    with pytest.raises(csm.AuditError, match="Multiple drivers on net 'tick_en'"):
+        csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+
+
+def test_rejects_duplicate_dff_and_comb_driver_on_same_net(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    dup = """\
+      gf180mcu_fd_sc_mcu7t5v0__tieh u_short_q (.Z(pcm_bus[0]));
+    """
+    nl = tmp_path / "dup_dff_comb.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=dup), encoding="utf-8")
+
+    with pytest.raises(csm.AuditError, match=r"Multiple drivers on net 'pcm_bus\[0\]'"):
+        csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+
+
+def test_rejects_internal_driver_on_input_only_port(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    drv_in = """\
+      gf180mcu_fd_sc_mcu7t5v0__tieh u_drive_input (.Z(ui_in[0]));
+    """
+    nl = tmp_path / "drv_input.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=drv_in), encoding="utf-8")
+
+    with pytest.raises(csm.AuditError, match=r"drives input-only port 'ui_in\[0\]'"):
+        csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+
+
+def test_rejects_odd_clkinv_inversion_on_matched_ff(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    inv_ff = """\
+      gf180mcu_fd_sc_mcu7t5v0__clkinv_1 u_bad_clkinv (.I(clk_leaf), .ZN(clk_inv));
+      gf180mcu_fd_sc_mcu7t5v0__mux2_1 u_inv_mux (
+        .I0(\\u_megabytebeat.inv_reg ), .I1(ui_in[2]), .S(tick_en), .Z(inv_reg_d)
+      );
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_inv_clk_ (
+        .CLK(clk_inv), .D(inv_reg_d), .Q(\\u_megabytebeat.inv_reg )
+      );
+    """
+    nl = tmp_path / "odd_clkinv.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=inv_ff), encoding="utf-8")
+
+    with pytest.raises(csm.AuditError, match=r"_ff_inv_clk_.*clock polarity/root invalid.*True"):
+        csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+
+
+def test_accepts_even_clkinv_pair_on_matched_ff(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    even_ff = """\
+      gf180mcu_fd_sc_mcu7t5v0__clkinv_1 u_clkinv1 (.I(clk_leaf), .ZN(clk_inv1));
+      gf180mcu_fd_sc_mcu7t5v0__clkinv_1 u_clkinv2 (.I(clk_inv1), .ZN(clk_inv2));
+      gf180mcu_fd_sc_mcu7t5v0__mux2_1 u_even_mux (
+        .I0(\\u_megabytebeat.even_reg ), .I1(ui_in[2]), .S(tick_en), .Z(even_reg_d)
+      );
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_even_clk_ (
+        .CLK(clk_inv2), .D(even_reg_d), .Q(\\u_megabytebeat.even_reg )
+      );
+    """
+    nl = tmp_path / "even_clkinv.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=even_ff), encoding="utf-8")
+
+    report = csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+    assert report.matched_count == 4
+
+
+def test_rejects_falling_edge_clkn_dff_as_matched_ff(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    clkn_ff = """\
+      gf180mcu_fd_sc_mcu7t5v0__mux2_1 u_clkn_mux (
+        .I0(\\u_megabytebeat.neg_reg ), .I1(ui_in[2]), .S(tick_en), .Z(neg_reg_d)
+      );
+      gf180mcu_fd_sc_mcu7t5v0__dffnrnq_1 _ff_neg_clk_ (
+        .CLKN(clk_leaf), .D(neg_reg_d), .RN(rst_n), .Q(\\u_megabytebeat.neg_reg )
+      );
+    """
+    nl = tmp_path / "clkn_dff.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=clkn_ff), encoding="utf-8")
+
+    with pytest.raises(csm.AuditError, match=r"_ff_neg_clk_.*clock polarity/root invalid.*CLKN"):
+        csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+
+
+def test_icg_mode_rejects_inverted_clock_on_icg_and_dff(tmp_path: Path) -> None:
+    sdc = _make_sdc(tmp_path, setup=4)
+    inv_matched = """\
+      gf180mcu_fd_sc_mcu7t5v0__clkinv_1 u_bad_gclk_inv (.I(gclk_leaf), .ZN(gclk_inv));
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_gclk_inv_ (
+        .CLK(gclk_inv), .D(ena), .Q(\\u_megabytebeat.inv_gclk )
+      );
+    """
+    nl = tmp_path / "icg_inv.nl.v"
+    nl.write_text(_mod4_icg_netlist(extra_cells=inv_matched), encoding="utf-8")
+
+    with pytest.raises(csm.AuditError, match="NOT clocked by ICG 'u_icg'.*_ff_gclk_inv_"):
+        csm.audit_sdc_multicycle(nl, sdc, mode="icg")
+
+
+def test_driven_output_port_with_internal_fanout_passes(tmp_path: Path) -> None:
+    """Output port driven by comb gate and read internally must evaluate via its driver, not X."""
+    sdc = _make_sdc(tmp_path, setup=4)
+    # Drive output port uo_out[1] from tick_en, then feed uo_out[1] as the mux select of a matched FF.
+    out_fanout = """\
+      // /* ensure line-comment containing block-comment opener does not swallow following cells
+      gf180mcu_fd_sc_mcu7t5v0__buf_1 u_out_tick (.I(tick_en), .Z(uo_out[1]));
+      gf180mcu_fd_sc_mcu7t5v0__mux2_1 u_out_mux (
+        .I0(\\u_megabytebeat.out_fan ), .I1(ui_in[2]), .S(uo_out[1]), .Z(out_fan_d)
+      );
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_out_fan_ (
+        .CLK(clk_leaf), .D(out_fan_d), .Q(\\u_megabytebeat.out_fan )
+      );
+    """
+    nl = tmp_path / "out_fanout.v"
+    nl.write_text(_mod4_enable_netlist(extra_cells=out_fanout), encoding="utf-8")
+
+    report = csm.audit_sdc_multicycle(nl, sdc, mode="enable")
+    assert report.matched_count == 4

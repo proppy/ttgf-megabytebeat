@@ -43,6 +43,7 @@ import sys
 PG_PINS: frozenset[str] = frozenset({"VDD", "VNW", "VPW", "VSS", "VPWR", "VGND"})
 
 CLK_TREE_CELLS: frozenset[str] = frozenset({"clkbuf", "clkinv", "buf", "inv"})
+CLK_INV_CELLS: frozenset[str] = frozenset({"clkinv", "inv"})
 
 IGNORED_CELL_PREFIXES: tuple[str, ...] = (
     "fill",
@@ -176,6 +177,8 @@ class Netlist:
 
     top_module: str
     ports: set[str]
+    input_ports: set[str]
+    output_ports: set[str]
     assigns: dict[str, str]
     cells: list[CellInst]
     dffs: list[DffInst]
@@ -247,8 +250,7 @@ def is_ignored_cell(base_type: str) -> bool:
 
 def _strip_verilog_comments_and_attrs(text: str) -> str:
     """Strip `/* ... */`, `// ...`, and `(* ... *)` Verilog attributes."""
-    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
-    text = re.sub(r"//[^\n]*", " ", text)
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.DOTALL)
     text = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.DOTALL)
     return text
 
@@ -424,7 +426,9 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
     mod_name = normalize_ident(selected.group(1))
     body = selected.group(2)
 
-    ports: set[str] = set()
+    input_only_ports: set[str] = set()
+    inout_ports: set[str] = set()
+    output_ports: set[str] = set()
     assigns: dict[str, str] = {}
     cells: list[CellInst] = []
     dffs: list[DffInst] = []
@@ -433,11 +437,28 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
     unknown_cells: list[CellInst] = []
     dff_by_out_net: dict[str, tuple[DffInst, str]] = {}
     icg_by_out_net: dict[str, IcgInst] = {}
+    drivers: dict[str, str] = {}
+
+    def _register_driver(net: str, desc: str) -> None:
+        if net in {"1'b0", "1'b1"}:
+            raise AuditError(f"Driver {desc} cannot drive constant '{net}'")
+        if net in input_only_ports:
+            raise AuditError(f"Internal driver {desc} drives input-only port '{net}'")
+        prev = drivers.get(net)
+        if prev is not None:
+            raise AuditError(f"Multiple drivers on net '{net}': {prev} and {desc}")
+        drivers[net] = desc
 
     for stmt in _split_verilog_statements(body):
         first = stmt.split(None, 1)[0]
-        if first in {"input", "output", "inout"}:
-            _parse_port_decl(stmt, ports)
+        if first == "input":
+            _parse_port_decl(stmt, input_only_ports)
+            continue
+        if first == "inout":
+            _parse_port_decl(stmt, inout_ports)
+            continue
+        if first == "output":
+            _parse_port_decl(stmt, output_ports)
             continue
         if first in {"wire", "reg", "tri", "localparam", "parameter", "integer"}:
             continue
@@ -445,12 +466,14 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
             for net in stmt[len("supply0") :].split(","):
                 n = normalize_ident(net)
                 if n:
+                    _register_driver(n, "supply0")
                     assigns[n] = "1'b0"
             continue
         if first == "supply1":
             for net in stmt[len("supply1") :].split(","):
                 n = normalize_ident(net)
                 if n:
+                    _register_driver(n, "supply1")
                     assigns[n] = "1'b1"
             continue
         if first == "assign":
@@ -459,6 +482,7 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
                 raise AuditError(f"Malformed assign statement: {stmt!r}")
             lhs = normalize_ident(m_asgn.group(1))
             rhs = normalize_ident(m_asgn.group(2))
+            _register_driver(lhs, f"assign {lhs} = {rhs}")
             assigns[lhs] = rhs
             continue
 
@@ -487,8 +511,10 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
             )
             dffs.append(dff)
             if dff.q_net is not None:
+                _register_driver(dff.q_net, f"{cell.cell_type} {cell.inst_name}.Q")
                 dff_by_out_net[dff.q_net] = (dff, "Q")
             if dff.qn_net is not None:
+                _register_driver(dff.qn_net, f"{cell.cell_type} {cell.inst_name}.QN")
                 dff_by_out_net[dff.qn_net] = (dff, "QN")
             continue
 
@@ -506,6 +532,7 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
                 q_net=cell.pins["Q"],
             )
             icgs.append(icg)
+            _register_driver(icg.q_net, f"{cell.cell_type} {cell.inst_name}.Q")
             icg_by_out_net[icg.q_net] = icg
             continue
 
@@ -513,6 +540,7 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
             for out_pin in COMB_OUTPUT_PINS[base]:
                 out_net = cell.pins.get(out_pin)
                 if out_net is not None:
+                    _register_driver(out_net, f"{cell.cell_type} {cell.inst_name}.{out_pin}")
                     comb_drivers[out_net] = (cell, out_pin)
             continue
 
@@ -520,14 +548,14 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
         # indexed, so any evaluated net touched by it raises an explicit AuditError.
         unknown_cells.append(cell)
 
-    known_driven = (
-        set(comb_drivers)
-        | set(dff_by_out_net)
-        | set(icg_by_out_net)
-        | set(assigns)
-        | ports
-        | {"1'b0", "1'b1"}
-    )
+    for net, desc in drivers.items():
+        if net in input_only_ports:
+            raise AuditError(f"Internal driver {desc} drives input-only port '{net}'")
+
+    input_ports = input_only_ports | inout_ports
+    ports = input_ports | output_ports
+
+    known_driven = set(drivers) | input_ports | {"1'b0", "1'b1"}
     unknown_drivers: dict[str, CellInst] = {}
     for cell in unknown_cells:
         cand_nets = [
@@ -543,6 +571,8 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
     return Netlist(
         top_module=mod_name,
         ports=ports,
+        input_ports=input_ports,
+        output_ports=output_ports,
         assigns=assigns,
         cells=cells,
         dffs=dffs,
@@ -854,8 +884,6 @@ class KleeneEvaluator:
             return self.val_0
         if net == "1'b1":
             return self.val_1
-        if net in self.netlist.ports:
-            return self.val_x
         if net in self.netlist.dff_by_out_net or net in self.netlist.icg_by_out_net:
             return self.val_x
 
@@ -874,6 +902,8 @@ class KleeneEvaluator:
                     f"Unknown logic cell '{bad.cell_type}' (instance '{bad.inst_name}') "
                     f"encountered while evaluating net '{net}'"
                 )
+            elif net in self.netlist.input_ports:
+                res = self.val_x
             else:
                 res = self.val_x
         finally:
@@ -1058,37 +1088,44 @@ class KleeneEvaluator:
 # ---------------------------------------------------------------------------
 
 
-def _trace_clock_root(netlist: Netlist, start_net: str) -> tuple[str, str]:
-    """Trace a clock net backward through pure clock buffers/inverters & assigns."""
+def _trace_clock_root(netlist: Netlist, start_net: str) -> tuple[str, str, bool]:
+    """Trace a clock net backward through pure clock buffers/inverters & assigns.
+
+    Returns `(kind, name, inverted)` where `inverted` is True iff an odd number of
+    inverters (`clkinv`/`inv`) lie between the root and `start_net`.
+    """
     cur = start_net
+    inverted = False
     seen: set[str] = set()
     while True:
         if cur in seen:
             raise AuditError(f"Clock tree cycle detected at net '{cur}'")
         seen.add(cur)
 
-        if cur in netlist.ports:
-            return ("port", cur)
         if cur in netlist.icg_by_out_net:
-            return ("icg", netlist.icg_by_out_net[cur].inst_name)
+            return ("icg", netlist.icg_by_out_net[cur].inst_name, inverted)
         if cur in netlist.assigns:
             cur = netlist.assigns[cur]
             continue
         if cur in netlist.comb_drivers:
             cell, _ = netlist.comb_drivers[cur]
             if cell.base_type in CLK_TREE_CELLS and "I" in cell.pins:
+                if cell.base_type in CLK_INV_CELLS:
+                    inverted = not inverted
                 cur = cell.pins["I"]
                 continue
-            return ("cell", f"{cell.cell_type}:{cell.inst_name}")
+            return ("cell", f"{cell.cell_type}:{cell.inst_name}", inverted)
         if cur in netlist.dff_by_out_net:
             dff, pin = netlist.dff_by_out_net[cur]
-            return ("dff", f"{dff.inst_name}.{pin}")
+            return ("dff", f"{dff.inst_name}.{pin}", inverted)
         if cur in netlist.unknown_drivers:
             bad = netlist.unknown_drivers[cur]
             raise AuditError(
                 f"Unknown cell '{bad.cell_type}' (instance '{bad.inst_name}') in clock tree of '{start_net}'"
             )
-        return ("unknown", cur)
+        if cur in netlist.input_ports:
+            return ("port", cur, inverted)
+        return ("unknown", cur, inverted)
 
 
 def _match_sdc_dffs(
@@ -1193,19 +1230,19 @@ def _prove_clk_div_modulo_n(
 
     for bit, (dff, _) in enumerate(cnt_ffs):
         root = _trace_clock_root(netlist, dff.clk_net)
-        if root != ("port", clk_port):
+        if dff.clk_pin != "CLK" or root != ("port", clk_port, False):
             raise AuditError(
-                f"u_clk_div counter FF bit {bit} ('{dff.inst_name}') clock traces to {root}, "
-                f"expected ('port', '{clk_port}')"
+                f"u_clk_div counter FF bit {bit} ('{dff.inst_name}') clock polarity/root invalid: "
+                f"pin={dff.clk_pin}, root={root}, expected pin='CLK', root=('port', '{clk_port}', False)"
             )
 
     all_n = (1 << modulus) - 1
     overrides = _counter_bit_overrides(cnt_ffs, range(modulus))
-    if rst_n_port not in netlist.ports:
+    if rst_n_port not in netlist.input_ports:
         raise AuditError(f"Reset port '{rst_n_port}' not found in module '{netlist.top_module}'")
     overrides[rst_n_port] = (0, all_n)
     if mode == "icg":
-        if ena_port not in netlist.ports:
+        if ena_port not in netlist.input_ports:
             raise AuditError(f"Enable port '{ena_port}' not found in module '{netlist.top_module}'")
         overrides[ena_port] = (0, all_n)
 
@@ -1280,10 +1317,10 @@ def _audit_enable_mode(
     # Pre-evaluate every matched FF's D/RN/SETN once under Pass 1 to populate deterministic memo.
     for dff in matched:
         root = _trace_clock_root(netlist, dff.clk_net)
-        if root != ("port", clk_port):
+        if dff.clk_pin != "CLK" or root != ("port", clk_port, False):
             raise AuditError(
-                f"Matched FF '{dff.inst_name}' ({dff.primary_net}) clock traces to {root}, "
-                f"expected ('port', '{clk_port}')"
+                f"Matched FF '{dff.inst_name}' ({dff.primary_net}) clock polarity/root invalid: "
+                f"pin={dff.clk_pin}, root={root}, expected pin='CLK', root=('port', '{clk_port}', False)"
             )
         if dff.rn_net is not None:
             rn_val = base_ev.eval_net(dff.rn_net)
@@ -1353,6 +1390,12 @@ def _audit_enable_mode(
     cnt_inst_names = {dff.inst_name for dff, _ in cnt_ffs}
     missed_tick_gated: list[str] = []
     for dff in unmatched:
+        root = _trace_clock_root(netlist, dff.clk_net)
+        if dff.clk_pin != "CLK" or root != ("port", clk_port, False):
+            raise AuditError(
+                f"Unmatched FF '{dff.inst_name}' ({dff.primary_net}) clock polarity/root invalid: "
+                f"pin={dff.clk_pin}, root={root}, expected pin='CLK', root=('port', '{clk_port}', False)"
+            )
         if dff.inst_name in cnt_inst_names:
             continue
         ev0 = KleeneEvaluator(
@@ -1397,9 +1440,10 @@ def _audit_icg_mode(
         )
 
     icg_clk_root = _trace_clock_root(netlist, icg.clk_net)
-    if icg_clk_root != ("port", clk_port):
+    if icg_clk_root != ("port", clk_port, False):
         raise AuditError(
-            f"ICG '{icg.inst_name}' CLK pin traces to {icg_clk_root}, expected ('port', '{clk_port}')"
+            f"ICG '{icg.inst_name}' CLK pin traces to {icg_clk_root}, "
+            f"expected ('port', '{clk_port}', False)"
         )
 
     # Verify TE == 0 unconditionally (all inputs & FFs = X).
@@ -1449,23 +1493,28 @@ def _audit_icg_mode(
     bad_matched: list[str] = []
     for dff in matched:
         root = _trace_clock_root(netlist, dff.clk_net)
-        if root != ("icg", icg.inst_name):
-            bad_matched.append(f"{dff.inst_name} ({dff.primary_net}) -> {root}")
+        if dff.clk_pin != "CLK" or root != ("icg", icg.inst_name, False):
+            bad_matched.append(
+                f"{dff.inst_name} ({dff.primary_net}) -> pin={dff.clk_pin}, root={root}"
+            )
     if bad_matched:
         raise AuditError(
-            f"{len(bad_matched)} SDC-matched FF(s) are NOT clocked by ICG '{icg.inst_name}': "
-            f"{bad_matched[:8]}"
+            f"{len(bad_matched)} SDC-matched FF(s) are NOT clocked by ICG '{icg.inst_name}' "
+            f"(rising-edge): {bad_matched[:8]}"
         )
 
     bad_unmatched: list[str] = []
     for dff in unmatched:
         root = _trace_clock_root(netlist, dff.clk_net)
-        if root != ("port", clk_port):
-            bad_unmatched.append(f"{dff.inst_name} ({dff.primary_net}) -> {root}")
+        if dff.clk_pin != "CLK" or root != ("port", clk_port, False):
+            bad_unmatched.append(
+                f"{dff.inst_name} ({dff.primary_net}) -> pin={dff.clk_pin}, root={root}"
+            )
     if bad_unmatched:
         raise AuditError(
             f"{len(bad_unmatched)} unmatched FF(s) are NOT clocked by primary port '{clk_port}' "
-            f"(possible gclk FF missed by SDC regex): {bad_unmatched[:8]}"
+            f"(rising-edge; possible gclk FF missed by SDC regex or clock inversion): "
+            f"{bad_unmatched[:8]}"
         )
 
 
