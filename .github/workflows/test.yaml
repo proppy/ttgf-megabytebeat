@@ -48,6 +48,14 @@ jobs:
           uv run python src/dac.py
           uv run python src/adc.py
 
+      - name: Verify 8-bit DAC & 4-bit ADC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run pytest test/test_monte_carlo.py -v
+          uv run python src/dac.py --mc 50
+          uv run python src/adc.py --mc 50
+
       - name: Generate SystemVerilog for megabytebeat
         uses: ./.github/actions/xls-action
         with:
