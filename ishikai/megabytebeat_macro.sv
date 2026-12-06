@@ -111,6 +111,9 @@ module megabytebeat_macro (
     wire        t_rst_rdy;
     wire        adc_rdy;
     wire        dac_sel_rdy;
+    wire        mode_rdy;
+    wire        dbg_out;
+    wire        dbg_vld;
 
     megabytebeat u_megabytebeat (
         .clk             (gclk),
@@ -128,6 +131,10 @@ module megabytebeat_macro (
         ._t_rst_r        (1'b0),
         ._t_rst_r_vld    (1'b1),
         ._t_rst_r_rdy    (t_rst_rdy),
+        // Unused: MegaBytebeatIshikai (DEBUG_MODE = false) constant-folds mode_r & dbg_s away.
+        ._mode_r         (2'b00),
+        ._mode_r_vld     (1'b0),
+        ._mode_r_rdy     (mode_rdy),
         ._adc_in_r       (adc_in_packed),
         ._adc_in_r_vld   (1'b1),
         ._adc_in_r_rdy   (adc_rdy),
@@ -140,12 +147,15 @@ module megabytebeat_macro (
         ._pcm_s_rdy      (1'b1),
         ._dac_s          (ua[8:4]),
         ._dac_s_vld      (dac_vld),
-        ._dac_s_rdy      (1'b1)
+        ._dac_s_rdy      (1'b1),
+        ._dbg_s          (dbg_out),
+        ._dbg_s_vld      (dbg_vld),
+        ._dbg_s_rdy      (1'b0)
     );
 
     wire _unused = &{
         pcm_bus, pcm_vld, dac_vld, en_rdy, step_rdy, step_mode_rdy, t_rst_rdy,
-        adc_rdy, dac_sel_rdy, div_en_rdy, div_tick_vld, 1'b0
+        adc_rdy, dac_sel_rdy, mode_rdy, dbg_out, dbg_vld, div_en_rdy, div_tick_vld, 1'b0
     };
 
 endmodule
