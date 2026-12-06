@@ -70,6 +70,9 @@ jobs:
       - name: Setup Magic
         uses: ./.github/actions/setup-magic
 
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
       - name: Install ngspice
         run: |
           sudo apt-get update
@@ -122,6 +125,14 @@ jobs:
         run: |
           uv run python src/adc.py --check-spef ishikai/final/spef
           uv run python src/dac.py --check-spef ishikai/final/spef --channels 5 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8]
+
+      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk_analog
+          COSIM_CORE_RTL: src/megabytebeat.v
+          SPEF_FILE: ishikai/final/spef
+          COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8]
+        run: uv run pytest test/test_cosim.py -v
 
       - name: Stage and validate drop-in bundle
         run: |
