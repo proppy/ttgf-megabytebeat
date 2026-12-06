@@ -70,7 +70,7 @@
   "VDD_PIN": "VPWR",
   "GND_PIN": "VGND",
   "VDD_PIN_VOLTAGE": 3.3,
-  "DEFAULT_CORNER": "nom_tt_025C_3v30",
+  "DEFAULT_CORNER": "nom_ss_125C_3v00",
   "STA_CORNERS": [
     "nom_tt_025C_3v30",
     "nom_ss_125C_3v00",
@@ -113,6 +113,22 @@
   "RSZ_DONT_TOUCH_RX": ".*(u_tieh|u_tiel|u_term|u_buf|u_inv|u_cmp|u_r2r|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|^ua\\[).*",
   "DESIGN_REPAIR_BUFFER_INPUT_PORTS": true,
   "IGNORE_DISCONNECTED_MODULES": ["r2r_ladder_8bit", "r2r_ladder_4bit_sum"],
+  "SIGNAL_WIRE_RC_LAYERS": ["Metal2", "Metal3", "Metal4"],
+  "CLOCK_WIRE_RC_LAYERS": ["Metal2", "Metal3", "Metal4"],
+  "LAYERS_RC": {
+    "*": {
+      "Metal2": {"res": 0.225636, "cap": 0.00018},
+      "Metal3": {"res": 0.225636, "cap": 0.00018},
+      "Metal4": {"res": 0.225636, "cap": 0.00018},
+      "Metal5": {"res": 0.0585545, "cap": 0.00018}
+    }
+  },
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 25,
+  "DESIGN_REPAIR_MAX_CAP_PCT": 25,
+  "RUN_POST_GRT_DESIGN_REPAIR": true,
+  "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 20,
+  "GRT_DESIGN_REPAIR_MAX_CAP_PCT": 20,
+  "CTS_DISTANCE_BETWEEN_BUFFERS": 80,
 
   "//": "Configuration docs: https://librelane.readthedocs.io/en/latest/reference/configuration.html",
 

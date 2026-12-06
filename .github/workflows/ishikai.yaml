@@ -86,6 +86,9 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
+      - name: Run STA checker unit tests
+        run: uv run pytest test/test_check_sta_slew_cap.py -v
+
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
@@ -126,6 +129,27 @@ jobs:
           uv run python src/adc.py --check-spef ishikai/final/spef
           uv run python src/dac.py --check-spef ishikai/final/spef --channels 5 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8]
 
+      - name: Audit post-PnR MaxSlew/MaxCap STA violations
+        run: |
+          uv run python src/check_sta_slew_cap.py \
+            --target ishikai \
+            --runs-dir gen/runs \
+            --metrics ishikai/final/metrics.json \
+            --json-out gen/ishikai_sta_audit.json \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISHI-KAI STA reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-sta-reports
+          if-no-files-found: warn
+          path: |
+            ishikai/final/metrics.json
+            gen/ishikai_sta_audit.json
+            gen/runs/RUN_*/*-openroad-stapostpnr/summary.rpt
+            gen/runs/RUN_*/*-openroad-stapostpnr/*/checks.rpt
+
       - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
@@ -141,6 +165,7 @@ jobs:
             --final-dir ishikai/final \
             --config gen/ishikai_config.yaml \
             --out-dir ishikai/bundle \
+            --sta-runs-dir gen/runs \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ISHI-KAI macro bundle artifact
