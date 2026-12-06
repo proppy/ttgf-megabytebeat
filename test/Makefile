@@ -44,7 +44,10 @@ COMPILE_ARGS    += -DUSE_POWER_PINS
 COMPILE_ARGS    += -DSIM
 ifneq ($(SDF_FILE),)
 SDF_TIMING      ?= max
-ifeq ($(filter $(SDF_TIMING),min typ max),)
+ifneq ($(words $(SDF_TIMING)),1)
+$(error SDF_TIMING must be one of: min typ max (got '$(SDF_TIMING)'))
+endif
+ifneq ($(filter-out min typ max,$(SDF_TIMING)),)
 $(error SDF_TIMING must be one of: min typ max (got '$(SDF_TIMING)'))
 endif
 SIM_BUILD        = sim_build/gl_sdf_$(SDF_TIMING)

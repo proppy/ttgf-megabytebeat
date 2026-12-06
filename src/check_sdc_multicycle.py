@@ -249,10 +249,13 @@ def is_ignored_cell(base_type: str) -> bool:
 
 
 def _strip_verilog_comments_and_attrs(text: str) -> str:
-    """Strip `/* ... */`, `// ...`, and `(* ... *)` Verilog attributes."""
-    text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.DOTALL)
-    text = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.DOTALL)
-    return text
+    """Strip `/* ... */`, `// ...`, and string-aware `(* ... *)` Verilog attributes in one pass."""
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|\(\*(?:"(?:\\.|[^"\\])*"|[^*"]|\*(?!\)))*\*\)',
+        " ",
+        text,
+        flags=re.DOTALL,
+    )
 
 
 def _split_verilog_statements(body: str) -> list[str]:
@@ -444,6 +447,8 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
             raise AuditError(f"Driver {desc} cannot drive constant '{net}'")
         if net in input_only_ports:
             raise AuditError(f"Internal driver {desc} drives input-only port '{net}'")
+        if net in inout_ports:
+            raise AuditError(f"Internal driver {desc} drives inout port '{net}'")
         prev = drivers.get(net)
         if prev is not None:
             raise AuditError(f"Multiple drivers on net '{net}': {prev} and {desc}")
@@ -551,6 +556,8 @@ def parse_verilog_netlist(path: Path, top_module: str | None = None) -> Netlist:
     for net, desc in drivers.items():
         if net in input_only_ports:
             raise AuditError(f"Internal driver {desc} drives input-only port '{net}'")
+        if net in inout_ports:
+            raise AuditError(f"Internal driver {desc} drives inout port '{net}'")
 
     input_ports = input_only_ports | inout_ports
     ports = input_ports | output_ports
@@ -1502,6 +1509,26 @@ def _audit_icg_mode(
             f"{len(bad_matched)} SDC-matched FF(s) are NOT clocked by ICG '{icg.inst_name}' "
             f"(rising-edge): {bad_matched[:8]}"
         )
+
+    # Async RN/SETN bypass gclk: verify both remain deterministically inactive (1) across
+    # all counter states cnt=0..modulus-1 under rst_n=1, ena=1.
+    for dff in matched:
+        if dff.rn_net is not None:
+            rn_val = e_ev.eval_net(dff.rn_net)
+            if rn_val != (0, all_n):
+                bad = _failing_lanes(rn_val[0])
+                raise AuditError(
+                    f"Matched FF '{dff.inst_name}' ({dff.primary_net}) async RN can assert "
+                    f"under {rst_n_port}=1, {ena_port}=1 on counter states {bad}"
+                )
+        if dff.setn_net is not None:
+            setn_val = e_ev.eval_net(dff.setn_net)
+            if setn_val != (0, all_n):
+                bad = _failing_lanes(setn_val[0])
+                raise AuditError(
+                    f"Matched FF '{dff.inst_name}' ({dff.primary_net}) async SETN can assert "
+                    f"under {rst_n_port}=1, {ena_port}=1 on counter states {bad}"
+                )
 
     bad_unmatched: list[str] = []
     for dff in unmatched:

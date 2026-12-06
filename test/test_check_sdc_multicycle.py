@@ -262,10 +262,11 @@ def _mod4_icg_netlist(
 
     return textwrap.dedent(
         f"""\
-        module ishikai_synth (clk, rst_n, ena, uo);
+        module ishikai_synth (clk, rst_n, ena, din, uo);
           input clk;
           input rst_n;
           input ena;
+          input din;
           output uo;
 
           gf180mcu_fd_sc_mcu7t5v0__clkbuf_4 u_clk_buf (.I(clk), .Z(clk_tree));
@@ -696,3 +697,100 @@ def test_driven_output_port_with_internal_fanout_passes(tmp_path: Path) -> None:
 
     report = csm.audit_sdc_multicycle(nl, sdc, mode="enable")
     assert report.matched_count == 4
+
+
+def test_icg_mode_rejects_matched_ff_async_rn_and_setn_leak(tmp_path: Path) -> None:
+    """Async RN/SETN bypass gclk: matched FFs in ICG mode must keep RN/SETN inactive under rst_n=1, ena=1."""
+    sdc = _make_sdc(tmp_path, setup=4)
+
+    bad_rn = """\
+      gf180mcu_fd_sc_mcu7t5v0__dffrnq_1 _ff_bad_rn_ (
+        .CLK(gclk_leaf), .D(\\u_megabytebeat.t[0] ), .RN(din), .Q(\\u_megabytebeat.bad_rn )
+      );
+    """
+    nl_rn = tmp_path / "icg_bad_rn.nl.v"
+    nl_rn.write_text(_mod4_icg_netlist(extra_cells=bad_rn), encoding="utf-8")
+    with pytest.raises(csm.AuditError, match=r"_ff_bad_rn_.*async RN can assert.*\[0, 1, 2, 3\]"):
+        csm.audit_sdc_multicycle(nl_rn, sdc, mode="icg")
+
+    bad_setn = """\
+      gf180mcu_fd_sc_mcu7t5v0__dffsnq_1 _ff_bad_setn_ (
+        .CLK(gclk_leaf), .D(\\u_megabytebeat.t[0] ), .SETN(din), .Q(\\u_megabytebeat.bad_setn )
+      );
+    """
+    nl_setn = tmp_path / "icg_bad_setn.nl.v"
+    nl_setn.write_text(_mod4_icg_netlist(extra_cells=bad_setn), encoding="utf-8")
+    with pytest.raises(
+        csm.AuditError, match=r"_ff_bad_setn_.*async SETN can assert.*\[0, 1, 2, 3\]"
+    ):
+        csm.audit_sdc_multicycle(nl_setn, sdc, mode="icg")
+
+    good_rn = """\
+      gf180mcu_fd_sc_mcu7t5v0__dffrnq_1 _ff_good_rn_ (
+        .CLK(gclk_leaf), .D(\\u_megabytebeat.t[0] ), .RN(rst_n), .Q(\\u_megabytebeat.good_rn )
+      );
+    """
+    nl_ok = tmp_path / "icg_good_rn.nl.v"
+    nl_ok.write_text(_mod4_icg_netlist(extra_cells=good_rn), encoding="utf-8")
+    report = csm.audit_sdc_multicycle(nl_ok, sdc, mode="icg")
+    assert report.matched_count == 3
+
+
+def test_attribute_with_slashes_cannot_hide_rogue_ff(tmp_path: Path) -> None:
+    """`//` or `/*` inside `(* ... *)` string attributes must not swallow following cells."""
+    sdc = _make_sdc(tmp_path, setup=4)
+
+    slash_attr = """\
+      (* src = "src//top.v:10" *)
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_rogue_slash_ (
+        .CLK(clk_leaf), .D(ui_in[5]), .Q(\\u_megabytebeat.rogue_slash )
+      );
+      (* src = "src/top.v:20" *)
+    """
+    nl_slash = tmp_path / "attr_slash.v"
+    nl_slash.write_text(_mod4_enable_netlist(extra_cells=slash_attr), encoding="utf-8")
+    with pytest.raises(csm.AuditError, match="_ff_rogue_slash_.*fails D==Q hold proof"):
+        csm.audit_sdc_multicycle(nl_slash, sdc, mode="enable")
+
+    block_attr = """\
+      (* src = "foo/*bar" *)
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_rogue_block_ (
+        .CLK(clk_leaf), .D(ui_in[5]), .Q(\\u_megabytebeat.rogue_block )
+      );
+      (* src = "baz*/qux" *)
+    """
+    nl_block = tmp_path / "attr_block.v"
+    nl_block.write_text(_mod4_enable_netlist(extra_cells=block_attr), encoding="utf-8")
+    with pytest.raises(csm.AuditError, match="_ff_rogue_block_.*fails D==Q hold proof"):
+        csm.audit_sdc_multicycle(nl_block, sdc, mode="enable")
+
+
+def test_rejects_internal_digital_driver_on_inout_port(tmp_path: Path) -> None:
+    """Internal digital stdcell drivers on `inout` ports must be rejected (external contention)."""
+    sdc = _make_sdc(tmp_path, setup=4)
+
+    # Case 1 (ICG mode): inout sneaky_te driven by tiel (also declared after driver to cover sweep)
+    icg_inout = """\
+      gf180mcu_fd_sc_mcu7t5v0__tiel u_sneaky_te (.ZN(sneaky_te));
+      inout sneaky_te;
+    """
+    nl_icg = tmp_path / "inout_icg.nl.v"
+    nl_icg.write_text(_mod4_icg_netlist(extra_cells=icg_inout), encoding="utf-8")
+    with pytest.raises(csm.AuditError, match="drives inout port 'sneaky_te'"):
+        csm.audit_sdc_multicycle(nl_icg, sdc, mode="icg")
+
+    # Case 2 (enable mode): inout io_tick driven by buf feeding a matched FF mux select
+    enable_inout = """\
+      inout io_tick;
+      gf180mcu_fd_sc_mcu7t5v0__buf_1 u_iob (.I(tick_en), .Z(io_tick));
+      gf180mcu_fd_sc_mcu7t5v0__mux2_1 u_io_mux (
+        .I0(\\u_megabytebeat.io_reg ), .I1(ui_in[2]), .S(io_tick), .Z(io_reg_d)
+      );
+      gf180mcu_fd_sc_mcu7t5v0__dffq_1 _ff_io_reg_ (
+        .CLK(clk_leaf), .D(io_reg_d), .Q(\\u_megabytebeat.io_reg )
+      );
+    """
+    nl_en = tmp_path / "inout_enable.v"
+    nl_en.write_text(_mod4_enable_netlist(extra_cells=enable_inout), encoding="utf-8")
+    with pytest.raises(csm.AuditError, match="drives inout port 'io_tick'"):
+        csm.audit_sdc_multicycle(nl_en, sdc, mode="enable")
