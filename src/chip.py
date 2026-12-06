@@ -620,7 +620,9 @@ def generate_config(
     cfg["IGNORE_DISCONNECTED_MODULES"] = [
         cell for cell in (DAC_CELL_NAME, ADC_CELL_NAME) if cell in macros_by_cell
     ]
-    cfg["EXTRA_EXCLUDED_CELLS"] = list(DLY_EXCLUDED_CELLS)
+    cfg["EXTRA_EXCLUDED_CELLS"] = list(
+        dict.fromkeys([*cfg.get("EXTRA_EXCLUDED_CELLS", []), *DLY_EXCLUDED_CELLS])
+    )
     macros_cfg = cfg.setdefault("MACROS", {})
     for cell_name, insts in macros_by_cell.items():
         macros_cfg.setdefault(cell_name, {})["instances"] = insts

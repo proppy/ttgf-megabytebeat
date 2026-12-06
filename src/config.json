@@ -108,7 +108,10 @@
     "gf180mcu_fd_sc_mcu7t5v0__dlyc_4",
     "gf180mcu_fd_sc_mcu7t5v0__dlyd_1",
     "gf180mcu_fd_sc_mcu7t5v0__dlyd_2",
-    "gf180mcu_fd_sc_mcu7t5v0__dlyd_4"
+    "gf180mcu_fd_sc_mcu7t5v0__dlyd_4",
+    "gf180mcu_fd_sc_mcu7t5v0__oai33_1",
+    "gf180mcu_fd_sc_mcu7t5v0__oai33_2",
+    "gf180mcu_fd_sc_mcu7t5v0__oai33_4"
   ],
   "RSZ_DONT_TOUCH_RX": ".*(u_tieh|u_tiel|u_term|u_buf|u_inv|u_cmp|u_r2r|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|^ua\\[).*",
   "DESIGN_REPAIR_BUFFER_INPUT_PORTS": true,
@@ -123,8 +126,8 @@
       "Metal5": {"res": 0.0585545, "cap": 0.00018}
     }
   },
-  "DESIGN_REPAIR_MAX_SLEW_PCT": 25,
-  "DESIGN_REPAIR_MAX_CAP_PCT": 25,
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 10,
+  "DESIGN_REPAIR_MAX_CAP_PCT": 10,
   "RUN_POST_GRT_DESIGN_REPAIR": true,
   "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 20,
   "GRT_DESIGN_REPAIR_MAX_CAP_PCT": 20,
