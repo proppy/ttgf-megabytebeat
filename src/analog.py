@@ -150,10 +150,19 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
     ]
     for p in c.ports:
         x0, y0, x1, y1 = p.info["rect"]
+        direction = str(p.info["direction"]).upper()
         lines += [
             f"  PIN {p.name}",
-            f"    DIRECTION {p.info['direction']} ;",
+            f"    DIRECTION {direction} ;",
             "    USE SIGNAL ;",
+        ]
+        # Poly resistors (ppolyf_u_1k_6p0) sit on STI field oxide with zero gate oxide and
+        # zero active diffusion; declare explicit 0 areas to clear Odb.CheckMacroAntennaProperties.
+        if direction in ("INPUT", "INOUT"):
+            lines.append("    ANTENNAGATEAREA 0 ;")
+        if direction in ("OUTPUT", "INOUT"):
+            lines.append("    ANTENNADIFFAREA 0 ;")
+        lines += [
             "    PORT",
             f"      LAYER {p.info.get('layer', 'Metal2')} ;",
             f"        RECT {x0:.3f} {y0:.3f} {x1:.3f} {y1:.3f} ;",
