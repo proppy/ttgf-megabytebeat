@@ -157,39 +157,55 @@ impl MegaBytebeat {
 }
 
 #[test]
-fn megabytebeat_advance_t_test() {
+fn megabytebeat_advance_t_free_run_test() {
     // Free-run (step_mode=false): bit-exact sequential t = 0..512 via natural low-byte overflow.
     let t = for (i, t): (u32, u32) in u32:0..u32:512 {
         assert_eq(t, i);
         MegaBytebeat<u32:2, true>::advance_t(t, true, false, false, false)
     }(u32:0);
     assert_eq(t, u32:512);
+    // Without sample_tick, free-run holds t unchanged even if step_rising is asserted.
+    assert_eq(MegaBytebeat<u32:2, true>::advance_t(t, false, true, false, false), u32:512);
+}
 
+#[test]
+fn megabytebeat_advance_t_freeze_test() {
     // Step mode (step_mode=true, step_rising=false): holds grain=2 while low byte loops 0..255.
     let t = for (i, t): (u32, u32) in u32:0..u32:300 {
         assert_eq(t, (u32:2 << u32:8) | (i & u32:0xff));
         MegaBytebeat<u32:2, true>::advance_t(t, true, false, true, false)
-    }(t);
+    }(u32:2 << u32:8);
     assert_eq(t[8+:u24], u24:2);
     assert_eq(t[0+:u8], u8:44);
+}
 
+#[test]
+fn megabytebeat_advance_t_step_rising_test() {
     // Each step_rising pulse increments grain +1 independently of sample_tick.
-    let t = MegaBytebeat<u32:2, true>::advance_t(t, false, true, true, false);
-    assert_eq(t[8+:u24], u24:3);
-    let t = MegaBytebeat<u32:2, true>::advance_t(t, true, false, true, false);
-    assert_eq(t[8+:u24], u24:3);
-    assert_eq(t[0+:u8], u8:45);
+    let t0 = (u32:2 << u32:8) | u32:44;
+    let t1 = MegaBytebeat<u32:2, true>::advance_t(t0, false, true, true, false);
+    assert_eq(t1[8+:u24], u24:3);
+    assert_eq(t1[0+:u8], u8:44);
 
-    let t = MegaBytebeat<u32:2, true>::advance_t(t, false, true, true, false);
-    assert_eq(t[8+:u24], u24:4);
+    let t2 = MegaBytebeat<u32:2, true>::advance_t(t1, true, false, true, false);
+    assert_eq(t2[8+:u24], u24:3);
+    assert_eq(t2[0+:u8], u8:45);
 
+    let t3 = MegaBytebeat<u32:2, true>::advance_t(t2, true, true, true, false);
+    assert_eq(t3[8+:u24], u24:4);
+    assert_eq(t3[0+:u8], u8:46);
+}
+
+#[test]
+fn megabytebeat_advance_t_reset_test() {
     // Active-HIGH t_rst resets t = 0 and holds t = 0 while asserted; release resumes from 0.
-    let t = MegaBytebeat<u32:2, true>::advance_t(t, true, false, true, true);
-    assert_eq(t, u32:0);
-    let t = MegaBytebeat<u32:2, true>::advance_t(t, true, false, false, true);
-    assert_eq(t, u32:0);
-    let t = MegaBytebeat<u32:2, true>::advance_t(t, true, false, false, false);
-    assert_eq(t, u32:1);
+    let t0 = (u32:4 << u32:8) | u32:45;
+    let t1 = MegaBytebeat<u32:2, true>::advance_t(t0, true, true, true, true);
+    assert_eq(t1, u32:0);
+    let t2 = MegaBytebeat<u32:2, true>::advance_t(t1, true, false, false, true);
+    assert_eq(t2, u32:0);
+    let t3 = MegaBytebeat<u32:2, true>::advance_t(t2, true, false, false, false);
+    assert_eq(t3, u32:1);
 }
 
 #[test]

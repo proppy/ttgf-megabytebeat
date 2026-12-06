@@ -4,6 +4,24 @@
 // 2-FF asynchronous input synchronizer with optional /N-tick rising-edge pulse
 // stretcher (`PULSE_STRETCH = 1`): captures narrow external Eurorack triggers
 // arriving between `tick_en` pulses without double-firing on held-HIGH inputs.
+//
+//                    2-FF CDC            Edge detect & /N-tick stretch (PULSE_STRETCH=1)
+//                 +-----+  +-----+
+//   async_in ---->| ff0 |->| ff1 |---+--------------------------------------> sync_level
+//                 +-----+  +-----+   |
+//                                    +--> +------+   rising = ff1 & !prev
+//                                    |    | prev |-> (+)----+--> (|) -------> sync_edge
+//                                    |    +------+          |     ^
+//                                    |                      v     |
+//                                    |                  +------+  |
+//                                    |                  | pend |--+ (set on rising,
+//                                    |                  +------+  |  clr on tick_en)
+//                                    +-----------------------(|)--+---------> sync_stretched
+//
+//   Narrow pulse:      __|-|_____________________   Held HIGH:  __|------------|_____
+//   tick_en:           ______________|_______|___               _________|_______|___
+//   sync_edge:         ____|---------|___________               ____|----|___________
+//   sync_stretched:    ____|---------|___________               ____|------------|___
 
 `default_nettype none
 

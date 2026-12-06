@@ -905,137 +905,143 @@ async def test_wav(dut):
         )
 
 
-async def _run_transport_scenario(dut, total_ticks: int, drive_tick) -> tuple[int, set[int]]:
-    """Run a /TICK_DIV-tick transport timeline and assert bit-exact DAC codes against the golden model.
+class _TransportHarness:
+    """Async coroutine harness for /TICK_DIV-tick transport tests with bit-exact DAC checking."""
 
-    `drive_tick(tick)` returns `(step_mode, short_step, hold_step, short_rst, hold_rst)`.
-    Returns `(final_t, seen_grain_values)`.
-    """
-    dac0_sel, dac1_sel = 0, 1  # the42melody & fractaltrees
-    sel_bits = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
-    adc, dac = await init_dut(dut, dac0_sel=dac0_sel, dac1_sel=dac1_sel)
-    adc.set_codes([10, 2, 10, 0])  # original the42melody params (a=10, b=2, c=10, d=0)
-    adc.start()
+    def __init__(self, dut, dac0_sel: int = 0, dac1_sel: int = 1):
+        self.dut = dut
+        self.dac0_sel = dac0_sel
+        self.dac1_sel = dac1_sel
+        self._sel_bits = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
+        self._adc = None
+        self._dac = None
+        self._tick = 0
+        self._prev_step_high = False
+        self._active_params = (10, 2, 10, 0)
+        self._held_pcm = [0] * 5
+        self.t = 0
+        self.seen_grains: set[int] = set()
 
-    dut.rst_n.value = 1
-    await RisingEdge(dut.clk)
+    async def __aenter__(self) -> "_TransportHarness":
+        self._adc, self._dac = await init_dut(
+            self.dut, dac0_sel=self.dac0_sel, dac1_sel=self.dac1_sel
+        )
+        self._adc.set_codes([10, 2, 10, 0])  # original the42melody params (a=10, b=2, c=10, d=0)
+        self._adc.start()
+        self.dut.rst_n.value = 1
+        await RisingEdge(self.dut.clk)
+        return self
 
-    half_tick = TICK_DIV // 2
-    rem_tick = TICK_DIV - half_tick
-    pulse_clks = 4
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._adc is not None:
+            self._adc.stop()
 
-    prev_step_high = False
-    t_val = 0
-    active_params = (10, 2, 10, 0)
-    held_pcm = [0] * 5
-    seen_grains: set[int] = set()
+    async def run_ticks(
+        self,
+        count: int,
+        *,
+        step_mode: bool = False,
+        short_step: bool = False,
+        hold_step: bool = False,
+        short_rst: bool = False,
+        hold_rst: bool = False,
+    ) -> None:
+        """Advance `count` core ticks while driving transport pins and checking DAC codes."""
+        half_tick = TICK_DIV // 2
+        rem_tick = TICK_DIV - half_tick
+        pulse_clks = 4
+        mode_bit = 0x80 if step_mode else 0
+        step_in = short_step or hold_step
+        t_rst = short_rst or hold_rst
 
-    try:
-        for tick in range(total_ticks):
-            step_mode, short_step, hold_step, short_rst, hold_rst = drive_tick(tick)
-            step_in = short_step or hold_step
-            t_rst = short_rst or hold_rst
-
-            mode_bit = 0x80 if step_mode else 0
-            dut.ui_in.value = mode_bit | sel_bits | (1 if step_in else 0)
-            dut.uio_in.value = 1 if t_rst else 0
+        for _ in range(count):
+            self.dut.ui_in.value = mode_bit | self._sel_bits | (1 if step_in else 0)
+            self.dut.uio_in.value = 1 if t_rst else 0
 
             if short_step or short_rst:
-                await ClockCycles(dut.clk, pulse_clks)
-                dut.ui_in.value = mode_bit | sel_bits | (1 if hold_step else 0)
-                dut.uio_in.value = 1 if hold_rst else 0
-                await ClockCycles(dut.clk, half_tick - pulse_clks)
+                await ClockCycles(self.dut.clk, pulse_clks)
+                self.dut.ui_in.value = mode_bit | self._sel_bits | (1 if hold_step else 0)
+                self.dut.uio_in.value = 1 if hold_rst else 0
+                await ClockCycles(self.dut.clk, half_tick - pulse_clks)
             else:
-                await ClockCycles(dut.clk, half_tick)
+                await ClockCycles(self.dut.clk, half_tick)
 
-            exp_dacs = [held_pcm[dac0_sel], held_pcm[dac1_sel]]
-            got_dacs = dac.codes()
+            exp_dacs = [self._held_pcm[self.dac0_sel], self._held_pcm[self.dac1_sel]]
+            got_dacs = self._dac.codes()
             assert got_dacs == exp_dacs, (
-                f"Transport DAC mismatch at tick={tick} t=0x{t_val:08x}: "
+                f"Transport DAC mismatch at tick={self._tick} t=0x{self.t:08x}: "
                 f"got {got_dacs}, expected {exp_dacs}"
             )
-            seen_grains.add((t_val >> 8) & 0xFFFFFF)
+            self.seen_grains.add((self.t >> 8) & 0xFFFFFF)
 
-            await ClockCycles(dut.clk, rem_tick)
+            await ClockCycles(self.dut.clk, rem_tick)
 
             # Advance golden state at tick_en (clock TICK_DIV - 1 of this tick)
-            if (tick % 16) == 15:
-                active_params = (10, 2, 10, 0)
-            sample_tick = (tick % 4) == 3
+            if (self._tick % 16) == 15:
+                self._active_params = (10, 2, 10, 0)
+            sample_tick = (self._tick % 4) == 3
             if sample_tick:
-                held_pcm = [FORMULAS[p](t_val, *active_params) for p in PWM_PINS]
+                self._held_pcm = [FORMULAS[p](self.t, *self._active_params) for p in PWM_PINS]
 
-            step_rising = step_in and not prev_step_high
+            step_rising = step_in and not self._prev_step_high
             if t_rst:
-                t_val = 0
+                self.t = 0
             elif step_mode:
-                grain = ((t_val >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
-                osc = ((t_val & 0xFF) + (1 if sample_tick else 0)) & 0xFF
-                t_val = (grain << 8) | osc
+                grain = ((self.t >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
+                osc = ((self.t & 0xFF) + (1 if sample_tick else 0)) & 0xFF
+                self.t = (grain << 8) | osc
             else:
-                t_val = (t_val + (1 if sample_tick else 0)) & 0xFFFFFFFF
-            prev_step_high = hold_step
-    finally:
-        adc.stop()
-
-    return t_val, seen_grains
+                self.t = (self.t + (1 if sample_tick else 0)) & 0xFFFFFFFF
+            self._prev_step_high = hold_step
+            self._tick += 1
 
 
 @cocotb.test()
 async def test_step_mode_freeze(dut):
     """Verify ui_in[7] step_mode=1 freezes grain while low byte t[7:0] keeps advancing."""
-    final_t, seen_grains = await _run_transport_scenario(
-        dut,
-        total_ticks=32,
-        drive_tick=lambda tick: (tick >= 16, False, False, False, False),
-    )
-    assert seen_grains == {0}
-    assert final_t == 8
+    async with _TransportHarness(dut) as tr:
+        await tr.run_ticks(16, step_mode=False)
+        await tr.run_ticks(16, step_mode=True)
+        assert tr.seen_grains == {0}
+        assert tr.t == 8
 
 
 @cocotb.test()
 async def test_step_in_short_pulse(dut):
     """Verify a narrow 4-clock ui_in[0] step_in pulse is stretched and steps grain +1 once."""
-    final_t, seen_grains = await _run_transport_scenario(
-        dut,
-        total_ticks=24,
-        drive_tick=lambda tick: (True, tick == 8, False, False, False),
-    )
-    assert seen_grains == {0, 1}
-    assert (final_t >> 8) == 1
+    async with _TransportHarness(dut) as tr:
+        await tr.run_ticks(8, step_mode=True)
+        await tr.run_ticks(1, step_mode=True, short_step=True)
+        await tr.run_ticks(15, step_mode=True)
+        assert tr.seen_grains == {0, 1}
+        assert (tr.t >> 8) == 1
 
 
 @cocotb.test()
 async def test_step_in_held_high_single_edge(dut):
     """Verify a multi-tick held-HIGH ui_in[0] step_in advances grain once per rising edge."""
-    final_t, seen_grains = await _run_transport_scenario(
-        dut,
-        total_ticks=28,
-        drive_tick=lambda tick: (
-            True,
-            False,
-            (8 <= tick <= 11) or (16 <= tick <= 19),
-            False,
-            False,
-        ),
-    )
-    assert seen_grains == {0, 1, 2}
-    assert (final_t >> 8) == 2
+    async with _TransportHarness(dut) as tr:
+        await tr.run_ticks(8, step_mode=True)
+        await tr.run_ticks(4, step_mode=True, hold_step=True)
+        await tr.run_ticks(4, step_mode=True)
+        await tr.run_ticks(4, step_mode=True, hold_step=True)
+        await tr.run_ticks(8, step_mode=True)
+        assert tr.seen_grains == {0, 1, 2}
+        assert (tr.t >> 8) == 2
 
 
 @cocotb.test()
 async def test_t_reset_pulse_and_hold(dut):
     """Verify narrow uio_in[0] t_reset pulse and multi-tick hold reset/hold t = 0 cleanly."""
-    final_t, seen_grains = await _run_transport_scenario(
-        dut,
-        total_ticks=40,
-        drive_tick=lambda tick: (
-            True,
-            tick in (8, 20),
-            False,
-            tick == 16,
-            24 <= tick <= 31,
-        ),
-    )
-    assert seen_grains == {0, 1}
-    assert final_t == 2
+    async with _TransportHarness(dut) as tr:
+        await tr.run_ticks(8, step_mode=True)
+        await tr.run_ticks(1, step_mode=True, short_step=True)
+        await tr.run_ticks(7, step_mode=True)
+        await tr.run_ticks(1, step_mode=True, short_rst=True)
+        await tr.run_ticks(3, step_mode=True)
+        await tr.run_ticks(1, step_mode=True, short_step=True)
+        await tr.run_ticks(3, step_mode=True)
+        await tr.run_ticks(8, step_mode=True, hold_rst=True)
+        await tr.run_ticks(8, step_mode=True)
+        assert tr.seen_grains == {0, 1}
+        assert tr.t == 2
