@@ -135,7 +135,13 @@ def test_summarize_mc_stats():
     assert summary.monotonic_count == 2
     assert math.isclose(summary.monotonic_yield, 2 / 3)
     assert math.isclose(summary.dnl_max, 1.10)
+    expected_min_dnl_mean = statistics.mean([-0.15, -0.35, -1.10])
+    expected_min_dnl_std = statistics.stdev([-0.15, -0.35, -1.10])
     assert math.isclose(summary.min_dnl_min, -1.10)
+    assert math.isclose(summary.min_dnl_mean, expected_min_dnl_mean)
+    assert math.isclose(summary.min_dnl_std, expected_min_dnl_std)
+    assert math.isclose(summary.min_dnl_m3sigma, summary.min_dnl_mean - 3.0 * summary.min_dnl_std)
+    assert summary.min_dnl_m3sigma < summary.min_dnl_mean
     assert math.isclose(summary.inl_max, 0.80)
     assert summary.dnl_p3sigma > summary.dnl_mean
     assert summary.offset_mv_std is not None and math.isclose(summary.offset_mv_std, 20.0)
@@ -170,13 +176,19 @@ def test_summarize_mc_handles_non_finite_trial():
     assert math.isinf(summary.inl_std) and summary.inl_std > 0
     assert math.isinf(summary.inl_p3sigma) and summary.inl_p3sigma > 0
     assert summary.min_dnl_min == float("-inf")
+    assert summary.min_dnl_m3sigma == float("-inf")
+    assert not (summary.min_dnl_m3sigma > -1.0)
     assert summary.offset_mv_std == float("inf")
 
     nan_summary = analog.summarize_mc(
         [
             analog.LinearityResult(lsb=1.0, monotonic=True, max_dnl=0.1, max_inl=0.1, min_dnl=-0.1),
             analog.LinearityResult(
-                lsb=1.0, monotonic=False, max_dnl=float("nan"), max_inl=0.2, min_dnl=-0.2
+                lsb=1.0,
+                monotonic=False,
+                max_dnl=float("nan"),
+                max_inl=0.2,
+                min_dnl=float("nan"),
             ),
         ],
         vdd=3.3,
@@ -186,6 +198,8 @@ def test_summarize_mc_handles_non_finite_trial():
         mid_voltages=[1.65, float("nan")],
     )
     assert math.isnan(nan_summary.dnl_std)
+    assert math.isnan(nan_summary.min_dnl_m3sigma)
+    assert not (nan_summary.min_dnl_m3sigma > -1.0)
     assert nan_summary.offset_mv_std is not None and math.isnan(nan_summary.offset_mv_std)
 
 

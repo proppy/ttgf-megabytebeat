@@ -733,6 +733,8 @@ class MonteCarloSummary:
     inl_max: float
     offset_mv_std: float | None = None
     min_dnl_min: float = 0.0
+    min_dnl_mean: float = 0.0
+    min_dnl_std: float = 0.0
 
     @property
     def monotonic_yield(self) -> float:
@@ -745,6 +747,10 @@ class MonteCarloSummary:
     @property
     def inl_p3sigma(self) -> float:
         return self.inl_mean + 3.0 * self.inl_std
+
+    @property
+    def min_dnl_m3sigma(self) -> float:
+        return self.min_dnl_mean - 3.0 * self.min_dnl_std
 
 
 def _safe_stdev(vals: list[float]) -> float:
@@ -772,6 +778,7 @@ def summarize_mc(
         raise ValueError("Expected at least 1 Monte Carlo trial")
     dnls = [r.max_dnl for r in linearities]
     inls = [r.max_inl for r in linearities]
+    min_dnls = [r.min_dnl for r in linearities]
     n = len(linearities)
     offset_mv_std = _safe_stdev(mid_voltages) * 1e3 if mid_voltages is not None else None
     return MonteCarloSummary(
@@ -788,7 +795,9 @@ def summarize_mc(
         inl_std=_safe_stdev(inls),
         inl_max=max(inls),
         offset_mv_std=offset_mv_std,
-        min_dnl_min=min(r.min_dnl for r in linearities),
+        min_dnl_min=min(min_dnls),
+        min_dnl_mean=statistics.mean(min_dnls),
+        min_dnl_std=_safe_stdev(min_dnls),
     )
 
 
