@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -346,7 +348,11 @@ def test_validate_against_metrics_missing_corner_and_mismatch(tmp_path: Path) ->
             [audit],
             {
                 "design__max_slew_violation__count__corner:nom_tt_025C_3v30": 0,
+                "design__max_cap_violation__count__corner:nom_tt_025C_3v30": 0,
+                "design__max_fanout_violation__count__corner:nom_tt_025C_3v30": 0,
                 "design__max_slew_violation__count__corner:max_ss_125C_3v00": 1,
+                "design__max_cap_violation__count__corner:max_ss_125C_3v00": 0,
+                "design__max_fanout_violation__count__corner:max_ss_125C_3v00": 0,
             },
         )
 
@@ -357,8 +363,293 @@ def test_validate_against_metrics_missing_corner_and_mismatch(tmp_path: Path) ->
             {
                 "design__max_slew_violation__count__corner:nom_tt_025C_3v30": 0,
                 "design__max_cap_violation__count__corner:nom_tt_025C_3v30": 3,
+                "design__max_fanout_violation__count__corner:nom_tt_025C_3v30": 0,
             },
         )
+
+
+def test_parse_standalone_indented_metrics_rejected(tmp_path: Path) -> None:
+    """BUG-1 (2j): Indented continuation metrics without a pending pin must raise."""
+    body = "\n".join(
+        [
+            "max slew",
+            "",
+            "Pin                                    Limit    Slew   Slack",
+            "------------------------------------------------------------",
+            "                                    1.500000 2.250000 -0.750000 (VIOLATED)",
+        ]
+    )
+    rpt = _write_corner(
+        tmp_path,
+        "nom_tt_025C_3v30",
+        make_checks_rpt("nom_tt_025C_3v30", body=body, slew_count=1, fanout_count=0, cap_count=0),
+    )
+    with pytest.raises(ValueError, match="unparseable line inside 'max_slew' table"):
+        sta.parse_checks_rpt(rpt, target="tinytapeout")
+
+
+@pytest.mark.parametrize(
+    ("case_id", "body", "slew_count", "cap_count", "expected_match"),
+    [
+        (
+            "2h-i_blank_after_dangling_pin_in_cap",
+            "\n".join(
+                [
+                    "max capacitance",
+                    "",
+                    "Pin                                    Limit     Cap   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/orphan_cap_pin/Z",
+                    "",
+                    "u_core/good_cap/Z 0.50 0.80 -0.30 (VIOLATED)",
+                ]
+            ),
+            0,
+            1,
+            "dangling wrapped pin 'u_core/orphan_cap_pin/Z'.*blank line",
+        ),
+        (
+            "2h-ii_dangling_pin_before_eq_border",
+            "\n".join(
+                [
+                    "max slew",
+                    "",
+                    "Pin                                    Limit    Slew   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/good_slew/Z 0.50 0.80 -0.30 (VIOLATED)",
+                    "u_core/orphan_before_border/Z",
+                    "===========================================================================",
+                ]
+            ),
+            1,
+            0,
+            "dangling wrapped pin 'u_core/orphan_before_border/Z'.*section end",
+        ),
+        (
+            "2h-iii_dangling_pin_before_next_section",
+            "\n".join(
+                [
+                    "max slew",
+                    "",
+                    "Pin                                    Limit    Slew   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/good_slew/Z 0.50 0.80 -0.30 (VIOLATED)",
+                    "u_core/orphan_before_cap/Z",
+                    "max capacitance",
+                    "Pin                                    Limit     Cap   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/good_cap/Z 0.50 0.80 -0.30 (VIOLATED)",
+                ]
+            ),
+            1,
+            1,
+            "dangling wrapped pin 'u_core/orphan_before_cap/Z'.*section header",
+        ),
+        (
+            "2h-iv_blank_between_wrapped_pin_and_metrics",
+            "\n".join(
+                [
+                    "max slew",
+                    "",
+                    "Pin                                    Limit    Slew   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/wrapped_pin/Z",
+                    "",
+                    "                                    0.50     0.80   -0.30 (VIOLATED)",
+                ]
+            ),
+            1,
+            0,
+            "dangling wrapped pin 'u_core/wrapped_pin/Z'.*blank line",
+        ),
+        (
+            "dangling_pin_before_min_section",
+            "\n".join(
+                [
+                    "max slew",
+                    "",
+                    "Pin                                    Limit    Slew   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/orphan_before_min/Z",
+                    "min slew",
+                ]
+            ),
+            0,
+            0,
+            "dangling wrapped pin 'u_core/orphan_before_min/Z'.*section header",
+        ),
+        (
+            "dangling_pin_before_col_header",
+            "\n".join(
+                [
+                    "max slew",
+                    "",
+                    "Pin                                    Limit    Slew   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/orphan_before_header/Z",
+                    "Pin                                    Limit    Slew   Slack",
+                ]
+            ),
+            0,
+            0,
+            "dangling wrapped pin 'u_core/orphan_before_header/Z'.*table header",
+        ),
+        (
+            "dangling_pin_before_parasitic_annotation",
+            "\n".join(
+                [
+                    "max slew",
+                    "",
+                    "Pin                                    Limit    Slew   Slack",
+                    "------------------------------------------------------------",
+                    "u_core/orphan_before_par/Z",
+                    "report_parasitic_annotation -report_unannotated",
+                ]
+            ),
+            0,
+            0,
+            "dangling wrapped pin 'u_core/orphan_before_par/Z'.*section end",
+        ),
+    ],
+)
+def test_parse_dangling_pending_pin_raises(
+    tmp_path: Path,
+    case_id: str,
+    body: str,
+    slew_count: int,
+    cap_count: int,
+    expected_match: str,
+) -> None:
+    """BUG-1 & BUG-2: Dangling pending_pin must never be silently cleared."""
+    rpt = _write_corner(
+        tmp_path,
+        case_id,
+        make_checks_rpt(
+            case_id, body=body, slew_count=slew_count, fanout_count=0, cap_count=cap_count
+        ),
+    )
+    with pytest.raises(ValueError, match=expected_match):
+        sta.parse_checks_rpt(rpt, target="tinytapeout")
+
+
+def test_parse_dangling_pending_pin_before_footer_and_eof_raises(tmp_path: Path) -> None:
+    """BUG-2 (2k): Dangling pending_pin immediately before a footer or EOF must raise."""
+    before_footer = "\n".join(
+        [
+            "report_check_types -max_slew -max_cap -max_fanout -violators",
+            "max slew",
+            "Pin                                    Limit    Slew   Slack",
+            "------------------------------------------------------------",
+            "u_core/orphan_before_footer/Z",
+            "max slew violation count 0",
+            "max fanout violation count 0",
+            "max cap violation count 0",
+        ]
+    )
+    rpt_footer = _write_corner(tmp_path, "before_footer", before_footer)
+    with pytest.raises(ValueError, match="dangling wrapped pin.*footer line"):
+        sta.parse_checks_rpt(rpt_footer, target="tinytapeout")
+
+    at_eof = "\n".join(
+        [
+            "max slew violation count 0",
+            "max fanout violation count 0",
+            "max cap violation count 0",
+            "report_check_types -max_slew -max_cap -max_fanout -violators",
+            "max slew",
+            "Pin                                    Limit    Slew   Slack",
+            "------------------------------------------------------------",
+            "u_core/orphan_at_eof/Z",
+        ]
+    )
+    rpt_eof = _write_corner(tmp_path, "at_eof", at_eof)
+    with pytest.raises(ValueError, match="dangling wrapped pin.*EOF"):
+        sta.parse_checks_rpt(rpt_eof, target="tinytapeout")
+
+
+def test_parse_duplicate_footer_raises(tmp_path: Path) -> None:
+    """BUG-6a (2i): Duplicate violation count footers must raise ValueError."""
+    base = make_checks_rpt("nom_tt_025C_3v30", body="", slew_count=0, fanout_count=0, cap_count=0)
+    dup = base.replace(
+        "max slew violation count 0",
+        "max slew violation count 5\nmax slew violation count 0",
+    )
+    rpt = _write_corner(tmp_path, "nom_tt_025C_3v30", dup)
+    with pytest.raises(ValueError, match="duplicate violation count footer for 'max_slew'"):
+        sta.parse_checks_rpt(rpt, target="tinytapeout")
+
+
+def test_validate_against_metrics_bidirectional_and_required_keys(tmp_path: Path) -> None:
+    """BUG-3 (3b, 3e): Reject extra corners in checks.rpt and omitted check-type keys."""
+    rpt1 = _write_corner(
+        tmp_path,
+        "nom_tt_025C_3v30",
+        make_checks_rpt("nom_tt_025C_3v30", body="", slew_count=0, fanout_count=0, cap_count=0),
+    )
+    rpt2 = _write_corner(
+        tmp_path,
+        "max_ss_125C_3v00",
+        make_checks_rpt("max_ss_125C_3v00", body="", slew_count=0, fanout_count=0, cap_count=0),
+    )
+    audit1 = sta.parse_checks_rpt(rpt1, target="tinytapeout")
+    audit2 = sta.parse_checks_rpt(rpt2, target="tinytapeout")
+
+    # 3b: Extra corner present in checks.rpt but missing from metrics.json
+    with pytest.raises(
+        ValueError,
+        match="corner 'max_ss_125C_3v00' present in parsed checks.rpt is missing from metrics.json",
+    ):
+        sta.validate_against_metrics(
+            [audit1, audit2],
+            {
+                "design__max_slew_violation__count__corner:nom_tt_025C_3v30": 0,
+                "design__max_cap_violation__count__corner:nom_tt_025C_3v30": 0,
+                "design__max_fanout_violation__count__corner:nom_tt_025C_3v30": 0,
+            },
+        )
+
+    # 3e: Partial metrics.json missing max_cap and max_fanout keys
+    with pytest.raises(
+        ValueError,
+        match="corner 'nom_tt_025C_3v30' in metrics.json is missing required check key\\(s\\): max_cap, max_fanout",
+    ):
+        sta.validate_against_metrics(
+            [audit1],
+            {
+                "design__max_slew_violation__count__corner:nom_tt_025C_3v30": 0,
+            },
+        )
+
+
+def test_validate_against_metrics_strict_nonneg_int_parsing(tmp_path: Path) -> None:
+    """BUG-4 (3d): Accept integer-valued floats; reject bool, str, None, negative, fractional/non-finite floats."""
+    rpt = _write_corner(
+        tmp_path,
+        "nom_tt_025C_3v30",
+        make_checks_rpt("nom_tt_025C_3v30", body="", slew_count=0, fanout_count=0, cap_count=0),
+    )
+    audit = sta.parse_checks_rpt(rpt, target="tinytapeout")
+
+    # Integer-valued floats (0.0) are valid
+    sta.validate_against_metrics(
+        [audit],
+        {
+            "design__max_slew_violation__count__corner:nom_tt_025C_3v30": 0.0,
+            "design__max_cap_violation__count__corner:nom_tt_025C_3v30": 0.0,
+            "design__max_fanout_violation__count__corner:nom_tt_025C_3v30": 0.0,
+        },
+    )
+
+    for bad_val in (True, False, "0", None, -1, -2.0, 0.4, 2.7, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="metrics.json key"):
+            sta.validate_against_metrics(
+                [audit],
+                {
+                    "design__max_slew_violation__count__corner:nom_tt_025C_3v30": bad_val,
+                    "design__max_cap_violation__count__corner:nom_tt_025C_3v30": 0,
+                    "design__max_fanout_violation__count__corner:nom_tt_025C_3v30": 0,
+                },
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +674,38 @@ def test_discover_sta_dir_latest_run_and_highest_step(tmp_path: Path) -> None:
     assert sta.discover_sta_dir(runs_dir=runs_dir / "RUN_2026-12-06_14-41-52") == new_sta_58
     # Explicit sta_dir overrides runs_dir.
     assert sta.discover_sta_dir(sta_dir=old_sta, runs_dir=runs_dir) == old_sta
+
+
+def test_discover_sta_dir_unprefixed_and_incomplete_corner(tmp_path: Path) -> None:
+    """BUG-5 (4g-ii) & BUG-6b (4h): Support unprefixed openroad-stapostpnr and reject incomplete corner dirs."""
+    # 4h: Unprefixed openroad-stapostpnr matches STA_STEP_DIR_RE
+    run_unprefixed = tmp_path / "run_unprefixed" / "RUN_2026-12-06_15-00-00"
+    unprefixed_sta = run_unprefixed / "openroad-stapostpnr"
+    _write_corner(
+        unprefixed_sta,
+        "nom_tt_025C_3v30",
+        make_checks_rpt("nom_tt_025C_3v30", body="", slew_count=0, fanout_count=0, cap_count=0),
+    )
+    # Regular metadata files alongside corner subdirs must be ignored
+    (unprefixed_sta / "or_metrics_out.json").write_text("{}\n", encoding="utf-8")
+    # Non-matching prefix directory must be ignored
+    (run_unprefixed / "foo-openroad-stapostpnr").mkdir()
+    assert sta.discover_sta_dir(runs_dir=tmp_path / "run_unprefixed") == unprefixed_sta
+
+    # 4g-ii: Partial/crashed corner subdirectory missing checks.rpt must raise FileNotFoundError
+    crashed_corner = unprefixed_sta / "max_ss_125C_3v00"
+    crashed_corner.mkdir()
+    (crashed_corner / "sta.log").write_text("killed\n", encoding="utf-8")
+    with pytest.raises(
+        FileNotFoundError,
+        match="Incomplete STA corner subdirectories missing 'checks.rpt'.*max_ss_125C_3v00",
+    ):
+        sta.discover_corner_reports(unprefixed_sta)
+    with pytest.raises(
+        FileNotFoundError,
+        match="Incomplete STA corner subdirectories missing 'checks.rpt'.*max_ss_125C_3v00",
+    ):
+        sta.discover_sta_dir(runs_dir=tmp_path / "run_unprefixed")
 
 
 def test_discover_sta_dir_errors(tmp_path: Path) -> None:
@@ -477,6 +800,52 @@ def test_classify_ishikai_only_static_ties(pin: str) -> None:
 def test_classify_never_allowlisted_digital_pins(pin: str, target: str) -> None:
     cls, _reason = sta.classify_pin(pin, target)
     assert cls == "unexpected_digital"
+
+
+@pytest.mark.parametrize(
+    ("raw_pin", "target", "expected_cls", "expected_reason_sub"),
+    [
+        # Challenger #2 Bug 1: Escaped delimiters inside identifiers must never spoof allowlist
+        (r"u_megabytebeat.sub\/u_buf/Y", "tinytapeout", "unexpected_digital", "sub/u_buf"),
+        (r"u_megabytebeat.sub\.u_buf/Y", "tinytapeout", "unexpected_digital", "sub.u_buf"),
+        (r"u_buf\/Z", "tinytapeout", "unexpected_digital", "top-level port 'u_buf/Z'"),
+        (r"foo\/u_tieh_s/Z", "ishikai", "unexpected_digital", "foo/u_tieh_s"),
+        (r"foo\.u_tieh_s/Z", "ishikai", "unexpected_digital", "foo.u_tieh_s"),
+        (r"\u_megabytebeat.sub\.u_tiel/ZN", "tinytapeout", "unexpected_digital", "sub.u_tiel"),
+        # Malformed / empty pin or instance segments must never be allowlisted
+        ("u_megabytebeat.u_buf/", "tinytapeout", "unexpected_digital", "malformed pin token"),
+        ("/Z", "tinytapeout", "unexpected_digital", "malformed pin token"),
+        ("u_megabytebeat.u_buf./Z", "tinytapeout", "unexpected_digital", "malformed pin token"),
+        # Escaped slash inside pin name still resolves leaf instance u_buf properly
+        (r"u_megabytebeat.u_buf/A\/B", "tinytapeout", "expected_analog", "u_buf"),
+        # Escaped Verilog identifier on leaf instance hits EXPLICIT_DIGITAL_REASONS
+        (
+            r"u_megabytebeat.\u_icg/Q",
+            "tinytapeout",
+            "unexpected_digital",
+            sta.EXPLICIT_DIGITAL_REASONS["u_icg"],
+        ),
+        (
+            r"u_megabytebeat.\u_icg/Q",
+            "ishikai",
+            "unexpected_digital",
+            sta.EXPLICIT_DIGITAL_REASONS["u_icg"],
+        ),
+        # Legitimate slash-separated and escaped-bracket pins still classify identically
+        (r"u_megabytebeat/gen_drv\[0\]/u_buf/Z", "tinytapeout", "expected_analog", "u_buf"),
+        (r"ua\[0\]", "tinytapeout", "expected_analog", "ua[*]"),
+        (r"u_megabytebeat.u_r2r/in\[3\]", "ishikai", "expected_analog", "u_r2r"),
+    ],
+)
+def test_classify_escaped_delimiters_and_malformed_pins(
+    raw_pin: str,
+    target: str,
+    expected_cls: str,
+    expected_reason_sub: str,
+) -> None:
+    cls, reason = sta.classify_pin(raw_pin, target)
+    assert cls == expected_cls
+    assert expected_reason_sub in reason
 
 
 # ---------------------------------------------------------------------------
@@ -785,3 +1154,95 @@ def test_stage_bundle_cli_subprocess_with_sta_runs_dir(tmp_path: Path) -> None:
     summary_text = summary_file.read_text(encoding="utf-8")
     assert "Post-PnR STA MaxSlew / MaxCap Audit (`ishikai`) — PASS" in summary_text
     assert f"{ISHIKAI_DAC0}.u_tiel/ZN" in summary_text
+
+
+def test_stage_bundle_cli_immune_to_src_package_shadowing(tmp_path: Path) -> None:
+    """Challenger #2 Bug 2: A competing src/__init__.py on PYTHONPATH/CWD must not break stage_bundle."""
+    repo_root = tmp_path / "mock_repo"
+    for name in stage_bundle.REQUIRED_SRC_FILES:
+        p = repo_root / "src" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("// stub\n", encoding="utf-8")
+    for rel in stage_bundle.REQUIRED_MACRO_FILES:
+        p = repo_root / "gen" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("stub\n", encoding="utf-8")
+    for name in (
+        "megabytebeat_macro.sv",
+        "megabytebeat_macro.sdc",
+        "pdn_cfg.tcl",
+        "pin_order.cfg",
+    ):
+        p = repo_root / "ishikai" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("// stub\n", encoding="utf-8")
+
+    cfg_path = repo_root / "gen" / "ishikai_config.yaml"
+    cfg_path.write_text(
+        "DESIGN_NAME: megabytebeat_macro\n"
+        "VERILOG_FILES:\n"
+        "  - dir::../ishikai/megabytebeat_macro.sv\n"
+        "MACROS:\n"
+        "  r2r_ladder_8bit:\n"
+        "    instances: {}\n"
+        "MANUAL_GLOBAL_PLACEMENTS: {}\n",
+        encoding="utf-8",
+    )
+
+    metrics = _clean_ishikai_metrics({"nom_ss_125C_4v50": (0, 1, 0)})
+    final_dir = tmp_path / "final"
+    _make_mock_ishikai_bundle(tmp_path / "staging_template", metrics)
+    import shutil
+
+    shutil.copytree(tmp_path / "staging_template" / "final", final_dir)
+    (final_dir / "metrics.csv").write_text("metric,value\n", encoding="utf-8")
+
+    sta_dir = tmp_path / "runs" / "RUN_2026-12-06_15-00-00" / "55-openroad-stapostpnr"
+    body = "\n".join(
+        [
+            "max capacitance",
+            "",
+            "Pin                                    Limit     Cap   Slack",
+            "------------------------------------------------------------",
+            f"{ISHIKAI_DAC0}.u_tiel/ZN 0.012000 0.045000 -0.033000 (VIOLATED)",
+        ]
+    )
+    _write_corner(
+        sta_dir,
+        "nom_ss_125C_4v50",
+        make_checks_rpt("nom_ss_125C_4v50", body=body, slew_count=0, fanout_count=0, cap_count=1),
+    )
+
+    # Create a regular 'src' package on PYTHONPATH & CWD that would shadow PEP 420 repo/src
+    shadow_dir = tmp_path / "shadow_cwd"
+    (shadow_dir / "src").mkdir(parents=True)
+    (shadow_dir / "src" / "__init__.py").write_text("SHADOW = True\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(shadow_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    out_dir = tmp_path / "out_bundle"
+    proc = subprocess.run(
+        [
+            "python3",
+            str(REPO_ROOT / "ishikai" / "stage_bundle.py"),
+            "--repo-root",
+            str(repo_root),
+            "--final-dir",
+            str(final_dir),
+            "--config",
+            str(cfg_path),
+            "--out-dir",
+            str(out_dir),
+            "--sta-runs-dir",
+            str(tmp_path / "runs"),
+        ],
+        cwd=str(shadow_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Post-PnR STA MaxSlew / MaxCap Audit (`ishikai`) — PASS" in proc.stdout

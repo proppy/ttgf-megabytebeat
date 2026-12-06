@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import shutil
@@ -89,12 +90,21 @@ def _get_antenna_violations(metrics: dict) -> int | None:
 
 
 def _load_sta_audit_module():
-    repo_root = str(Path(__file__).resolve().parents[1])
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from src import check_sta_slew_cap
-
-    return check_sta_slew_cap
+    module_name = "_ttgf_check_sta_slew_cap"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    module_path = Path(__file__).resolve().parents[1] / "src" / "check_sta_slew_cap.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load STA audit module from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
 
 
 def rewrite_config_for_ishikai(config_text: str) -> str:

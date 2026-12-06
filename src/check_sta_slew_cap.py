@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -270,37 +271,70 @@ class StaAuditResult:
         }
 
 
+def _is_escaped_at(text: str, idx: int) -> bool:
+    """Return True if ``text[idx]`` is preceded by an odd number of backslashes."""
+    backslashes = 0
+    pos = idx - 1
+    while pos >= 0 and text[pos] == "\\":
+        backslashes += 1
+        pos -= 1
+    return (backslashes % 2) == 1
+
+
+def _rfind_unescaped(text: str, delimiters: str) -> int:
+    """Return the highest index of any char in ``delimiters`` that is not escaped, or -1."""
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx] in delimiters and not _is_escaped_at(text, idx):
+            return idx
+    return -1
+
+
+def _unescape_segment(raw_segment: str) -> str:
+    """Unescape OpenSTA special chars in one identifier segment and strip a single leading '\\'."""
+    unescaped = UNESCAPE_RE.sub(r"\1", raw_segment)
+    if unescaped.startswith("\\"):
+        unescaped = unescaped[1:]
+    return unescaped
+
+
 def normalize_pin_name(raw_pin: str) -> str:
     """Unescape OpenSTA/Verilog pin names while keeping hierarchy intact."""
     cleaned = UNESCAPE_RE.sub(r"\1", raw_pin.strip())
     return cleaned.lstrip("\\")
 
 
-def _extract_leaf_instance(normalized_pin: str) -> str | None:
-    """Return leaf instance name before the final '/', or None for top-level ports."""
-    if "/" not in normalized_pin:
-        return None
-    inst_path, _pin_name = normalized_pin.rsplit("/", 1)
-    # Handle both OpenDB dot-flattened hierarchy and slash-separated paths.
-    last_slash_seg = inst_path.rsplit("/", 1)[-1]
-    return last_slash_seg.rsplit(".", 1)[-1]
-
-
 def classify_pin(raw_pin: str, target: str) -> tuple[str, str]:
     """Classify an OpenSTA pin as ``expected_analog`` or ``unexpected_digital``.
+
+    Splits hierarchy and pin separators on unescaped ``/`` and ``.`` BEFORE
+    unescaping so escaped delimiters inside a single Verilog/OpenSTA identifier
+    cannot spoof an allowlisted leaf instance.
 
     Returns ``(classification, reason)``.
     """
     if target not in VALID_TARGETS:
         raise ValueError(f"Unsupported target {target!r}; expected one of {VALID_TARGETS}")
 
-    normalized = normalize_pin_name(raw_pin)
-    leaf_inst = _extract_leaf_instance(normalized)
-
-    if leaf_inst is None:
-        if ANALOG_PORT_RE.match(normalized):
+    stripped = raw_pin.strip()
+    pin_sep = _rfind_unescaped(stripped, "/")
+    if pin_sep == -1:
+        port_name = _unescape_segment(stripped)
+        if ANALOG_PORT_RE.match(port_name):
             return ("expected_analog", "top-level analog port ua[*]")
-        return ("unexpected_digital", f"digital top-level port '{normalized}'")
+        return ("unexpected_digital", f"digital top-level port '{port_name}'")
+
+    raw_inst_path = stripped[:pin_sep]
+    raw_pin_name = stripped[pin_sep + 1 :]
+    if not raw_inst_path or not raw_pin_name:
+        return ("unexpected_digital", f"malformed pin token {raw_pin!r}")
+
+    # Handle both OpenDB dot-flattened hierarchy and slash-separated paths on unescaped delimiters.
+    hier_sep = _rfind_unescaped(raw_inst_path, "/.")
+    raw_leaf_inst = raw_inst_path if hier_sep == -1 else raw_inst_path[hier_sep + 1 :]
+    if not raw_leaf_inst:
+        return ("unexpected_digital", f"malformed pin token {raw_pin!r}")
+
+    leaf_inst = _unescape_segment(raw_leaf_inst)
 
     if leaf_inst in COMMON_ANALOG_LEAF_INSTS:
         return (
@@ -331,11 +365,20 @@ def discover_corner_reports(sta_dir: Path) -> list[tuple[str, Path]]:
         raise FileNotFoundError(f"STA step directory does not exist: {sta_dir}")
 
     corners: list[tuple[str, Path]] = []
+    incomplete_corners: list[str] = []
     for entry in sorted(sta_dir.iterdir(), key=lambda p: p.name):
         if entry.is_dir():
             rpt = entry / "checks.rpt"
             if rpt.is_file():
                 corners.append((entry.name, rpt))
+            else:
+                incomplete_corners.append(entry.name)
+
+    if incomplete_corners:
+        raise FileNotFoundError(
+            f"Incomplete STA corner subdirectories missing 'checks.rpt' in {sta_dir}: "
+            f"{incomplete_corners}"
+        )
 
     if not corners:
         available = sorted(p.name for p in sta_dir.iterdir())
@@ -380,9 +423,7 @@ def discover_sta_dir(
     else:
         run_dir = search_root
 
-    sta_candidates = [
-        d for d in run_dir.iterdir() if d.is_dir() and d.name.endswith("-openroad-stapostpnr")
-    ]
+    sta_candidates = [d for d in run_dir.iterdir() if d.is_dir() and STA_STEP_DIR_RE.match(d.name)]
     if not sta_candidates:
         available_dirs = sorted(d.name for d in run_dir.iterdir() if d.is_dir())
         raise FileNotFoundError(
@@ -444,17 +485,31 @@ def parse_checks_rpt(
             )
         )
 
+    def _reject_dangling_pending(context: str, line_no: int | None = None) -> None:
+        if pending_pin is not None:
+            loc = f"{path}:{line_no}" if line_no is not None else f"{path}:EOF"
+            raise ValueError(
+                f"{loc}: dangling wrapped pin {pending_pin!r} in section "
+                f"{active_section!r} with no continuation metrics before {context}"
+            )
+
     for line_no, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
 
         footer_match = _FOOTER_COUNT_RE.match(stripped)
         if footer_match:
+            _reject_dangling_pending(f"footer line {raw_line!r}", line_no)
             key = _FOOTER_NAME_MAP[footer_match.group(1)]
-            footer_counts[key] = int(footer_match.group(2))
+            count_val = int(footer_match.group(2))
+            if key in footer_counts:
+                raise ValueError(
+                    f"{path}:{line_no}: duplicate violation count footer for {key!r}: "
+                    f"first={footer_counts[key]}, duplicate={count_val}"
+                )
+            footer_counts[key] = count_val
             if state in ("SEEK_CORNER_HEADER", "IN_BLOCK"):
                 state = "AFTER_BLOCK"
                 active_section = None
-                pending_pin = None
             continue
 
         if state == "SEEK_BANNER":
@@ -479,34 +534,34 @@ def parse_checks_rpt(
             continue
 
         if "report_parasitic_annotation" in stripped or _EQ_BORDER_RE.match(stripped):
+            _reject_dangling_pending(f"section end {raw_line!r}", line_no)
             state = "AFTER_BLOCK"
             active_section = None
-            pending_pin = None
             continue
 
         if not stripped:
+            _reject_dangling_pending("blank line", line_no)
             # CRITICAL: Do NOT reset active_section on blank lines because
             # OpenSTA Sta::reportCapacitanceChecks emits a blank line after
             # every single max capacitance violator row.
-            pending_pin = None
             continue
 
         max_sec = _SECTION_MAX_RE.match(stripped)
         if max_sec:
+            _reject_dangling_pending(f"section header {raw_line!r}", line_no)
             active_section = _SECTION_NAME_MAP[max_sec.group(1)]
-            pending_pin = None
             continue
 
         if _SECTION_MIN_RE.match(stripped):
+            _reject_dangling_pending(f"section header {raw_line!r}", line_no)
             active_section = None
-            pending_pin = None
             continue
 
         if active_section is None:
             continue
 
         if _COL_HEADER_RE.match(stripped) or _DASH_LINE_RE.match(stripped):
-            pending_pin = None
+            _reject_dangling_pending(f"table header {raw_line!r}", line_no)
             continue
 
         if pending_pin is not None:
@@ -527,21 +582,23 @@ def parse_checks_rpt(
                 f"{pending_pin!r} in section {active_section!r}, got: {raw_line!r}"
             )
 
-        row_match = _SINGLE_LINE_ROW_RE.match(stripped)
-        if row_match:
-            _record_row(
-                active_section,
-                row_match.group("pin"),
-                row_match.group("limit"),
-                row_match.group("actual"),
-                row_match.group("slack"),
-                row_match.group("status"),
-            )
-            continue
-
-        # Support 2-line wrapped rows (non-indented pin token on line N,
-        # indented metrics + status on line N+1).
+        # OpenSTA single-line rows and wrapped pin tokens always start at column 0;
+        # indented lines without a pending_pin must never be misparsed as rows.
         if not raw_line[0].isspace():
+            row_match = _SINGLE_LINE_ROW_RE.match(stripped)
+            if row_match:
+                _record_row(
+                    active_section,
+                    row_match.group("pin"),
+                    row_match.group("limit"),
+                    row_match.group("actual"),
+                    row_match.group("slack"),
+                    row_match.group("status"),
+                )
+                continue
+
+            # Support 2-line wrapped rows (non-indented pin token on line N,
+            # indented metrics + status on line N+1).
             pin_only = _PIN_ONLY_LINE_RE.match(stripped)
             if pin_only:
                 pending_pin = pin_only.group("pin")
@@ -550,6 +607,8 @@ def parse_checks_rpt(
         raise ValueError(
             f"{path}:{line_no}: unparseable line inside {active_section!r} table: {raw_line!r}"
         )
+
+    _reject_dangling_pending("EOF")
 
     if not found_block:
         raise ValueError(f"{path}: missing 'report_check_types' section banner")
@@ -583,6 +642,23 @@ def parse_checks_rpt(
     return audit
 
 
+def _parse_nonneg_int(key: str, val: Any) -> int:
+    """Strictly parse a non-negative integer violation count from ``metrics.json``."""
+    if val is None:
+        raise ValueError(f"metrics.json key {key!r} has null value")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(
+            f"metrics.json key {key!r} has invalid non-integer value {val!r} "
+            f"(type {type(val).__name__})"
+        )
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise ValueError(f"metrics.json key {key!r} has non-integer float value {val!r}")
+    parsed = int(val)
+    if parsed < 0:
+        raise ValueError(f"metrics.json key {key!r} has negative value {parsed}")
+    return parsed
+
+
 def validate_against_metrics(
     corners: list[CornerAudit],
     metrics: dict[str, Any] | Path,
@@ -600,9 +676,9 @@ def validate_against_metrics(
         for prefix, check_type in _METRICS_PREFIX_MAP.items():
             if key.startswith(prefix):
                 corner_name = key[len(prefix) :]
-                if val is None:
-                    raise ValueError(f"metrics.json key {key!r} has null value")
-                expected_by_corner.setdefault(corner_name, {})[check_type] = int(val)
+                expected_by_corner.setdefault(corner_name, {})[check_type] = _parse_nonneg_int(
+                    key, val
+                )
 
     if not expected_by_corner:
         raise ValueError(
@@ -610,14 +686,29 @@ def validate_against_metrics(
         )
 
     errors: list[str] = []
-    for corner_name in sorted(expected_by_corner):
+    for corner_name in sorted(set(expected_by_corner) | set(by_corner)):
         if corner_name not in by_corner:
             errors.append(
                 f"corner {corner_name!r} present in metrics.json is missing from parsed checks.rpt"
             )
             continue
+        if corner_name not in expected_by_corner:
+            errors.append(
+                f"corner {corner_name!r} present in parsed checks.rpt is missing from metrics.json"
+            )
+            continue
+        corner_expected = expected_by_corner[corner_name]
+        missing_keys = [ct for ct in CHECK_TYPES if ct not in corner_expected]
+        if missing_keys:
+            errors.append(
+                f"corner {corner_name!r} in metrics.json is missing required check key(s): "
+                f"{', '.join(missing_keys)}"
+            )
         parsed_corner = by_corner[corner_name]
-        for check_type, expected_count in sorted(expected_by_corner[corner_name].items()):
+        for check_type in CHECK_TYPES:
+            if check_type not in corner_expected:
+                continue
+            expected_count = corner_expected[check_type]
             parsed_count = parsed_corner.counts.get(check_type)
             if parsed_count != expected_count:
                 errors.append(
@@ -630,17 +721,19 @@ def validate_against_metrics(
 
 
 def _summarize_pins(corners: list[CornerAudit]) -> list[PinSummary]:
-    grouped: dict[tuple[str, str], list[StaViolation]] = {}
+    grouped: dict[tuple[str, str, str], list[StaViolation]] = {}
     for corner_audit in corners:
         for violation in corner_audit.violations:
-            grouped.setdefault((violation.check_type, violation.pin), []).append(violation)
+            grouped.setdefault(
+                (violation.check_type, violation.pin, violation.classification), []
+            ).append(violation)
 
     summaries: list[PinSummary] = []
     check_order = {ct: idx for idx, ct in enumerate(CHECK_TYPES)}
-    for (check_type, pin), rows in sorted(
+    for (check_type, pin, _classification), rows in sorted(
         grouped.items(),
         key=lambda item: (
-            0 if item[1][0].classification == "unexpected_digital" else 1,
+            0 if item[0][2] == "unexpected_digital" else 1,
             check_order[item[0][0]],
             item[0][1],
         ),
