@@ -117,6 +117,8 @@
   "DESIGN_REPAIR_BUFFER_INPUT_PORTS": true,
   "IGNORE_DISCONNECTED_MODULES": ["r2r_ladder_8bit", "r2r_ladder_4bit_sum"],
   "SYNTH_STRATEGY": "AREA 2",
+  "GPL_CELL_PADDING": 2,
+  "DPL_CELL_PADDING": 0,
   "SIGNAL_WIRE_RC_LAYERS": ["Metal2", "Metal3", "Metal4"],
   "CLOCK_WIRE_RC_LAYERS": ["Metal2", "Metal3", "Metal4"],
   "LAYERS_RC": {
@@ -127,12 +129,13 @@
       "Metal5": {"res": 0.0585545, "cap": 0.00021}
     }
   },
-  "DESIGN_REPAIR_MAX_SLEW_PCT": 5,
-  "DESIGN_REPAIR_MAX_CAP_PCT": 5,
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 12,
+  "DESIGN_REPAIR_MAX_CAP_PCT": 12,
   "RUN_POST_GRT_DESIGN_REPAIR": true,
   "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 5,
   "GRT_DESIGN_REPAIR_MAX_CAP_PCT": 5,
-  "CTS_DISTANCE_BETWEEN_BUFFERS": 80,
+  "CTS_DISTANCE_BETWEEN_BUFFERS": 100,
+  "CTS_APPLY_NDR": "none",
 
   "//": "Configuration docs: https://librelane.readthedocs.io/en/latest/reference/configuration.html",
 
