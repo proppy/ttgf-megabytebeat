@@ -61,12 +61,13 @@ Samples are registered inside the XLS core for glitch-free updates at frame boun
 ## How to test
 
 - **Analog CV inputs (`ua[0..3]`):** Drive `ua[0..3]` with `0..3.3 V` analog control voltages (e.g., potentiometers or buffered CV sources with low source impedance, `< 1 kΩ` recommended; the Tiny Tapeout analog mux adds `~300–500 Ω` in series with the `6.3 kΩ` summing resistor, shifting the bottom trip point down by ~0.5 LSB while remaining monotonic).
+- **Grain-step / freeze (`ui[0]`, `ui[7]`) & soft reset (`uio[0]`):** Leave `ui[7] = 0` for free-running `8 kHz` bytebeat. Set `ui[7] = 1` (e.g. from a Eurorack switched jack or 4U toggle) to hold the current `256`-sample (`32 ms`) grain in place as a live-morphable drone and advance `+1` grain per rising edge on `ui[0]` (`step_in`) without changing pitch. Pulse `uio[0]` (`t_reset`) HIGH to reset `t = 0` cleanly without resetting ADCs or DACs.
 - **Analog R-2R DACs (`ua[4..5]`):** Connect `ua[4]` and `ua[5]` through a high-impedance buffer, op-amp, or line-in (`>= 100 kΩ` input impedance; do not drive a low-impedance speaker directly from the `~20.7 kΩ` passive R-2R ladder). Use `ui[3:1]` and `ui[6:4]` to choose which tracks are routed to `ua[4]` and `ua[5]`.
 - **Digital PWM (`uo[0..3]`, `uo[7]`):** Connect a speaker or Tiny Tapeout Audio PMOD to the PWM pin you want to play.
 
 ## External hardware
 
 - 4× potentiometers (e.g. `1–5 kΩ` wired between `GND` and `3.3 V`, or buffered CV sources) on `ua[0..3]` for parameters `a..d`.
-- DIP switches or jumpers on `ui[6:1]` for `dac0_sel` / `dac1_sel`.
+- DIP switches or jumpers on `ui[6:1]` for `dac0_sel` / `dac1_sel`, plus optional Eurorack `STEP` / `MODE` / `RST` triggers on `ui[0]`, `ui[7]`, and `uio[0]`.
 - Op-amp buffer / audio amplifier / line-in for `ua[4..5]` analog outputs.
 - Speakers or [TinyTapeout Audio PMOD](https://github.com/MichaelBell/tt-audio-pmod) if you want to hear `uo[7]`.
