@@ -126,6 +126,15 @@ jobs:
           uv run python src/adc.py --check-spef ishikai/final/spef
           uv run python src/dac.py --check-spef ishikai/final/spef --channels 5 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8]
 
+      - name: Audit 250-cycle multicycle SDC register constraints (ICG mode)
+        run: |
+          uv run pytest test/test_check_sdc_multicycle.py -v
+          uv run python src/check_sdc_multicycle.py \
+            --mode icg \
+            --netlist ishikai/final/nl/megabytebeat_macro.nl.v \
+            --sdc ishikai/megabytebeat_macro.sdc \
+            --signoff-sdc ishikai/final/sdc/megabytebeat_macro.sdc
+
       - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog

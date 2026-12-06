@@ -19,14 +19,31 @@ VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
 else
 
 # Gate level simulation:
-SIM_BUILD				= sim_build/gl
-WAVES					?= 0
+WAVES           ?= 0
 COMPILE_ARGS    += -DGL_TEST
-COMPILE_ARGS    += -DFUNCTIONAL
 COMPILE_ARGS    += -DUSE_POWER_PINS
 COMPILE_ARGS    += -DSIM
+ifneq ($(SDF_FILE),)
+ifeq ($(SIM),verilator)
+$(error SDF_FILE is only supported with SIM=icarus, not SIM=verilator)
+endif
+ifeq ($(wildcard $(SDF_FILE)),)
+$(error SDF_FILE '$(SDF_FILE)' does not exist)
+endif
+SDF_TIMING      ?= max
+ifeq ($(filter $(SDF_TIMING),min typ max),)
+$(error SDF_TIMING must be one of: min typ max (got '$(SDF_TIMING)'))
+endif
+SIM_BUILD        = sim_build/gl_sdf_$(SDF_TIMING)
+COMPILE_ARGS    += -gspecify -T$(SDF_TIMING) -DSDF_ANNOTATE
+COCOTB_PLUSARGS += +sdf_file=$(SDF_FILE)
+CUSTOM_SIM_DEPS += $(SDF_FILE)
+else
+SIM_BUILD        = sim_build/gl
+COMPILE_ARGS    += -DFUNCTIONAL
 ifneq ($(SIM),verilator)
 COMPILE_ARGS    += -DUNIT_DELAY=\#1
+endif
 endif
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/primitives.v
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/gf180mcu_fd_sc_mcu7t5v0.v

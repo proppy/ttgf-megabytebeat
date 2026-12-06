@@ -51,4 +51,23 @@ module tb ();
       .rst_n  (rst_n)     // not reset
   );
 
+`ifdef SDF_ANNOTATE
+  string sdf_file;
+  integer sdf_fd;
+  initial begin
+    if (!$value$plusargs("sdf_file=%s", sdf_file)) begin
+      $fatal(1, "SDF_ANNOTATE enabled but +sdf_file=<path> was not provided");
+    end
+    sdf_fd = $fopen(sdf_file, "r");
+    if (sdf_fd == 0) begin
+      $fatal(1, "SDF_ANNOTATE failed: cannot open SDF file '%s'", sdf_file);
+    end
+    $fclose(sdf_fd);
+    $display("SDF_ANNOTATE: loading %s into %m.tt_um_proppy_megabytebeat0", sdf_file);
+    $sdf_annotate(sdf_file, tt_um_proppy_megabytebeat0);
+  end
+`endif
+
 endmodule
+
+`default_nettype wire

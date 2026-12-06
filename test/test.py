@@ -20,7 +20,7 @@ import wave
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 from analog_model import (
     AdcAmsBridge,
@@ -258,11 +258,13 @@ async def test_reset_and_standby_power_gating(dut):
     adc.set_codes([10, 2, 10, 0])
     adc.start()
     try:
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 1
         await ClockCycles(dut.clk, 3 * SAMPLE_CLKS + SAMPLE_CLKS // 2)
         assert any(c != 0 for c in dac.codes()), f"Expected active DAC output, got {dac.codes()}"
 
         # Deselecting project (ena=0) combinationally clamps both DACs and all 4 ADCs without a clock edge.
+        await FallingEdge(dut.clk)
         dut.ena.value = 0
         await Timer(10, unit="ns")
         assert adc.ladder_codes() == [0] * 4
@@ -381,6 +383,7 @@ async def test_end_to_end_mixed_signal(dut):
         adc_py.start()
 
     try:
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 1
         await RisingEdge(dut.clk)
 
@@ -398,11 +401,13 @@ async def test_end_to_end_mixed_signal(dut):
             if frame_idx == 4:
                 mid_cv = [0, 0, 0, 0]
                 dac0_sel, dac1_sel = 0, 4  # the42melody on DAC0, sierpinskiharmony on DAC1
+                await FallingEdge(dut.clk)
                 dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
             elif frame_idx == 8:
                 mid_cv = [15, 15, 15, 15]
             elif frame_idx == 12:
                 dac0_sel, dac1_sel = 2, 1  # untitleddroid (255) on DAC0, fractaltrees on DAC1
+                await FallingEdge(dut.clk)
                 dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
 
             pwm_frame, dac_mid, ua_mid, v_spice_mid = await _run_frame(mid_cv=mid_cv)
@@ -436,6 +441,7 @@ async def test_end_to_end_mixed_signal(dut):
         # Live ena=0 -> 1 standby clamp & full-scale recovery within the same active frame.
         active_codes = dac.codes()
         assert any(c > 0 for c in active_codes), f"Expected non-zero DAC codes: {active_codes}"
+        await FallingEdge(dut.clk)
         dut.ena.value = 0
         await ClockCycles(dut.clk, 1)
         assert adc_py.ladder_codes() == [0] * 4
@@ -448,6 +454,7 @@ async def test_end_to_end_mixed_signal(dut):
             max_standby_mv = max(abs(v) for v in standby_v) * 1e3
             assert max_standby_mv < 1.0, f"Standby V_spice={standby_v} exceeds 1 mV"
 
+        await FallingEdge(dut.clk)
         dut.ena.value = 1
         await ClockCycles(dut.clk, 1)
         assert dac.codes() == active_codes, (
@@ -469,6 +476,7 @@ async def test_end_to_end_mixed_signal(dut):
 
         # Mid-stream rst_n=0 clamps all ladders to <1 mV and restarts cleanly at Frame 0 / t=0.
         _drive_cv([5, 1, 3, 0])
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 0
         await ClockCycles(dut.clk, 3)
         assert adc_py.ladder_codes() == [0] * 4
@@ -481,6 +489,7 @@ async def test_end_to_end_mixed_signal(dut):
             max_reset_mv = max(abs(v) for v in reset_v) * 1e3
             assert max_reset_mv < 1.0, f"Mid-stream rst_n=0 V_spice={reset_v} exceeds 1 mV"
 
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 1
         await RisingEdge(dut.clk)
         for restart_idx in range(4):
