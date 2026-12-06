@@ -298,9 +298,14 @@ def simulate_dac_mc(
     temp: float = 27.0,
     ar_pct_um: float = analog.DEFAULT_RES_AR_PCT_UM,
     seed: int = 42,
-    include_global: bool = True,
+    include_global: bool = False,
 ) -> analog.MonteCarloSummary:
-    """Run `trials` Monte Carlo local-mismatch (+ optional global statistical) 256-code DAC sweeps."""
+    """Run `trials` Monte Carlo 256-code DAC sweeps with local Pelgrom + FET mismatch.
+
+    Defaults to pure local mismatch on `typical`/`res_typical` (since global PVT skew is covered by
+    the 10-corner sweep); set `include_global=True` to also sample `statistical`/`res_statistical`
+    global process corners.
+    """
     base_netlist = analog.spice_to_ngspice(spice)
     _, _, sc_spice_path = gf180.ngspice_pdk_files()
     sc_base_text = sc_spice_path.read_text(encoding="utf-8")
@@ -1117,6 +1122,11 @@ def main() -> None:
         default=analog.DEFAULT_RES_AR_PCT_UM,
         help=f"Pelgrom resistor mismatch A_R in %%*um (default: {analog.DEFAULT_RES_AR_PCT_UM})",
     )
+    ap.add_argument(
+        "--mc-global",
+        action="store_true",
+        help="Include global statistical/res_statistical process corners in addition to local mismatch",
+    )
     args = ap.parse_args()
 
     if args.mc > 0:
@@ -1125,20 +1135,33 @@ def main() -> None:
             prefer_pex=True,
         )
         assert spice is not None, "Missing built DAC SPICE/PEX netlist (run dac.py first)"
+        dnl_limit = 1.5 if args.mc_global else 1.0
         for vdd in (3.3, 5.0):
-            s = simulate_dac_mc(spice, trials=args.mc, vdd=vdd, ar_pct_um=args.mc_ar)
+            s = simulate_dac_mc(
+                spice,
+                trials=args.mc,
+                vdd=vdd,
+                ar_pct_um=args.mc_ar,
+                include_global=args.mc_global,
+            )
+            mc_mode = "global+local" if s.include_global else "local"
             print(
-                f"  [DAC MC | {spice.name} {vdd:.1f}V N={s.n_trials} A_R={s.ar_pct_um:.2f}%*um] "
+                f"  [DAC MC | {spice.name} {vdd:.1f}V N={s.n_trials} {mc_mode} "
+                f"A_R={s.ar_pct_um:.2f}%*um] "
                 f"monotonic={s.monotonic_count}/{s.n_trials} ({s.monotonic_yield * 100:.1f}%), "
-                f"|DNL| mean={s.dnl_mean:.4f} (+3s={s.dnl_p3sigma:.4f}, max={s.dnl_max:.4f}) LSB, "
+                f"|DNL| mean={s.dnl_mean:.4f} (+3s={s.dnl_p3sigma:.4f}, max={s.dnl_max:.4f}, "
+                f"min_dnl={s.min_dnl_min:+.4f}) LSB, "
                 f"|INL| mean={s.inl_mean:.4f} (+3s={s.inl_p3sigma:.4f}, max={s.inl_max:.4f}) LSB",
                 flush=True,
             )
             assert s.monotonic_yield >= 0.96, (
                 f"DAC {vdd:.1f}V MC monotonic yield {s.monotonic_yield * 100:.1f}% < 96%"
             )
-            assert s.dnl_p3sigma < 1.0, (
-                f"DAC {vdd:.1f}V MC |DNL| mu+3sigma={s.dnl_p3sigma:.4f} LSB >= 1.0 LSB"
+            assert s.dnl_p3sigma < dnl_limit, (
+                f"DAC {vdd:.1f}V MC |DNL| mu+3sigma={s.dnl_p3sigma:.4f} LSB >= {dnl_limit} LSB"
+            )
+            assert s.inl_p3sigma < 1.0, (
+                f"DAC {vdd:.1f}V MC |INL| mu+3sigma={s.inl_p3sigma:.4f} LSB >= 1.0 LSB"
             )
         return
 

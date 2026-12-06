@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from pathlib import Path
 import random
@@ -16,7 +17,9 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import adc  # noqa: E402
 import analog  # noqa: E402
+import dac  # noqa: E402
 import gf180  # noqa: E402
 
 
@@ -84,24 +87,63 @@ def test_inject_fet_mismatch_only_targets_selected_cells():
     assert lines[6].startswith("X_u0 ") and "delvto=" not in lines[6]
 
 
+def test_measure_linearity_signed_min_dnl():
+    """Verify signed min_dnl distinguishes positive widening, monotonic shrinking, and reversals."""
+    # Positive widening step (+1.2 LSB) balanced by slightly smaller neighbors (-0.4 LSB): monotonic.
+    widened = analog.measure_linearity([0.0, 0.6, 2.8, 3.4, 4.0])
+    assert widened.monotonic is True
+    assert math.isclose(widened.lsb, 1.0)
+    assert math.isclose(widened.max_dnl, 1.2)
+    assert math.isclose(widened.min_dnl, -0.4)
+
+    # Shrinking step (-0.75 LSB) balanced by modest widening (+0.25 LSB): still strictly monotonic.
+    shrunk = analog.measure_linearity([0.0, 1.25, 2.50, 2.75, 4.0])
+    assert shrunk.monotonic is True
+    assert math.isclose(shrunk.lsb, 1.0)
+    assert math.isclose(shrunk.max_dnl, 0.75)
+    assert math.isclose(shrunk.min_dnl, -0.75)
+
+    # Non-monotonic code reversal (step = -0.2 -> DNL = -1.2 LSB <= -1.0): monotonic is False.
+    reversed_curve = analog.measure_linearity([0.0, 1.4, 1.2, 2.6, 4.0])
+    assert reversed_curve.monotonic is False
+    assert math.isclose(reversed_curve.lsb, 1.0)
+    assert math.isclose(reversed_curve.max_dnl, 1.2)
+    assert math.isclose(reversed_curve.min_dnl, -1.2)
+
+
 def test_summarize_mc_stats():
     trials = [
-        analog.LinearityResult(lsb=0.013, monotonic=True, max_dnl=0.20, max_inl=0.30),
-        analog.LinearityResult(lsb=0.013, monotonic=True, max_dnl=0.40, max_inl=0.50),
-        analog.LinearityResult(lsb=0.013, monotonic=False, max_dnl=1.10, max_inl=0.80),
+        analog.LinearityResult(
+            lsb=0.013, monotonic=True, max_dnl=0.20, max_inl=0.30, min_dnl=-0.15
+        ),
+        analog.LinearityResult(
+            lsb=0.013, monotonic=True, max_dnl=0.40, max_inl=0.50, min_dnl=-0.35
+        ),
+        analog.LinearityResult(
+            lsb=0.013, monotonic=False, max_dnl=1.10, max_inl=0.80, min_dnl=-1.10
+        ),
     ]
     summary = analog.summarize_mc(
         trials,
         vdd=3.3,
         temp=27.0,
         ar_pct_um=2.1,
-        include_global=True,
+        include_global=False,
         mid_voltages=[1.60, 1.62, 1.64],
     )
     assert summary.n_trials == 3
     assert summary.monotonic_count == 2
     assert math.isclose(summary.monotonic_yield, 2 / 3)
     assert math.isclose(summary.dnl_max, 1.10)
+    assert math.isclose(summary.min_dnl_min, -1.10)
     assert math.isclose(summary.inl_max, 0.80)
     assert summary.dnl_p3sigma > summary.dnl_mean
     assert summary.offset_mv_std is not None and math.isclose(summary.offset_mv_std, 20.0)
+
+
+def test_mc_defaults_to_local_mismatch():
+    """Default DAC/ADC Monte Carlo sweeps run pure local mismatch (global PVT is covered separately)."""
+    dac_param = inspect.signature(dac.simulate_dac_mc).parameters["include_global"]
+    adc_param = inspect.signature(adc.simulate_adc_mc).parameters["include_global"]
+    assert dac_param.default is False
+    assert adc_param.default is False

@@ -45,11 +45,11 @@ XADC_14 vdd vss q_hi q_hi q_hi q_lo adc_in cmp_14 sc_adc_ramp_1ch_4b
 
 .control
 op
-let vhi_sw_v = v(vdd) + 0.40
+let vhi_sw_v = v(vdd) + 1.00
 let vmid_v = v(vdd) / 2
 set vhi_sw = $&vhi_sw_v
 set vmid = $&vmid_v
-dc VADC -0.40 $vhi_sw 0.010
+dc VADC -1.00 $vhi_sw 0.010
 foreach k 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14
   meas dc vtrip FIND v(adc_in) WHEN v(cmp_$k)=$vmid
   echo $&vtrip >> out.dat

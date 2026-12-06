@@ -78,12 +78,13 @@ class PexResult:
 
 @dataclass(frozen=True)
 class LinearityResult:
-    """Measured monotonicity, LSB step, worst-case |DNL|, and worst-case |INL|."""
+    """Measured monotonicity, LSB step, worst-case |DNL|, worst-case |INL|, and signed min DNL."""
 
     lsb: float
     monotonic: bool
     max_dnl: float
     max_inl: float
+    min_dnl: float = 0.0
 
 
 def snap_grid(val: float, grid: float = gf180.GRID) -> float:
@@ -664,7 +665,7 @@ def parse_spef_net_rc(
 
 
 def measure_linearity(samples: list[float]) -> LinearityResult:
-    """Measure monotonicity, LSB step, max |DNL|, and max |INL| on a converter transfer curve."""
+    """Measure monotonicity, LSB step, max |DNL|, max |INL|, and signed min DNL on a transfer curve."""
     n = len(samples)
     if n < 2:
         raise ValueError(f"Expected >= 2 samples for linearity measurement, got {n}")
@@ -672,7 +673,11 @@ def measure_linearity(samples: list[float]) -> LinearityResult:
     monotonic = all(samples[k + 1] > samples[k] for k in range(n - 1))
     if lsb == 0.0:
         return LinearityResult(
-            lsb=0.0, monotonic=monotonic, max_dnl=float("inf"), max_inl=float("inf")
+            lsb=0.0,
+            monotonic=monotonic,
+            max_dnl=float("inf"),
+            max_inl=float("inf"),
+            min_dnl=float("-inf"),
         )
     dnls = [(samples[k + 1] - samples[k]) / lsb - 1.0 for k in range(n - 1)]
     inls = [(samples[k] - (samples[0] + k * lsb)) / lsb for k in range(n)]
@@ -681,6 +686,7 @@ def measure_linearity(samples: list[float]) -> LinearityResult:
         monotonic=monotonic,
         max_dnl=max(map(abs, dnls)),
         max_inl=max(map(abs, inls)),
+        min_dnl=min(dnls),
     )
 
 
@@ -726,6 +732,7 @@ class MonteCarloSummary:
     inl_std: float
     inl_max: float
     offset_mv_std: float | None = None
+    min_dnl_min: float = 0.0
 
     @property
     def monotonic_yield(self) -> float:
@@ -774,6 +781,7 @@ def summarize_mc(
         inl_std=statistics.stdev(inls) if n >= 2 else 0.0,
         inl_max=max(inls),
         offset_mv_std=offset_mv_std,
+        min_dnl_min=min(r.min_dnl for r in linearities),
     )
 
 
