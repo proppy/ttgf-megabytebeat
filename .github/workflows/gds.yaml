@@ -79,6 +79,9 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
+      - name: Run STA checker unit tests
+        run: uv run pytest test/test_check_sta_slew_cap.py -v
+
       - name: Build & verify passive ADC/DAC macros & harden 2x2 analog tile
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
@@ -105,6 +108,27 @@ jobs:
             gen/tt_config.json
           uv run python src/dac.py --check-spef gen/final/spef --channels 2 --out-nets ua[4],ua[5]
           uv run python src/adc.py --check-spef gen/final/spef
+
+      - name: Audit post-PnR MaxSlew/MaxCap STA violations
+        run: |
+          uv run python src/check_sta_slew_cap.py \
+            --target tinytapeout \
+            --runs-dir gen/runs \
+            --metrics gen/final/metrics.json \
+            --json-out gen/sta_audit.json \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload TT STA reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: tt-sta-reports
+          if-no-files-found: warn
+          path: |
+            gen/final/metrics.json
+            gen/sta_audit.json
+            gen/runs/RUN_*/*-openroad-stapostpnr/summary.rpt
+            gen/runs/RUN_*/*-openroad-stapostpnr/*/checks.rpt
 
       - name: Upload passive ADC/DAC SPICE, Magic PEX & post-PnR SPEF for GL AMS co-sim
         uses: actions/upload-artifact@v7

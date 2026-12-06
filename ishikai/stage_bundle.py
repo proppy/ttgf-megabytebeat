@@ -7,7 +7,9 @@ import argparse
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
+from typing import Any
 
 REQUIRED_SRC_FILES = (
     "adc_ramp.x",
@@ -86,6 +88,15 @@ def _get_antenna_violations(metrics: dict) -> int | None:
     return None
 
 
+def _load_sta_audit_module():
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from src import check_sta_slew_cap
+
+    return check_sta_slew_cap
+
+
 def rewrite_config_for_ishikai(config_text: str) -> str:
     """Rewrite dir:: paths (from either ishikai/ or gen/) for chip/macros/megabytebeat/."""
     rewritten = config_text.replace("dir::../src/", "dir::src/")
@@ -105,6 +116,10 @@ def stage_bundle(
     final_dir: Path,
     out_dir: Path,
     config_path: Path | None = None,
+    *,
+    sta_audit: Any | None = None,
+    sta_runs_dir: Path | None = None,
+    sta_dir: Path | None = None,
 ) -> dict:
     """Copy sources, analog sub-macros, self-contained config, pin order, SDC, and final views."""
     src_dir = repo_root / "src"
@@ -158,10 +173,21 @@ def stage_bundle(
         else:
             shutil.copy2(src_entry, dst_entry)
 
-    return validate_bundle(out_dir)
+    return validate_bundle(
+        out_dir,
+        sta_audit=sta_audit,
+        sta_runs_dir=sta_runs_dir,
+        sta_dir=sta_dir,
+    )
 
 
-def validate_bundle(bundle_dir: Path) -> dict:
+def validate_bundle(
+    bundle_dir: Path,
+    *,
+    sta_audit: Any | None = None,
+    sta_runs_dir: Path | None = None,
+    sta_dir: Path | None = None,
+) -> dict:
     """Verify all views consumed by ISHI-KAI macros_gnss.yaml and check signoff metrics."""
     final_dir = bundle_dir / "final"
     required_files = [
@@ -213,6 +239,28 @@ def validate_bundle(bundle_dir: Path) -> dict:
         if val is None or val < 0:
             failures.append(f"{key}={val} (expected >= 0)")
 
+    resolved_sta_audit = sta_audit
+    if resolved_sta_audit is None and (sta_runs_dir is not None or sta_dir is not None):
+        try:
+            sta_mod = _load_sta_audit_module()
+            resolved_sta_audit = sta_mod.audit_sta_dir(
+                "ishikai",
+                sta_dir=sta_dir,
+                runs_dir=sta_runs_dir if sta_dir is None else None,
+                metrics_path=final_dir / "metrics.json",
+            )
+        except Exception as exc:
+            failures.append(f"sta_audit_failed={exc}")
+
+    if resolved_sta_audit is not None:
+        for check_type in ("max_slew", "max_cap"):
+            unexpected = resolved_sta_audit.unexpected_digital_count(check_type)
+            if unexpected > 0:
+                bad_pins = ", ".join(p.pin for p in resolved_sta_audit.unexpected_pins(check_type))
+                failures.append(
+                    f"unexpected_digital_{check_type}={unexpected} (expected 0; pins: {bad_pins})"
+                )
+
     if failures:
         raise RuntimeError("Signoff metric gate failed: " + "; ".join(failures))
 
@@ -249,7 +297,7 @@ def _format_corner_violation(metrics: dict, metric_prefix: str) -> str:
     return f"`{worst}`"
 
 
-def format_summary(metrics: dict) -> str:
+def format_summary(metrics: dict, sta_audit: Any | None = None) -> str:
     """Render a compact Markdown summary of macro signoff metrics."""
     util_pct = float(metrics.get("design__instance__utilization", 0.0)) * 100.0
     stdcells = metrics.get("design__instance__count__stdcell", "?")
@@ -273,6 +321,9 @@ def format_summary(metrics: dict) -> str:
         f"| Max Cap Violations (worst corner) | {cap_str} |",
         "",
     ]
+    if sta_audit is not None:
+        sta_mod = _load_sta_audit_module()
+        lines.append(sta_mod.format_markdown_summary(sta_audit))
     return "\n".join(lines)
 
 
@@ -283,15 +334,32 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None)
+    parser.add_argument("--sta-runs-dir", type=Path, default=None)
+    parser.add_argument("--sta-dir", type=Path, default=None)
     args = parser.parse_args()
+
+    sta_audit = None
+    if (args.sta_runs_dir is not None or args.sta_dir is not None) and (
+        args.final_dir / "metrics.json"
+    ).is_file():
+        sta_mod = _load_sta_audit_module()
+        sta_audit = sta_mod.audit_sta_dir(
+            "ishikai",
+            sta_dir=args.sta_dir,
+            runs_dir=args.sta_runs_dir if args.sta_dir is None else None,
+            metrics_path=args.final_dir / "metrics.json",
+        )
 
     metrics = stage_bundle(
         args.repo_root,
         args.final_dir,
         args.out_dir,
         config_path=args.config,
+        sta_audit=sta_audit,
+        sta_runs_dir=args.sta_runs_dir,
+        sta_dir=args.sta_dir,
     )
-    summary = format_summary(metrics)
+    summary = format_summary(metrics, sta_audit=sta_audit)
     print(summary)
     if args.summary_file is not None:
         with args.summary_file.open("a", encoding="utf-8") as fh:
