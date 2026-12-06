@@ -8,6 +8,25 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = tt_um_proppy_megabytebeat.v input_sync.v pwm_audio.v clk_div.sv megabytebeat.sv sc_adc_ramp_1ch_4b.v sc_r2r_dac_8bit.v r2r_ladder_4bit_sum.v r2r_ladder_8bit.v
 
+SDF_HEADER := (DELAYFILE
+ifneq ($(SDF_FILE),)
+ifneq ($(GATES),yes)
+$(error SDF_FILE requires GATES=yes)
+endif
+ifneq ($(SIM),icarus)
+$(error SDF_FILE is only supported with SIM=icarus, not SIM=$(SIM))
+endif
+ifneq ($(words $(SDF_FILE)),1)
+$(error SDF_FILE path must not contain whitespace: '$(SDF_FILE)')
+endif
+ifeq ($(shell test -f '$(SDF_FILE)' && test -r '$(SDF_FILE)' && echo ok),)
+$(error SDF_FILE '$(SDF_FILE)' does not exist or is not a readable regular file)
+endif
+ifeq ($(shell test -s '$(SDF_FILE)' && grep -qF '$(SDF_HEADER)' '$(SDF_FILE)' && echo ok),)
+$(error SDF_FILE '$(SDF_FILE)' is empty or missing $(SDF_HEADER) header)
+endif
+endif
+
 ifneq ($(GATES),yes)
 
 # RTL simulation:
@@ -19,14 +38,28 @@ VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
 else
 
 # Gate level simulation:
-SIM_BUILD				= sim_build/gl
-WAVES					?= 0
+WAVES           ?= 0
 COMPILE_ARGS    += -DGL_TEST
-COMPILE_ARGS    += -DFUNCTIONAL
 COMPILE_ARGS    += -DUSE_POWER_PINS
 COMPILE_ARGS    += -DSIM
+ifneq ($(SDF_FILE),)
+SDF_TIMING      ?= max
+ifneq ($(words $(SDF_TIMING)),1)
+$(error SDF_TIMING must be one of: min typ max (got '$(SDF_TIMING)'))
+endif
+ifneq ($(filter-out min typ max,$(SDF_TIMING)),)
+$(error SDF_TIMING must be one of: min typ max (got '$(SDF_TIMING)'))
+endif
+SIM_BUILD        = sim_build/gl_sdf_$(SDF_TIMING)
+COMPILE_ARGS    += -gspecify -T$(SDF_TIMING) -DSDF_ANNOTATE
+COCOTB_PLUSARGS += +sdf_file=$(SDF_FILE)
+CUSTOM_SIM_DEPS += $(SDF_FILE)
+else
+SIM_BUILD        = sim_build/gl
+COMPILE_ARGS    += -DFUNCTIONAL
 ifneq ($(SIM),verilator)
 COMPILE_ARGS    += -DUNIT_DELAY=\#1
+endif
 endif
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/primitives.v
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/gf180mcu_fd_sc_mcu7t5v0.v
