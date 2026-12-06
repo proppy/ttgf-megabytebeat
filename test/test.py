@@ -43,6 +43,11 @@ SAMPLE_CLKS = 4 * TICK_DIV  # 1000 clocks per exact 8000 Hz audio sample
 FREQ = SAMPLE_RATE * SAMPLE_CLKS  # 8.000 MHz
 PERIOD_PS = 125_000  # 8.000 MHz (= 250 * 32 kHz core tick = 1000 * 8 kHz audio; 31.25 kHz PWM)
 PWM_PINS = (0, 1, 2, 3, 7)
+DBG_OUT_PIN = 4
+MODE_SHIFT = 1
+SAFE_PRESET_PARAMS = (0xA, 0x2, 0xA, 0x0)
+BAR_PERIOD = 16384
+BAR_PULSE_WIDTH = 128
 ADC_IN_NETS = ("ua[0]", "ua[1]", "ua[2]", "ua[3]")
 DAC_OUT_NETS = ("ua[4]", "ua[5]")
 SIM_SUFFIX = "glsim" if os.environ.get("GATES") == "yes" else "sim"
@@ -91,6 +96,41 @@ FORMULAS = [
     silence,
     sierpinskiharmony,
 ]
+
+
+def bar_out_bit(t: int) -> int:
+    """Zero-FF Eurorack bar trigger anchored to raw `t`: HIGH when `t[13:7] == 7'b0`."""
+    return int(((t >> 7) & 0x7F) == 0)
+
+
+def pack_ui_in(
+    *,
+    dac0_sel: int = 0,
+    dac1_sel: int = 1,
+    step_in: bool = False,
+    step_mode: bool = False,
+) -> int:
+    return (
+        ((1 if step_mode else 0) << 7)
+        | ((dac1_sel & 0x7) << 4)
+        | ((dac0_sel & 0x7) << 1)
+        | (1 if step_in else 0)
+    )
+
+
+def pack_uio_in(*, t_reset: bool = False, mode: int = 0) -> int:
+    return ((mode & 0x3) << MODE_SHIFT) | (1 if t_reset else 0)
+
+
+def read_uo_out(dut) -> int:
+    assert dut.uo_out.value.is_resolvable, f"Unresolvable uo_out: {dut.uo_out.value}"
+    uo = int(dut.uo_out.value)
+    assert ((uo >> 5) & 0x3) == 0, f"Unused uo_out[6:5] non-zero: 0b{uo:08b}"
+    return uo
+
+
+def read_dbg_out(dut) -> int:
+    return (read_uo_out(dut) >> DBG_OUT_PIN) & 1
 
 
 def golden_sample(num_samples: int, a: int, b: int, c: int, d: int):
@@ -228,15 +268,21 @@ def _get_adc_trip_points(ams: AdcAmsBridge) -> list[float]:
     return _ADC_TRIPS[key]
 
 
-async def init_dut(dut, dac0_sel: int = 0, dac1_sel: int = 1, vdd: float = 3.3):
+async def init_dut(
+    dut,
+    dac0_sel: int = 0,
+    dac1_sel: int = 1,
+    vdd: float = 3.3,
+    mode: int = 0,
+):
     adc = R2RAdcModel(dut, drive_handle=dut.ua_in, expected_channels=4, vdd=vdd)
     dac = R2RDacModel(dut, expected_channels=2, vdd=vdd)
     clock = Clock(dut.clk, PERIOD_PS, unit="ps", impl="gpi")
     cocotb.start_soon(clock.start())
     dut.ena.value = 1
     dut.rst_n.value = 0
-    dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
-    dut.uio_in.value = 0
+    dut.ui_in.value = pack_ui_in(dac0_sel=dac0_sel, dac1_sel=dac1_sel)
+    dut.uio_in.value = pack_uio_in(mode=mode)
     dut.ua_in.value = 0
     await ClockCycles(dut.clk, 4)
     return adc, dac
@@ -244,15 +290,16 @@ async def init_dut(dut, dac0_sel: int = 0, dac1_sel: int = 1, vdd: float = 3.3):
 
 @cocotb.test()
 async def test_reset_and_standby_power_gating(dut):
-    """Verify rst_n=0 and combinational ena=0 clamp all 4 ADC and 2 DAC ladders to 0 V."""
+    """Verify rst_n=0 and combinational ena=0 clamp all 4 ADC, 2 DAC ladders, and uo_out[4] to 0."""
     adc, dac = await init_dut(dut, dac0_sel=2, dac1_sel=1)
 
-    # During reset: all 4 ADC ladders (in=~4'hF=0) and both DAC ladders (in=0) clamped to 0 V.
+    # During reset (even at t == 0): all 4 ADC ladders, both DAC ladders, and bar_out clamped to 0.
     assert int(dut.uio_oe.value) == 0x00
     assert int(dut.uio_out.value) == 0x00
     assert adc.ladder_codes() == [0] * 4
     assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
     assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+    assert read_dbg_out(dut) == 0
 
     # Release reset and drive CV inputs so the synth produces non-zero DAC codes.
     adc.set_codes([10, 2, 10, 0])
@@ -261,14 +308,19 @@ async def test_reset_and_standby_power_gating(dut):
         dut.rst_n.value = 1
         await ClockCycles(dut.clk, 3 * SAMPLE_CLKS + SAMPLE_CLKS // 2)
         assert any(c != 0 for c in dac.codes()), f"Expected active DAC output, got {dac.codes()}"
+        assert read_dbg_out(dut) == 1  # t == 3 (< 128) -> bar_out HIGH
+        assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
 
-        # Deselecting project (ena=0) combinationally clamps both DACs and all 4 ADCs without a clock edge.
+        # Deselecting project (ena=0) combinationally clamps DACs, ADCs, and uo_out[4] without a clock edge.
         dut.ena.value = 0
         await Timer(10, unit="ns")
         assert adc.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+        assert read_dbg_out(dut) == 0
         dut.ena.value = 1
+        await Timer(10, unit="ns")
+        assert read_dbg_out(dut) == 1
     finally:
         adc.stop()
 
@@ -310,9 +362,12 @@ async def test_end_to_end_mixed_signal(dut):
         ua_mid: list[int],
         v_spice_mid: list[float] | None,
         cur_sels: tuple[int, int],
+        exp_bar_out: int,
     ) -> tuple[float, float]:
+        bar_mask = (exp_bar_out & 1) << DBG_OUT_PIN
         exp_frame = [
-            sum(
+            bar_mask
+            | sum(
                 (((pwm_phase + k) % PWM_PERIOD) < exp_sample[ch]) << ch
                 for ch in range(len(FORMULAS))
             )
@@ -429,6 +484,7 @@ async def test_end_to_end_mixed_signal(dut):
                 ua_mid,
                 v_spice_mid,
                 (dac0_sel, dac1_sel),
+                bar_out_bit(frame_idx),
             )
             max_tran_vs_lut_lsb = max(max_tran_vs_lut_lsb, w_tran)
             max_err_lsb = max(max_err_lsb, w_ideal)
@@ -441,6 +497,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert adc_py.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+        assert read_dbg_out(dut) == 0
         max_standby_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
             await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (< 1 core tick = 250 clks)
@@ -454,6 +511,7 @@ async def test_end_to_end_mixed_signal(dut):
             f"ena=1 recovery DAC codes mismatch: got {dac.codes()}, expected {active_codes}"
         )
         assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [(c >> 7) & 1 for c in active_codes]
+        assert read_dbg_out(dut) == 1  # t == 16 (< 128) -> bar_out HIGH
         max_ena_recover_lsb = 0.0
         if mixed_ams is not None and dac_ams is not None:
             await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (still within same audio frame)
@@ -467,13 +525,14 @@ async def test_end_to_end_mixed_signal(dut):
                     f"V_spice={v_got:.4f}V vs ideal={code * lsb:.4f}V ({err_lsb:.4f} LSB >= 0.5)"
                 )
 
-        # Mid-stream rst_n=0 clamps all ladders to <1 mV and restarts cleanly at Frame 0 / t=0.
+        # Mid-stream rst_n=0 clamps all ladders and uo_out[4] to 0 and restarts cleanly at Frame 0 / t=0.
         _drive_cv([5, 1, 3, 0])
         dut.rst_n.value = 0
         await ClockCycles(dut.clk, 3)
         assert adc_py.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+        assert read_dbg_out(dut) == 0
         max_reset_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
             await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz
@@ -499,6 +558,7 @@ async def test_end_to_end_mixed_signal(dut):
                 ua_mid,
                 v_spice_mid,
                 (dac0_sel, dac1_sel),
+                bar_out_bit(restart_idx),
             )
             max_tran_vs_lut_lsb = max(max_tran_vs_lut_lsb, w_tran)
             max_err_lsb = max(max_err_lsb, w_ideal)
@@ -784,6 +844,8 @@ async def test_adc_ams_pvt(
                     f"[{corner}/{rcorner} {vdd}V {temp}C] Sweep 1 Frame 4 PWM mismatch: "
                     f"got {got_f4}, expected {exp_f4} (codes={exp_codes1})"
                 )
+                assert pwm_ones[DBG_OUT_PIN] == PWM_PERIOD
+                assert pwm_ones[5] == 0 and pwm_ones[6] == 0
                 assert dac_mid == [exp_f4[2], exp_f4[1]]
             elif frame == 8:
                 exp_f8 = [FORMULAS[p](7, *exp_codes2) for p in PWM_PINS]
@@ -792,6 +854,8 @@ async def test_adc_ams_pvt(
                     f"[{corner}/{rcorner} {vdd}V {temp}C] Sweep 2 Frame 8 PWM mismatch: "
                     f"got {got_f8}, expected {exp_f8} (codes={exp_codes2})"
                 )
+                assert pwm_ones[DBG_OUT_PIN] == PWM_PERIOD
+                assert pwm_ones[5] == 0 and pwm_ones[6] == 0
                 assert dac_mid == [exp_f8[2], exp_f8[1]]
     finally:
         await adc_ams.stop()
@@ -829,6 +893,13 @@ async def test_wav(dut):
         dac_frames = await dac_task
     finally:
         adc.stop()
+
+    for i, s in enumerate(samples):
+        exp_bar = PWM_PERIOD if bar_out_bit(i + 1) else 0
+        assert s[DBG_OUT_PIN] == exp_bar, (
+            f"bar_out mismatch at sample {i} (t={i + 1}): got {s[DBG_OUT_PIN]}, exp {exp_bar}"
+        )
+        assert s[5] == 0 and s[6] == 0, f"Unused uo_out[6:5] non-zero at sample {i}: {s[5:7]}"
 
     expected = list(golden_sample(num_samples, a, b, c, d))
 
@@ -945,8 +1016,9 @@ class _TransportHarness:
         hold_step: bool = False,
         short_rst: bool = False,
         hold_rst: bool = False,
+        mode: int = 0,
     ) -> None:
-        """Advance `count` core ticks while driving transport pins and checking DAC codes."""
+        """Advance `count` core ticks while driving transport pins and checking DAC/bar_out."""
         half_tick = TICK_DIV // 2
         rem_tick = TICK_DIV - half_tick
         pulse_clks = 4
@@ -956,12 +1028,12 @@ class _TransportHarness:
 
         for _ in range(count):
             self.dut.ui_in.value = mode_bit | self._sel_bits | (1 if step_in else 0)
-            self.dut.uio_in.value = 1 if t_rst else 0
+            self.dut.uio_in.value = pack_uio_in(t_reset=t_rst, mode=mode)
 
             if short_step or short_rst:
                 await ClockCycles(self.dut.clk, pulse_clks)
                 self.dut.ui_in.value = mode_bit | self._sel_bits | (1 if hold_step else 0)
-                self.dut.uio_in.value = 1 if hold_rst else 0
+                self.dut.uio_in.value = pack_uio_in(t_reset=hold_rst, mode=mode)
                 await ClockCycles(self.dut.clk, half_tick - pulse_clks)
             else:
                 await ClockCycles(self.dut.clk, half_tick)
@@ -972,6 +1044,13 @@ class _TransportHarness:
                 f"Transport DAC mismatch at tick={self._tick} t=0x{self.t:08x}: "
                 f"got {got_dacs}, expected {exp_dacs}"
             )
+            if mode == 0:
+                exp_bar = bar_out_bit(self.t)
+                got_bar = read_dbg_out(self.dut)
+                assert got_bar == exp_bar, (
+                    f"bar_out mismatch at tick={self._tick} t=0x{self.t:08x}: "
+                    f"got {got_bar}, expected {exp_bar}"
+                )
             self.seen_grains.add((self.t >> 8) & 0xFFFFFF)
 
             await ClockCycles(self.dut.clk, rem_tick)
@@ -1045,3 +1124,295 @@ async def test_t_reset_pulse_and_hold(dut):
         await tr.run_ticks(8, step_mode=True)
         assert tr.seen_grains == {0, 1}
         assert tr.t == 2
+
+
+@cocotb.test()
+async def test_bar_out_transport_and_wrap(dut):
+    """Verify #58 zero-FF bar_out standby clamp at t=0, 16384-sample wrap via step_in, and t_reset."""
+    await init_dut(dut, mode=0)
+
+    # Even with t == 0, rst_n == 0 forces uo_out[4] == 0 combinationally; uio stays all-input.
+    assert read_dbg_out(dut) == 0
+    assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
+
+    # Release reset (no clock edge needed): bar_out rises immediately at t == 0.
+    dut.rst_n.value = 1
+    await Timer(10, unit="ns")
+    assert read_dbg_out(dut) == 1
+
+    # Combinational standby clamp at t == 0 (no clock edge).
+    dut.ena.value = 0
+    await Timer(10, unit="ns")
+    assert read_dbg_out(dut) == 0
+    dut.ena.value = 1
+    await Timer(10, unit="ns")
+    assert read_dbg_out(dut) == 1
+
+    # Fast-forward grain 0 -> 64 (t = 0x4010, t[13:7] == 7'b0) via 64 short step_in pulses
+    # so 4-state Icarus GL verifies the exact 16384-sample bar wrap in ~70 ticks.
+    async with _TransportHarness(dut) as tr:
+        await tr.run_ticks(1, step_mode=True)
+        assert tr.t == 0 and read_dbg_out(dut) == 1
+
+        # 64 consecutive step_in pulses advance grain 0 -> 64 while osc advances 0 -> 16 (< 128).
+        # _TransportHarness asserts bar_out == bar_out_bit(tr.t) on every tick (1 at grain=0, 0 on 1..63).
+        await tr.run_ticks(64, step_mode=True, short_step=True)
+        assert (tr.t >> 8) == 64 and (tr.t & 0xFF) == 16
+
+        # Tick 65: grain == 64 (t = 0x4010 = 16400, t[13:7] == 0) -> bar_out rises HIGH!
+        await tr.run_ticks(1, step_mode=True)
+        assert read_dbg_out(dut) == 1
+
+        # Step grain 64 -> 65 -> bar_out falls LOW.
+        await tr.run_ticks(1, step_mode=True, short_step=True)
+        await tr.run_ticks(1, step_mode=True)
+        assert (tr.t >> 8) == 65 and read_dbg_out(dut) == 0
+
+        # Pulse t_reset -> t returns to 0 and bar_out rises HIGH again.
+        await tr.run_ticks(1, step_mode=True, short_rst=True)
+        await tr.run_ticks(1, step_mode=True)
+        assert tr.t == 0 and read_dbg_out(dut) == 1
+
+
+@cocotb.test()
+async def test_debug_mode_adc_bypass(dut):
+    """Verify MODE=01 ADC bypass (0x0a2a), Track 0 MSB fallback, ena clamp, and live switch to 00."""
+    adc, dac = await init_dut(dut, dac0_sel=0, dac1_sel=2, mode=1)
+    adc.set_codes([0, 0, 0, 0])
+    adc.start()
+    try:
+        dut.rst_n.value = 1
+        await RisingEdge(dut.clk)
+
+        # Step grain 0 -> 40 (40 ticks = 2.5 ADC sweeps) in MODE=01:
+        #   - mode_q latches 1 at end of tick 0.
+        #   - Background self.params latches 0x0000 while params_eff remains 0x0a2a.
+        #   - After 40 ticks, adc.count == 8 (aligned to start of 4-tick audio frame) and t == 10250.
+        half_tick = TICK_DIV // 2
+        pulse_clks = 4
+        for _ in range(40):
+            dut.ui_in.value = pack_ui_in(dac0_sel=0, dac1_sel=2, step_in=True, step_mode=True)
+            dut.uio_in.value = pack_uio_in(mode=1)
+            await ClockCycles(dut.clk, pulse_clks)
+            dut.ui_in.value = pack_ui_in(dac0_sel=0, dac1_sel=2, step_in=False, step_mode=True)
+            await ClockCycles(dut.clk, TICK_DIV - pulse_clks)
+
+        # Release step_mode=0; advance 3 audio frames (t = 10250, 10251, 10252).
+        dut.ui_in.value = pack_ui_in(dac0_sel=0, dac1_sel=2, step_mode=False)
+        await _wait_frames(dut, 3)
+
+        # Frame after t=10252 (self.t == 10253, pcm == samples(10252, 0x0a2a)):
+        # the42melody(10252, 0x0a2a) = 120 (0x78, MSB=0), untitleddroid = 10.
+        await Timer((SAMPLE_CLKS // 2) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+        assert dac.codes() == [120, 10], f"MODE=01 t=10252 DAC mismatch: {dac.codes()}"
+        assert read_dbg_out(dut) == 0
+        await Timer((SAMPLE_CLKS - SAMPLE_CLKS // 2) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+
+        # Frame after t=10253 (self.t == 10254, pcm == samples(10253, 0x0a2a)):
+        # the42melody(10253, 0x0a2a) = 130 (0x82, MSB=1), untitleddroid = 10.
+        await ClockCycles(dut.clk, half_tick)
+        assert dac.codes() == [130, 10], f"MODE=01 t=10253 DAC mismatch: {dac.codes()}"
+        assert read_dbg_out(dut) == 1
+
+        # Combinational standby clamp while pcm[0][7] == 1 and DACs are active.
+        dut.ena.value = 0
+        await Timer(10, unit="ns")
+        assert dac.codes() == [0, 0] and read_dbg_out(dut) == 0
+        dut.ena.value = 1
+        await Timer(10, unit="ns")
+        assert dac.codes() == [130, 10] and read_dbg_out(dut) == 1
+
+        # Switch MODE 01 -> 00 during tick 0 of this frame; latches into mode_q at end of tick 0.
+        dut.uio_in.value = pack_uio_in(mode=0)
+        await ClockCycles(dut.clk, TICK_DIV)  # now mid tick 1 of same frame (t still 10254)
+        assert read_dbg_out(dut) == bar_out_bit(10254) == 0
+
+        # Finish remaining clocks of this frame; tick 3 computes samples(10254, live 0x0000).
+        rem_frame = SAMPLE_CLKS - half_tick - TICK_DIV
+        await Timer(rem_frame * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+
+        # Next frame (pcm == samples(10254, 0x0000)): the42melody=0, untitleddroid=242.
+        # Proves background self.params=0x0000 was kept live during MODE=01 (no 16-tick stall).
+        await ClockCycles(dut.clk, half_tick)
+        assert dac.codes() == [0, 242], f"MODE=00 live restore mismatch: {dac.codes()}"
+        assert read_dbg_out(dut) == 0
+
+        # Switch MODE 00 -> 01 during tick 0; tick 0 latches mode_q=1, tick 3 computes samples(10255, 0x0a2a).
+        dut.uio_in.value = pack_uio_in(mode=1)
+        await Timer((SAMPLE_CLKS - half_tick) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+
+        # Next frame (pcm == samples(10255, 0x0a2a)): the42melody=150 (0x96, MSB=1), untitleddroid=10.
+        await ClockCycles(dut.clk, half_tick)
+        assert dac.codes() == [150, 10], f"MODE=01 re-entry mismatch: {dac.codes()}"
+        assert read_dbg_out(dut) == 1
+        assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
+    finally:
+        adc.stop()
+
+
+@cocotb.test()
+async def test_debug_mode_adc_loopback_and_serial(dut):
+    """Verify MODE=11 ADC DAC loopback ({adc[sel], 4'b0} + fallback) and 16-bit 32 kHz serial readout."""
+    adc, dac = await init_dut(dut, dac0_sel=0, dac1_sel=1, mode=3)
+    cv1 = [5, 9, 12, 3]  # 0x3C95
+    cv2 = [15, 0, 10, 5]  # 0x5A0F (rail codes 0x0 and 0xF)
+    adc.set_codes(cv1)
+    adc.start()
+    try:
+        dut.rst_n.value = 1
+        await RisingEdge(dut.clk)
+
+        half_tick = TICK_DIV // 2
+        rem_tick = TICK_DIV - half_tick
+
+        # Sweep 1 (ticks 0..15): tick 0 has mode_q=0 (bar_out=1) and latches mode_q=3;
+        # ticks 1..15 stream bits 1..15 of reset params_reg=0x0A2A while capturing CV1=0x3C95.
+        for tick in range(16):
+            await ClockCycles(dut.clk, half_tick)
+            if tick == 0:
+                assert read_dbg_out(dut) == 1
+            else:
+                assert dac.codes() == [0xA0, 0x20], f"Sweep 1 tick {tick} DAC: {dac.codes()}"
+                assert read_dbg_out(dut) == ((0x0A2A >> tick) & 1), (
+                    f"Sweep 1 serial mismatch at bit {tick}"
+                )
+            await ClockCycles(dut.clk, rem_tick)
+
+        # Sweep 2 (ticks 16..31): read back latched CV1=0x3C95 across all 16 bits while capturing CV2.
+        adc.set_codes(cv2)
+        bits_16_31: list[int] = []
+        sel_windows = [
+            ((0, 1), [0x50, 0x90]),
+            ((2, 3), [0xC0, 0x30]),
+            ((5, 6), [0x50, 0x90]),  # out-of-range fallback -> adc[0], adc[1]
+            ((4, 7), [0x50, 0x90]),  # out-of-range fallback -> adc[0], adc[1]
+        ]
+        for tick in range(16):
+            (s0, s1), exp_codes = sel_windows[tick // 4]
+            dut.ui_in.value = pack_ui_in(dac0_sel=s0, dac1_sel=s1)
+            await ClockCycles(dut.clk, half_tick)
+            assert dac.codes() == exp_codes, (
+                f"MODE=11 tick {16 + tick} sel=({s0},{s1}) DAC: got {dac.codes()}, exp {exp_codes}"
+            )
+            assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [(c >> 7) & 1 for c in exp_codes]
+            bit = read_dbg_out(dut)
+            bits_16_31.append(bit)
+
+            # On tick 16 (adc.count == 0, bit 0 of 0x3C95 is 1): test combinational ena=0 clamp.
+            if tick == 0:
+                assert bit == 1
+                dut.ena.value = 0
+                await Timer(10, unit="ns")
+                assert dac.codes() == [0, 0] and read_dbg_out(dut) == 0
+                dut.ena.value = 1
+                await Timer(10, unit="ns")
+                assert dac.codes() == exp_codes and read_dbg_out(dut) == 1
+
+            await ClockCycles(dut.clk, rem_tick)
+
+        word1 = sum(b << i for i, b in enumerate(bits_16_31))
+        assert word1 == 0x3C95, f"Sweep 2 serial readout mismatch: got 0x{word1:04x}, exp 0x3c95"
+
+        # Sweep 3 (ticks 32..47): read back latched CV2=0x5A0F (verifying rail codes 0x0 & 0xF).
+        bits_32_47: list[int] = []
+        for tick in range(16):
+            if tick < 8:
+                dut.ui_in.value = pack_ui_in(dac0_sel=0, dac1_sel=1)
+                exp_codes = [0xF0, 0x00]
+            else:
+                dut.ui_in.value = pack_ui_in(dac0_sel=2, dac1_sel=3)
+                exp_codes = [0xA0, 0x50]
+            await ClockCycles(dut.clk, half_tick)
+            assert dac.codes() == exp_codes, (
+                f"MODE=11 Sweep 3 tick {tick} DAC: got {dac.codes()}, exp {exp_codes}"
+            )
+            bits_32_47.append(read_dbg_out(dut))
+            await ClockCycles(dut.clk, rem_tick)
+
+        word2 = sum(b << i for i, b in enumerate(bits_32_47))
+        assert word2 == 0x5A0F, f"Sweep 3 serial readout mismatch: got 0x{word2:04x}, exp 0x5a0f"
+        assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
+    finally:
+        adc.stop()
+
+
+@cocotb.test()
+async def test_debug_mode_dac_ramp_and_bar_pulse(dut):
+    """Verify MODE=10 full 256-code DAC ramp BIST, 31.25 Hz sync, ena clamp, t_reset, and bar_out 127->128."""
+    _, dac = await init_dut(dut, dac0_sel=3, dac1_sel=4, mode=2)
+
+    # Reset clamps both DACs and dbg_out to 0.
+    assert dac.codes() == [0, 0]
+    assert read_dbg_out(dut) == 0
+    assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
+
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+
+    prev_v: float | None = None
+    mid_tick1 = TICK_DIV + TICK_DIV // 2  # 375 clks: inside tick 1 (mode_q == 2 even on frame 0!)
+    for frame in range(257):
+        await Timer(mid_tick1 * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+        used_clks = mid_tick1
+
+        exp_code = frame & 0xFF
+        exp_sync = (exp_code >> 7) & 1
+        assert dac.codes() == [exp_code, exp_code], (
+            f"MODE=10 ramp mismatch at frame {frame}: got {dac.codes()}, exp {[exp_code, exp_code]}"
+        )
+        assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [exp_sync, exp_sync]
+        assert read_dbg_out(dut) == exp_sync, (
+            f"MODE=10 sync mismatch at frame {frame}: got {read_dbg_out(dut)}, exp {exp_sync}"
+        )
+        volts = dac.voltages()
+        exp_v = exp_code * 3.3 / 256.0
+        assert all(abs(v - exp_v) < 1e-9 for v in volts)
+        if 1 <= frame <= 255 and prev_v is not None:
+            assert volts[0] > prev_v, f"DAC ramp non-monotonic at code {frame}"
+        prev_v = volts[0]
+
+        # Spot-check #58 bar_out at t = 0, 127, 128, 255 inside ticks 2..3 of the same frame
+        # (t only increments at the end of tick 3, so switching mode for 1 tick preserves t == frame!).
+        if frame in (0, 127, 128, 255):
+            dut.uio_in.value = pack_uio_in(mode=0)
+            await Timer(TICK_DIV * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+            await RisingEdge(dut.clk)
+            used_clks += TICK_DIV
+            assert read_dbg_out(dut) == bar_out_bit(frame), (
+                f"bar_out spot-check failed at t={frame}: got {read_dbg_out(dut)}, exp {bar_out_bit(frame)}"
+            )
+            dut.uio_in.value = pack_uio_in(mode=2)
+            await Timer(TICK_DIV * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+            await RisingEdge(dut.clk)
+            used_clks += TICK_DIV
+            assert read_dbg_out(dut) == exp_sync
+            assert dac.codes() == [exp_code, exp_code]
+
+        # Combinational standby clamp during active MODE=10 ramp (when sync == 1 and code != 0).
+        if frame in (128, 255):
+            dut.ena.value = 0
+            await Timer(10, unit="ns")
+            assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
+            assert read_dbg_out(dut) == 0
+            dut.ena.value = 1
+            await Timer(10, unit="ns")
+            assert dac.codes() == [exp_code, exp_code] and read_dbg_out(dut) == 1
+
+        rem_clks = SAMPLE_CLKS - used_clks
+        await Timer(rem_clks * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+
+    # Frame 257 (t == 257 -> code 1): pulse t_reset=1 for 4 clocks to reset ramp back to code 0.
+    await ClockCycles(dut.clk, TICK_DIV // 2)
+    assert dac.codes() == [1, 1] and read_dbg_out(dut) == 0
+    dut.uio_in.value = pack_uio_in(t_reset=True, mode=2)
+    await ClockCycles(dut.clk, 4)
+    dut.uio_in.value = pack_uio_in(mode=2)
+    await ClockCycles(dut.clk, TICK_DIV)
+    assert dac.codes() == [0, 0] and read_dbg_out(dut) == 0
+    assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
