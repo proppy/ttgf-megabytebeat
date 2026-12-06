@@ -824,17 +824,34 @@ def inject_resistor_mismatch(
     return "\n".join(out_lines) + suffix, count
 
 
+_FET_SUBCKT_TO_MODEL = {
+    "nfet_05v0": "nfet_06v0",
+    "nfet_06v0": "nfet_06v0",
+    "nmos_6p0": "nmos_6p0",
+    "pfet_05v0": "pfet_06v0",
+    "pfet_06v0": "pfet_06v0",
+    "pmos_6p0": "pmos_6p0",
+}
+
+
 def inject_fet_mismatch(
     sc_spice_text: str,
     target_cells: Iterable[str],
     rng: random.Random,
 ) -> tuple[str, int]:
-    """Inject GF180MCU `fets_mm` Pelgrom `delvto` onto `M` devices inside `target_cells`."""
+    """Inject GF180MCU `fets_mm` Pelgrom `delvto` onto FET devices inside `target_cells`.
+
+    Handles both `M... <model>` primitives and Magic-extracted `X... nfet_05v0`/`pfet_05v0`
+    wrapper calls (rewritten to direct `M... nfet_06v0`/`pfet_06v0 ... delvto=...` instances so
+    a single trial's mismatch draw is shared deterministically across all parallel copies of a
+    channel subcircuit, e.g., `XADC_0..14` in `adc_ramp.spice`).
+    """
     targets = {c.lower() for c in target_cells}
     subckt_re = re.compile(r"^\s*\.subckt\s+(\S+)", re.I)
     ends_re = re.compile(r"^\s*\.ends\b", re.I)
     mos_re = re.compile(
-        r"^\s*M\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(nmos_6p0|nfet_06v0|nfet_05v0|pmos_6p0|pfet_06v0|pfet_05v0)\b",
+        r"^(\s*)([MX])(\S+)(\s+\S+\s+\S+\s+\S+\s+\S+\s+)"
+        r"(nmos_6p0|nfet_06v0|nfet_05v0|pmos_6p0|pfet_06v0|pfet_05v0)\b(.*)$",
         re.I,
     )
     w_re = re.compile(r"\bw=([^\s]+)", re.I)
@@ -852,14 +869,21 @@ def inject_fet_mismatch(
             wm = w_re.search(line)
             lm = l_re.search(line)
             if wm and lm:
-                pol = "n" if mm.group(1).lower().startswith("n") else "p"
+                indent, kind, inst_id, nodes, model, tail = mm.groups()
+                model_l = model.lower()
+                pol = "n" if model_l.startswith("n") else "p"
                 par_vth, par_l, par_w = _FET_MM_PARAMS[pol]
                 w_m = parse_spice_length_m(wm.group(1))
                 l_m = parse_spice_length_m(lm.group(1))
                 area = max(l_m - par_l, 1e-7) * max(w_m - par_w, 1e-7)
                 sigma_vth = (0.7071 * par_vth * 1e-6) / math.sqrt(area)
                 delvto = rng.gauss(0.0, sigma_vth)
-                line = f"{line} delvto={delvto:.6g}"
+                if kind.upper() == "X":
+                    bsim_model = _FET_SUBCKT_TO_MODEL[model_l]
+                    clean_tail = re.sub(r"\s+par=\S+", "", tail, flags=re.I)
+                    line = f"{indent}M{inst_id}{nodes}{bsim_model}{clean_tail} delvto={delvto:.6g}"
+                else:
+                    line = f"{line} delvto={delvto:.6g}"
                 count += 1
         out_lines.append(line)
     suffix = "\n" if sc_spice_text.endswith("\n") else ""

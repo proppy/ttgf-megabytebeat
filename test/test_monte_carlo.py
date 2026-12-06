@@ -61,24 +61,27 @@ def test_inject_resistor_mismatch_pelgrom_sigma():
 
 
 def test_inject_fet_mismatch_only_targets_selected_cells():
-    """Verify GF180MCU fets_mm delvto injection hits only target cells and handles continuation lines."""
+    """Verify GF180MCU fets_mm delvto injection hits only target cells for both M and X syntax."""
     sc_spice = "\n".join(
         [
             f".subckt {gf180.AOI21_1_CELL} A1 A2 B ZN VDD VNW VPW VSS",
             "M_n0 ZN A1 n1 VPW nmos_6p0",
             "+ w=8.2e-7 l=6e-7",
-            "M_p0 ZN A1 VDD VNW pmos_6p0 w=1.22e-6 l=5e-7",
+            "X0 ZN A1 VDD VNW pfet_05v0 ad=0.3782p pd=1.84u as=0.3782p ps=1.84u w=1.22u l=0.5u",
+            "X1 ZN A2 VSS VPW nfet_05v0 ad=0.1222p pd=0.99u as=0.1222p ps=0.99u w=0.47u l=0.6u",
             ".ends",
             ".subckt unrelated_cell A Z VDD VNW VPW VSS",
-            "M_u0 Z A VSS VPW nmos_6p0 w=8.2e-7 l=6e-7",
+            "X_u0 Z A VSS VPW nfet_05v0 w=0.82u l=0.6u",
             ".ends",
         ]
     )
     perturbed, count = analog.inject_fet_mismatch(sc_spice, [gf180.AOI21_1_CELL], random.Random(7))
-    assert count == 2
+    assert count == 3
     lines = perturbed.splitlines()
-    assert "delvto=" in lines[1] and "delvto=" in lines[2]
-    assert "delvto=" not in lines[5]
+    assert lines[1].startswith("M_n0 ") and "delvto=" in lines[1]
+    assert lines[2].startswith("M0 ") and " pfet_06v0 " in lines[2] and "delvto=" in lines[2]
+    assert lines[3].startswith("M1 ") and " nfet_06v0 " in lines[3] and "delvto=" in lines[3]
+    assert lines[6].startswith("X_u0 ") and "delvto=" not in lines[6]
 
 
 def test_summarize_mc_stats():
