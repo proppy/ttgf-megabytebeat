@@ -689,11 +689,13 @@ def simulate_adc_mc(
 
     Defaults to pure local mismatch on `typical`/`res_typical` (since global PVT skew is covered by
     the 10-corner sweep); set `include_global=True` to also sample `statistical`/`res_statistical`
-    global process corners. Each trial perturbs ONE physical ADC channel (11-finger summing ladder
+    global process corners. Each trial perturbs ONE physical ADC channel (14-finger summing ladder
     + `clkinv_12` drivers + `aoi21_1`/`inv_1` comparator) shared across all 15 ramp steps,
     capturing both per-die linearity and die-to-die comparator threshold offset spread
     (`offset_mv_std`).
     """
+    if trials < 1:
+        raise ValueError(f"Expected trials >= 1 for Monte Carlo sweep, got {trials}")
     base_netlist = analog.spice_to_ngspice(spice)
     _, _, sc_spice_path = gf180.ngspice_pdk_files()
     sc_base_text = sc_spice_path.read_text(encoding="utf-8")
@@ -885,6 +887,9 @@ def main() -> None:
         help="Include global statistical/res_statistical process corners in addition to local mismatch",
     )
     args = ap.parse_args()
+
+    if args.mc < 0:
+        ap.error(f"--mc must be >= 0 (got {args.mc})")
 
     if args.mc > 0:
         pex_cand = args.out_dir / f"{CELL_NAME}.pex.spice"

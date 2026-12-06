@@ -671,10 +671,10 @@ def measure_linearity(samples: list[float]) -> LinearityResult:
         raise ValueError(f"Expected >= 2 samples for linearity measurement, got {n}")
     lsb = (samples[-1] - samples[0]) / (n - 1)
     monotonic = all(samples[k + 1] > samples[k] for k in range(n - 1))
-    if lsb == 0.0:
+    if lsb <= 0.0:
         return LinearityResult(
-            lsb=0.0,
-            monotonic=monotonic,
+            lsb=lsb,
+            monotonic=False,
             max_dnl=float("inf"),
             max_inl=float("inf"),
             min_dnl=float("-inf"),
@@ -747,6 +747,17 @@ class MonteCarloSummary:
         return self.inl_mean + 3.0 * self.inl_std
 
 
+def _safe_stdev(vals: list[float]) -> float:
+    """Compute sample standard deviation without crashing on non-finite floats in Python 3.12."""
+    if len(vals) < 2:
+        return 0.0
+    if any(math.isnan(v) for v in vals):
+        return float("nan")
+    if not all(math.isfinite(v) for v in vals):
+        return float("inf")
+    return statistics.stdev(vals)
+
+
 def summarize_mc(
     linearities: list[LinearityResult],
     *,
@@ -762,11 +773,7 @@ def summarize_mc(
     dnls = [r.max_dnl for r in linearities]
     inls = [r.max_inl for r in linearities]
     n = len(linearities)
-    offset_mv_std: float | None = None
-    if mid_voltages is not None and len(mid_voltages) >= 2:
-        offset_mv_std = statistics.stdev(mid_voltages) * 1e3
-    elif mid_voltages is not None:
-        offset_mv_std = 0.0
+    offset_mv_std = _safe_stdev(mid_voltages) * 1e3 if mid_voltages is not None else None
     return MonteCarloSummary(
         n_trials=n,
         vdd=vdd,
@@ -775,10 +782,10 @@ def summarize_mc(
         include_global=include_global,
         monotonic_count=sum(1 for r in linearities if r.monotonic),
         dnl_mean=statistics.mean(dnls),
-        dnl_std=statistics.stdev(dnls) if n >= 2 else 0.0,
+        dnl_std=_safe_stdev(dnls),
         dnl_max=max(dnls),
         inl_mean=statistics.mean(inls),
-        inl_std=statistics.stdev(inls) if n >= 2 else 0.0,
+        inl_std=_safe_stdev(inls),
         inl_max=max(inls),
         offset_mv_std=offset_mv_std,
         min_dnl_min=min(r.min_dnl for r in linearities),
@@ -815,7 +822,7 @@ def inject_resistor_mismatch(
     count = 0
     out_lines: list[str] = []
     for line in _unfold_spice_lines(netlist):
-        if re.match(r"^\s*X\S+", line, re.I) and re.search(rf"\b{res_pat}\b", line):
+        if re.match(r"^\s*X\S+", line, re.I) and re.search(rf"\b{res_pat}\b", line, re.I):
             wm = w_re.search(line)
             lm = l_re.search(line)
             if wm and lm:
@@ -842,6 +849,16 @@ _FET_SUBCKT_TO_MODEL = {
 }
 
 
+def _parse_spice_mult(match: re.Match[str] | None) -> float:
+    """Parse an optional SPICE multiplicity parameter (`m`, `par`, `nf`), defaulting to 1.0."""
+    if match is None:
+        return 1.0
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return 1.0
+
+
 def inject_fet_mismatch(
     sc_spice_text: str,
     target_cells: Iterable[str],
@@ -853,6 +870,12 @@ def inject_fet_mismatch(
     wrapper calls (rewritten to direct `M... nfet_06v0`/`pfet_06v0 ... delvto=...` instances so
     a single trial's mismatch draw is shared deterministically across all parallel copies of a
     channel subcircuit, e.g., `XADC_0..14` in `adc_ramp.spice`).
+
+    Pelgrom area scales by the effective parallel device multiplicity `mult = max(m * par * nf, 1)`
+    (`area = max(l - par_l, 1e-7) * max(w - par_w, 1e-7) * mult`, with `w` as per-finger width in
+    GF180MCU BSIM3v3 `nfet_06v0`/`pfet_06v0`). When rewriting `X` wrapper calls to `M` primitives,
+    any `par != 1` multiplier is translated into BSIM3v3 `m=` (merged with any existing `m=`) to
+    preserve electrical drive strength.
     """
     targets = {c.lower() for c in target_cells}
     subckt_re = re.compile(r"^\s*\.subckt\s+(\S+)", re.I)
@@ -864,6 +887,9 @@ def inject_fet_mismatch(
     )
     w_re = re.compile(r"\bw=([^\s]+)", re.I)
     l_re = re.compile(r"\bl=([^\s]+)", re.I)
+    m_re = re.compile(r"\bm=([^\s]+)", re.I)
+    par_re = re.compile(r"\bpar=([^\s]+)", re.I)
+    nf_re = re.compile(r"\bnf=([^\s]+)", re.I)
 
     in_target = False
     count = 0
@@ -874,21 +900,31 @@ def inject_fet_mismatch(
         elif ends_re.match(line):
             in_target = False
         elif in_target and (mm := mos_re.match(line)):
-            wm = w_re.search(line)
-            lm = l_re.search(line)
+            indent, kind, inst_id, nodes, model, tail = mm.groups()
+            wm = w_re.search(tail)
+            lm = l_re.search(tail)
             if wm and lm:
-                indent, kind, inst_id, nodes, model, tail = mm.groups()
                 model_l = model.lower()
                 pol = "n" if model_l.startswith("n") else "p"
                 par_vth, par_l, par_w = _FET_MM_PARAMS[pol]
                 w_m = parse_spice_length_m(wm.group(1))
                 l_m = parse_spice_length_m(lm.group(1))
-                area = max(l_m - par_l, 1e-7) * max(w_m - par_w, 1e-7)
+                m_val = _parse_spice_mult(m_re.search(tail))
+                par_val = _parse_spice_mult(par_re.search(tail))
+                nf_val = _parse_spice_mult(nf_re.search(tail))
+                mult = max(m_val * par_val * nf_val, 1.0)
+                area = max(l_m - par_l, 1e-7) * max(w_m - par_w, 1e-7) * mult
                 sigma_vth = (0.7071 * par_vth * 1e-6) / math.sqrt(area)
                 delvto = rng.gauss(0.0, sigma_vth)
                 if kind.upper() == "X":
                     bsim_model = _FET_SUBCKT_TO_MODEL[model_l]
                     clean_tail = re.sub(r"\s+par=\S+", "", tail, flags=re.I)
+                    if par_val != 1.0:
+                        merged_m = m_val * par_val
+                        if m_re.search(clean_tail):
+                            clean_tail = m_re.sub(f"m={merged_m:g}", clean_tail, count=1)
+                        else:
+                            clean_tail = f"{clean_tail} m={merged_m:g}"
                     line = f"{indent}M{inst_id}{nodes}{bsim_model}{clean_tail} delvto={delvto:.6g}"
                 else:
                     line = f"{line} delvto={delvto:.6g}"

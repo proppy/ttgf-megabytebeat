@@ -306,6 +306,8 @@ def simulate_dac_mc(
     the 10-corner sweep); set `include_global=True` to also sample `statistical`/`res_statistical`
     global process corners.
     """
+    if trials < 1:
+        raise ValueError(f"Expected trials >= 1 for Monte Carlo sweep, got {trials}")
     base_netlist = analog.spice_to_ngspice(spice)
     _, _, sc_spice_path = gf180.ngspice_pdk_files()
     sc_base_text = sc_spice_path.read_text(encoding="utf-8")
@@ -1129,11 +1131,18 @@ def main() -> None:
     )
     args = ap.parse_args()
 
+    if args.mc < 0:
+        ap.error(f"--mc must be >= 0 (got {args.mc})")
+
     if args.mc > 0:
-        spice = find_spice(
-            explicit=(args.out_dir / f"{args.name or CELL_NAME}.spice") if args.out_dir else None,
-            prefer_pex=True,
-        )
+        cell_name = args.name or CELL_NAME
+        explicit: Path | None = None
+        if args.out_dir is not None:
+            pex_cand = args.out_dir / f"{cell_name}.pex.spice"
+            spice_cand = pex_cand if pex_cand.is_file() else (args.out_dir / f"{cell_name}.spice")
+            if spice_cand.is_file():
+                explicit = spice_cand
+        spice = find_spice(explicit=explicit, prefer_pex=True)
         assert spice is not None, "Missing built DAC SPICE/PEX netlist (run dac.py first)"
         dnl_limit = 1.5 if args.mc_global else 1.0
         for vdd in (3.3, 5.0):
