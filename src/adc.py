@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import random
 import re
 import tempfile
 
@@ -674,6 +675,75 @@ def simulate_adc_corners(
         return list(ex.map(_run_corner, corners))
 
 
+def simulate_adc_mc(
+    spice: Path,
+    *,
+    trials: int = 50,
+    vdd: float = 3.3,
+    temp: float = 27.0,
+    ar_pct_um: float = analog.DEFAULT_RES_AR_PCT_UM,
+    seed: int = 42,
+    include_global: bool = True,
+) -> analog.MonteCarloSummary:
+    """Run `trials` Monte Carlo local-mismatch (+ optional global statistical) 15-step ADC sweeps.
+
+    Each trial perturbs ONE physical ADC channel (11-finger summing ladder + `clkinv_12` drivers +
+    `aoi21_1`/`inv_1` comparator) shared across all 15 ramp steps, capturing both per-die linearity
+    and die-to-die comparator threshold offset spread (`offset_mv_std`).
+    """
+    base_netlist = analog.spice_to_ngspice(spice)
+    _, _, sc_spice_path = gf180.ngspice_pdk_files()
+    sc_base_text = sc_spice_path.read_text(encoding="utf-8")
+    corner = "statistical" if include_global else "typical"
+    rcorner = "res_statistical" if include_global else "res_typical"
+    target_cells = (
+        gf180.CLKINV_12_CELL,
+        gf180.AOI21_1_CELL,
+        gf180.INV_1_CELL,
+        gf180.TIEL_CELL,
+    )
+
+    def _run_trial(trial_idx: int) -> tuple[analog.LinearityResult, float]:
+        rng = random.Random(seed + trial_idx * 1009)
+        perturbed_r2r, n_res = analog.inject_resistor_mismatch(
+            base_netlist, rng, ar_pct_um=ar_pct_um
+        )
+        assert n_res > 0, f"Expected >=1 {gf180.RES_MODEL} resistors in {spice}, perturbed {n_res}"
+        perturbed_sc, n_fet = analog.inject_fet_mismatch(sc_base_text, target_cells, rng)
+        assert n_fet > 0, f"Expected >=1 MOSFETs in ADC cells ({sc_spice_path})"
+        with tempfile.TemporaryDirectory() as sc_tmp:
+            sc_override = Path(sc_tmp) / "sc_mc.spice"
+            sc_override.write_text(perturbed_sc, encoding="utf-8")
+            (trips,) = analog.run_ngspice(
+                SRC_DIR / "adc_ramp.spice",
+                spice,
+                corner,
+                rcorner,
+                vdd=vdd,
+                temp=temp,
+                spice_text_override=perturbed_r2r,
+                sc_spice_override=sc_override,
+                extra_env_lines=(f".options seed={seed + trial_idx + 1}",),
+            )
+        assert len(trips) == (1 << BITS) - 1, (
+            f"MC trial {trial_idx}: expected 15 trips, got {len(trips)}"
+        )
+        return analog.measure_linearity(trips), trips[len(trips) // 2]
+
+    with ThreadPoolExecutor(max_workers=min(trials, os.cpu_count() or 4)) as ex:
+        pairs = list(ex.map(_run_trial, range(trials)))
+    linearities = [p[0] for p in pairs]
+    mid_voltages = [p[1] for p in pairs]
+    return analog.summarize_mc(
+        linearities,
+        vdd=vdd,
+        temp=temp,
+        ar_pct_um=ar_pct_um,
+        include_global=include_global,
+        mid_voltages=mid_voltages,
+    )
+
+
 def extract_adc_pex(
     gds: Path,
     out_dir: Path,
@@ -794,7 +864,46 @@ def main() -> None:
         default=CHANNELS,
         help=f"Number of ADC channels expected by --check-spef (default: {CHANNELS})",
     )
+    ap.add_argument(
+        "--mc",
+        type=int,
+        default=0,
+        help="Run N-trial Monte Carlo local-mismatch sweep at 3.3 V & 5.0 V and exit (e.g. 50)",
+    )
+    ap.add_argument(
+        "--mc-ar",
+        type=float,
+        default=analog.DEFAULT_RES_AR_PCT_UM,
+        help=f"Pelgrom resistor mismatch A_R in %%*um (default: {analog.DEFAULT_RES_AR_PCT_UM})",
+    )
     args = ap.parse_args()
+
+    if args.mc > 0:
+        pex_cand = args.out_dir / f"{CELL_NAME}.pex.spice"
+        spice_cand = pex_cand if pex_cand.is_file() else (args.out_dir / f"{CELL_NAME}.spice")
+        spice = find_spice(explicit=spice_cand if spice_cand.is_file() else None, prefer_pex=True)
+        assert spice is not None, "Missing built ADC SPICE/PEX netlist (run adc.py first)"
+        for vdd in (3.3, 5.0):
+            s = simulate_adc_mc(spice, trials=args.mc, vdd=vdd, ar_pct_um=args.mc_ar)
+            off_str = f", Vmid_std={s.offset_mv_std:.2f} mV" if s.offset_mv_std is not None else ""
+            print(
+                f"  [ADC MC | {spice.name} {vdd:.1f}V N={s.n_trials} A_R={s.ar_pct_um:.2f}%*um] "
+                f"monotonic={s.monotonic_count}/{s.n_trials} ({s.monotonic_yield * 100:.1f}%), "
+                f"|DNL| mean={s.dnl_mean:.4f} (+3s={s.dnl_p3sigma:.4f}, max={s.dnl_max:.4f}) LSB, "
+                f"|INL| mean={s.inl_mean:.4f} (+3s={s.inl_p3sigma:.4f}, max={s.inl_max:.4f}) LSB"
+                f"{off_str}",
+                flush=True,
+            )
+            assert s.monotonic_yield == 1.0, (
+                f"ADC {vdd:.1f}V MC monotonic yield {s.monotonic_yield * 100:.1f}% < 100%"
+            )
+            assert s.dnl_p3sigma < 0.5, (
+                f"ADC {vdd:.1f}V MC |DNL| mu+3sigma={s.dnl_p3sigma:.4f} LSB >= 0.5 LSB"
+            )
+            assert s.inl_p3sigma < 0.5, (
+                f"ADC {vdd:.1f}V MC |INL| mu+3sigma={s.inl_p3sigma:.4f} LSB >= 0.5 LSB"
+            )
+        return
 
     if args.check_spef is not None:
         spef_files = (

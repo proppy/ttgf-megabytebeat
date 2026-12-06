@@ -8,10 +8,13 @@ from collections.abc import Iterable
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -526,10 +529,13 @@ def ngspice_pdk_lines(
     extra_libs: tuple[str, ...] | list[str] = (),
     pdk_root: Path | None = None,
     temp: float | None = None,
+    sc_spice_override: Path | None = None,
+    extra_lines: tuple[str, ...] | list[str] = (),
     tech=gf180,
 ) -> list[str]:
     """Return PDK corner + subcircuit `.include`/`.lib` directives for ngspice."""
     ng_design, ng_lib, sc_spice = tech.ngspice_pdk_files(pdk_root)
+    resolved_sc = sc_spice_override if sc_spice_override is not None else sc_spice
     lines: list[str] = []
     if temp is not None:
         lines.append(f".temp {temp}")
@@ -538,7 +544,8 @@ def ngspice_pdk_lines(
         f".lib {ng_lib} {corner}",
         f".lib {ng_lib} {rcorner}",
         *[f".lib {ng_lib} {lib}" for lib in extra_libs],
-        f".include {sc_spice}",
+        *extra_lines,
+        f".include {resolved_sc}",
         *[f".include {p.resolve()}" for p in includes],
     ]
     return lines
@@ -552,6 +559,8 @@ def ngspice_env(
     vdd: float | None = None,
     temp: float | None = None,
     pdk_root: Path | None = None,
+    sc_spice_override: Path | None = None,
+    extra_lines: tuple[str, ...] | list[str] = (),
     tech=gf180,
 ) -> str:
     """Return PDK corner + subcircuit `.include` header for static `.spice` testbenches."""
@@ -565,6 +574,8 @@ def ngspice_env(
         extra_libs=extra_libs,
         pdk_root=pdk_root,
         temp=temp,
+        sc_spice_override=sc_spice_override,
+        extra_lines=extra_lines,
         tech=tech,
     )
     return "\n".join(lines) + "\n"
@@ -673,6 +684,188 @@ def measure_linearity(samples: list[float]) -> LinearityResult:
     )
 
 
+# GF180MCU Pelgrom local-mismatch constants from `sm141064.ngspice`:
+#   - `ppolyf_u_1k_6p0` has `Local Statistical = N` in GF180MCU PDK (`06_Resistors.csv`), so we
+#     apply `ppolyf_u`'s foundry Pelgrom constant `par_r = 2.1% * um` (`0.021` in `sm141064.ngspice`)
+#     per resistor finger: sigma(dR/R) = (A_R / 100) / sqrt(2 * W_um * L_um).
+#   - 6V MOSFETs (`fets_mm` in `sm141064.ngspice`): sigma(dVth) = 0.7071 * par_vth * 1e-6 / sqrt(Leff * Weff).
+DEFAULT_RES_AR_PCT_UM = 2.1
+_FET_MM_PARAMS: dict[str, tuple[float, float, float]] = {
+    # (par_vth_V_um, par_l_m, par_w_m)
+    "n": (0.01155, 4.0e-7, -5.0e-7),  # nmos_6p0
+    "p": (0.01051, 3.0e-7, -4.0e-7),  # pmos_6p0
+}
+
+_SI_SCALES: dict[str, float] = {
+    "": 1.0,
+    "f": 1e-15,
+    "p": 1e-12,
+    "n": 1e-9,
+    "nm": 1e-9,
+    "u": 1e-6,
+    "um": 1e-6,
+    "m": 1e-3,
+    "mm": 1e-3,
+}
+
+
+@dataclass(frozen=True)
+class MonteCarloSummary:
+    """Aggregated Monte Carlo local-mismatch statistics across `n_trials` ngspice runs."""
+
+    n_trials: int
+    vdd: float
+    temp: float
+    ar_pct_um: float
+    include_global: bool
+    monotonic_count: int
+    dnl_mean: float
+    dnl_std: float
+    dnl_max: float
+    inl_mean: float
+    inl_std: float
+    inl_max: float
+    offset_mv_std: float | None = None
+
+    @property
+    def monotonic_yield(self) -> float:
+        return self.monotonic_count / self.n_trials if self.n_trials else 0.0
+
+    @property
+    def dnl_p3sigma(self) -> float:
+        return self.dnl_mean + 3.0 * self.dnl_std
+
+    @property
+    def inl_p3sigma(self) -> float:
+        return self.inl_mean + 3.0 * self.inl_std
+
+
+def summarize_mc(
+    linearities: list[LinearityResult],
+    *,
+    vdd: float,
+    temp: float,
+    ar_pct_um: float,
+    include_global: bool,
+    mid_voltages: list[float] | None = None,
+) -> MonteCarloSummary:
+    """Summarize per-trial `LinearityResult`s (and optional midpoint trip voltages) into stats."""
+    if not linearities:
+        raise ValueError("Expected at least 1 Monte Carlo trial")
+    dnls = [r.max_dnl for r in linearities]
+    inls = [r.max_inl for r in linearities]
+    n = len(linearities)
+    offset_mv_std: float | None = None
+    if mid_voltages is not None and len(mid_voltages) >= 2:
+        offset_mv_std = statistics.stdev(mid_voltages) * 1e3
+    elif mid_voltages is not None:
+        offset_mv_std = 0.0
+    return MonteCarloSummary(
+        n_trials=n,
+        vdd=vdd,
+        temp=temp,
+        ar_pct_um=ar_pct_um,
+        include_global=include_global,
+        monotonic_count=sum(1 for r in linearities if r.monotonic),
+        dnl_mean=statistics.mean(dnls),
+        dnl_std=statistics.stdev(dnls) if n >= 2 else 0.0,
+        dnl_max=max(dnls),
+        inl_mean=statistics.mean(inls),
+        inl_std=statistics.stdev(inls) if n >= 2 else 0.0,
+        inl_max=max(inls),
+        offset_mv_std=offset_mv_std,
+    )
+
+
+def parse_spice_length_m(token: str) -> float:
+    """Parse a SPICE dimension token (e.g. `1.00u`, `20u`, `5e-7`, `1.22e-06`) into meters."""
+    m = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z]*)", token.strip())
+    if not m:
+        raise ValueError(f"Unsupported SPICE dimension token: {token!r}")
+    val = float(m.group(1))
+    suf = m.group(2).lower()
+    if suf not in _SI_SCALES:
+        raise ValueError(f"Unsupported SPICE SI suffix {suf!r} in {token!r}")
+    return val * _SI_SCALES[suf]
+
+
+def _unfold_spice_lines(text: str) -> list[str]:
+    return re.sub(r"\r?\n\+\s*", " ", text).splitlines()
+
+
+def inject_resistor_mismatch(
+    netlist: str,
+    rng: random.Random,
+    *,
+    ar_pct_um: float = DEFAULT_RES_AR_PCT_UM,
+    tech=gf180,
+) -> tuple[str, int]:
+    """Perturb each `tech.RES_MODEL` finger's length by Pelgrom local mismatch `N(0, A_R/sqrt(2*W*L))`."""
+    res_pat = re.escape(tech.RES_MODEL)
+    w_re = re.compile(r"\b(r_width|w)=([^\s]+)", re.I)
+    l_re = re.compile(r"\b(r_length|l)=([^\s]+)", re.I)
+    count = 0
+    out_lines: list[str] = []
+    for line in _unfold_spice_lines(netlist):
+        if re.match(r"^\s*X\S+", line, re.I) and re.search(rf"\b{res_pat}\b", line):
+            wm = w_re.search(line)
+            lm = l_re.search(line)
+            if wm and lm:
+                w_um = parse_spice_length_m(wm.group(2)) * 1e6
+                l_m = parse_spice_length_m(lm.group(2))
+                l_um = l_m * 1e6
+                sigma_r = (ar_pct_um / 100.0) / math.sqrt(2.0 * max(w_um * l_um, 1e-6))
+                scale = max(0.5, 1.0 + rng.gauss(0.0, sigma_r))
+                new_l = f"{lm.group(1)}={l_m * scale:.9g}"
+                line = line[: lm.start()] + new_l + line[lm.end() :]
+                count += 1
+        out_lines.append(line)
+    suffix = "\n" if netlist.endswith("\n") else ""
+    return "\n".join(out_lines) + suffix, count
+
+
+def inject_fet_mismatch(
+    sc_spice_text: str,
+    target_cells: Iterable[str],
+    rng: random.Random,
+) -> tuple[str, int]:
+    """Inject GF180MCU `fets_mm` Pelgrom `delvto` onto `M` devices inside `target_cells`."""
+    targets = {c.lower() for c in target_cells}
+    subckt_re = re.compile(r"^\s*\.subckt\s+(\S+)", re.I)
+    ends_re = re.compile(r"^\s*\.ends\b", re.I)
+    mos_re = re.compile(
+        r"^\s*M\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(nmos_6p0|nfet_06v0|nfet_05v0|pmos_6p0|pfet_06v0|pfet_05v0)\b",
+        re.I,
+    )
+    w_re = re.compile(r"\bw=([^\s]+)", re.I)
+    l_re = re.compile(r"\bl=([^\s]+)", re.I)
+
+    in_target = False
+    count = 0
+    out_lines: list[str] = []
+    for line in _unfold_spice_lines(sc_spice_text):
+        if sm := subckt_re.match(line):
+            in_target = sm.group(1).lower() in targets
+        elif ends_re.match(line):
+            in_target = False
+        elif in_target and (mm := mos_re.match(line)):
+            wm = w_re.search(line)
+            lm = l_re.search(line)
+            if wm and lm:
+                pol = "n" if mm.group(1).lower().startswith("n") else "p"
+                par_vth, par_l, par_w = _FET_MM_PARAMS[pol]
+                w_m = parse_spice_length_m(wm.group(1))
+                l_m = parse_spice_length_m(lm.group(1))
+                area = max(l_m - par_l, 1e-7) * max(w_m - par_w, 1e-7)
+                sigma_vth = (0.7071 * par_vth * 1e-6) / math.sqrt(area)
+                delvto = rng.gauss(0.0, sigma_vth)
+                line = f"{line} delvto={delvto:.6g}"
+                count += 1
+        out_lines.append(line)
+    suffix = "\n" if sc_spice_text.endswith("\n") else ""
+    return "\n".join(out_lines) + suffix, count
+
+
 def run_ngspice(
     tb_spice: Path,
     spice_path: Path,
@@ -680,15 +873,32 @@ def run_ngspice(
     rcorner: str,
     vdd: float = 5.0,
     temp: float = 27.0,
+    *,
+    spice_text_override: str | None = None,
+    sc_spice_override: Path | None = None,
+    extra_env_lines: tuple[str, ...] = (),
     tech=gf180,
 ) -> tuple[list[float], ...]:
     """Run `tb_spice` against `spice_path` in a temp dir and return numeric columns from `out.dat`."""
     with tempfile.TemporaryDirectory() as tmp:
         sim_dir = Path(tmp)
         subckt = sim_dir / f"{spice_path.stem}_ngspice.cir"
-        subckt.write_text(spice_to_ngspice(spice_path, tech=tech))
+        subckt.write_text(
+            spice_text_override
+            if spice_text_override is not None
+            else spice_to_ngspice(spice_path, tech=tech)
+        )
         (sim_dir / "env.spice").write_text(
-            ngspice_env(corner, rcorner, includes=[subckt], vdd=vdd, temp=temp, tech=tech)
+            ngspice_env(
+                corner,
+                rcorner,
+                includes=[subckt],
+                vdd=vdd,
+                temp=temp,
+                sc_spice_override=sc_spice_override,
+                extra_lines=extra_env_lines,
+                tech=tech,
+            )
         )
         res = subprocess.run(
             ["ngspice", "-b", str(tb_spice.resolve())],

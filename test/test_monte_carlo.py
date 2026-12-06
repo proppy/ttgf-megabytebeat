@@ -1,0 +1,104 @@
+# Copyright 2026 Google LLC.
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for GF180MCU Monte Carlo local-mismatch SPICE injection & statistics (#49)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import random
+import statistics
+import sys
+
+import pytest
+
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+import analog  # noqa: E402
+import gf180  # noqa: E402
+
+
+def test_parse_spice_length_m():
+    assert math.isclose(analog.parse_spice_length_m("1.00u"), 1e-6, rel_tol=1e-9)
+    assert math.isclose(analog.parse_spice_length_m("20.00um"), 20e-6, rel_tol=1e-9)
+    assert math.isclose(analog.parse_spice_length_m("600n"), 6e-7, rel_tol=1e-9)
+    assert math.isclose(analog.parse_spice_length_m("1.22e-06"), 1.22e-6, rel_tol=1e-9)
+    with pytest.raises(ValueError):
+        analog.parse_spice_length_m("bad_unit")
+
+
+def test_inject_resistor_mismatch_pelgrom_sigma():
+    """Verify per-finger perturbation works on both KLayout & Magic syntax and matches Pelgrom sigma."""
+    sample = "\n".join(
+        [
+            ".subckt r2r_ladder_8bit VSS term in[7] out",
+            f"XRR_0 n0 n1 VSS {gf180.RES_MODEL} r_width=1.00u r_length=20.00u",
+            f"XRR_1 n1 n2 VSS {gf180.RES_MODEL}",
+            "+ w=1.00u l=20.00u",
+            ".ends",
+        ]
+    )
+    ar = 2.1
+    expected_sigma = (ar / 100.0) / math.sqrt(2.0 * 1.0 * 20.0)
+    rng = random.Random(12345)
+
+    rel_errors: list[float] = []
+    for _ in range(400):
+        perturbed, count = analog.inject_resistor_mismatch(sample, rng, ar_pct_um=ar)
+        assert count == 2
+        for line in perturbed.splitlines():
+            if line.startswith("XRR_"):
+                tok = [t for t in line.split() if t.startswith(("r_length=", "l="))][0]
+                l_val = float(tok.split("=", 1)[1])
+                rel_errors.append((l_val - 20e-6) / 20e-6)
+
+    emp_sigma = statistics.stdev(rel_errors)
+    assert math.isclose(emp_sigma, expected_sigma, rel_tol=0.15), (
+        f"Empirical sigma {emp_sigma:.6f} vs expected Pelgrom {expected_sigma:.6f}"
+    )
+
+
+def test_inject_fet_mismatch_only_targets_selected_cells():
+    """Verify GF180MCU fets_mm delvto injection hits only target cells and handles continuation lines."""
+    sc_spice = "\n".join(
+        [
+            f".subckt {gf180.AOI21_1_CELL} A1 A2 B ZN VDD VNW VPW VSS",
+            "M_n0 ZN A1 n1 VPW nmos_6p0",
+            "+ w=8.2e-7 l=6e-7",
+            "M_p0 ZN A1 VDD VNW pmos_6p0 w=1.22e-6 l=5e-7",
+            ".ends",
+            ".subckt unrelated_cell A Z VDD VNW VPW VSS",
+            "M_u0 Z A VSS VPW nmos_6p0 w=8.2e-7 l=6e-7",
+            ".ends",
+        ]
+    )
+    perturbed, count = analog.inject_fet_mismatch(sc_spice, [gf180.AOI21_1_CELL], random.Random(7))
+    assert count == 2
+    lines = perturbed.splitlines()
+    assert "delvto=" in lines[1] and "delvto=" in lines[2]
+    assert "delvto=" not in lines[5]
+
+
+def test_summarize_mc_stats():
+    trials = [
+        analog.LinearityResult(lsb=0.013, monotonic=True, max_dnl=0.20, max_inl=0.30),
+        analog.LinearityResult(lsb=0.013, monotonic=True, max_dnl=0.40, max_inl=0.50),
+        analog.LinearityResult(lsb=0.013, monotonic=False, max_dnl=1.10, max_inl=0.80),
+    ]
+    summary = analog.summarize_mc(
+        trials,
+        vdd=3.3,
+        temp=27.0,
+        ar_pct_um=2.1,
+        include_global=True,
+        mid_voltages=[1.60, 1.62, 1.64],
+    )
+    assert summary.n_trials == 3
+    assert summary.monotonic_count == 2
+    assert math.isclose(summary.monotonic_yield, 2 / 3)
+    assert math.isclose(summary.dnl_max, 1.10)
+    assert math.isclose(summary.inl_max, 0.80)
+    assert summary.dnl_p3sigma > summary.dnl_mean
+    assert summary.offset_mv_std is not None and math.isclose(summary.offset_mv_std, 20.0)

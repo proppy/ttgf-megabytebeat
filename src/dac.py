@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import random
 import re
 import tempfile
 
@@ -287,6 +288,56 @@ def simulate_dac_corners(
 
     with ThreadPoolExecutor(max_workers=min(len(corners), os.cpu_count() or 4)) as ex:
         return list(ex.map(_run_corner, corners))
+
+
+def simulate_dac_mc(
+    spice: Path,
+    *,
+    trials: int = 50,
+    vdd: float = 3.3,
+    temp: float = 27.0,
+    ar_pct_um: float = analog.DEFAULT_RES_AR_PCT_UM,
+    seed: int = 42,
+    include_global: bool = True,
+) -> analog.MonteCarloSummary:
+    """Run `trials` Monte Carlo local-mismatch (+ optional global statistical) 256-code DAC sweeps."""
+    base_netlist = analog.spice_to_ngspice(spice)
+    _, _, sc_spice_path = gf180.ngspice_pdk_files()
+    sc_base_text = sc_spice_path.read_text(encoding="utf-8")
+    corner = "statistical" if include_global else "typical"
+    rcorner = "res_statistical" if include_global else "res_typical"
+
+    def _run_trial(trial_idx: int) -> analog.LinearityResult:
+        rng = random.Random(seed + trial_idx * 1009)
+        perturbed_r2r, n_res = analog.inject_resistor_mismatch(
+            base_netlist, rng, ar_pct_um=ar_pct_um
+        )
+        assert n_res > 0, f"Expected >=1 {gf180.RES_MODEL} resistors in {spice}, perturbed {n_res}"
+        perturbed_sc, n_fet = analog.inject_fet_mismatch(
+            sc_base_text, (gf180.CLKBUF_20_CELL, gf180.TIEL_CELL), rng
+        )
+        assert n_fet > 0, f"Expected >=1 MOSFETs in {gf180.CLKBUF_20_CELL} ({sc_spice_path})"
+        with tempfile.TemporaryDirectory() as sc_tmp:
+            sc_override = Path(sc_tmp) / "sc_mc.spice"
+            sc_override.write_text(perturbed_sc, encoding="utf-8")
+            _, samples, _ = analog.run_ngspice(
+                SRC_DIR / "dac_dc.spice",
+                spice,
+                corner,
+                rcorner,
+                vdd=vdd,
+                temp=temp,
+                spice_text_override=perturbed_r2r,
+                sc_spice_override=sc_override,
+                extra_env_lines=(f".options seed={seed + trial_idx + 1}",),
+            )
+        return analog.measure_linearity(samples)
+
+    with ThreadPoolExecutor(max_workers=min(trials, os.cpu_count() or 4)) as ex:
+        results = list(ex.map(_run_trial, range(trials)))
+    return analog.summarize_mc(
+        results, vdd=vdd, temp=temp, ar_pct_um=ar_pct_um, include_global=include_global
+    )
 
 
 def extract_dac_pex(
@@ -1054,7 +1105,42 @@ def main() -> None:
         default=None,
         help="Comma-separated analog output net names for --check-spef (e.g. ua[4],ua[5])",
     )
+    ap.add_argument(
+        "--mc",
+        type=int,
+        default=0,
+        help="Run N-trial Monte Carlo local-mismatch sweep at 3.3 V & 5.0 V and exit (e.g. 50)",
+    )
+    ap.add_argument(
+        "--mc-ar",
+        type=float,
+        default=analog.DEFAULT_RES_AR_PCT_UM,
+        help=f"Pelgrom resistor mismatch A_R in %%*um (default: {analog.DEFAULT_RES_AR_PCT_UM})",
+    )
     args = ap.parse_args()
+
+    if args.mc > 0:
+        spice = find_spice(
+            explicit=(args.out_dir / f"{args.name or CELL_NAME}.spice") if args.out_dir else None,
+            prefer_pex=True,
+        )
+        assert spice is not None, "Missing built DAC SPICE/PEX netlist (run dac.py first)"
+        for vdd in (3.3, 5.0):
+            s = simulate_dac_mc(spice, trials=args.mc, vdd=vdd, ar_pct_um=args.mc_ar)
+            print(
+                f"  [DAC MC | {spice.name} {vdd:.1f}V N={s.n_trials} A_R={s.ar_pct_um:.2f}%*um] "
+                f"monotonic={s.monotonic_count}/{s.n_trials} ({s.monotonic_yield * 100:.1f}%), "
+                f"|DNL| mean={s.dnl_mean:.4f} (+3s={s.dnl_p3sigma:.4f}, max={s.dnl_max:.4f}) LSB, "
+                f"|INL| mean={s.inl_mean:.4f} (+3s={s.inl_p3sigma:.4f}, max={s.inl_max:.4f}) LSB",
+                flush=True,
+            )
+            assert s.monotonic_yield >= 0.96, (
+                f"DAC {vdd:.1f}V MC monotonic yield {s.monotonic_yield * 100:.1f}% < 96%"
+            )
+            assert s.dnl_p3sigma < 1.0, (
+                f"DAC {vdd:.1f}V MC |DNL| mu+3sigma={s.dnl_p3sigma:.4f} LSB >= 1.0 LSB"
+            )
+        return
 
     if args.check_spef is not None:
         spef_files = (
