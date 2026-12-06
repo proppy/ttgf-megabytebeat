@@ -384,16 +384,16 @@ async def test_end_to_end_mixed_signal(dut):
         dut.rst_n.value = 1
         await RisingEdge(dut.clk)
 
-        # Frame 0: reset State.pcm = 0; Sweep 1 (Frames 0..3) latches CV1=(5,1,3,0) on tick 15.
-        # Frames 1..3: t=0..2 with init params (10,2,10,0).
-        # Frame 4: mid-frame CV toggle to edge-case (0,0,0,0) (ab==0 guard); DAC sel -> (0,4).
-        # Frames 4..7: t=3..6 with (5,1,3,0); Sweep 2 latches (0,0,0,0) on tick 31.
-        # Frame 8: mid-frame CV toggle to edge-case (15,15,15,15) (max nibbles).
-        # Frames 8..11: t=7..10 with (0,0,0,0); Sweep 3 latches (15,15,15,15) on tick 47.
-        # Frames 12..15: t=11..14 with (15,15,15,15); DAC sel -> (2,1) (untitleddroid=255, fractaltrees=11..14).
+        # Frame 0: reset pcm = 0; Sweep 1 (ticks 0..15) latches CV1=(5,1,3,0) on tick 16 (1-tick cmp_q pipeline).
+        # Frames 1..4: t=0..3 with init params (10,2,10,0).
+        # Frame 4: mid-tick CV toggle to edge-case (0,0,0,0) (ab==0 guard); DAC sel -> (0,4).
+        # Frames 5..8: t=4..7 with (5,1,3,0); Sweep 2 latches (0,0,0,0) on tick 32.
+        # Frame 8: mid-tick CV toggle to edge-case (15,15,15,15) (max nibbles).
+        # Frames 9..12: t=8..11 with (0,0,0,0); Sweep 3 latches (15,15,15,15) on tick 48.
+        # Frames 13..16: t=12..15 with (15,15,15,15); DAC sel -> (2,1) (untitleddroid=255, fractaltrees=12..15).
         max_err_lsb = 0.0
         max_tran_vs_lut_lsb = 0.0
-        for frame_idx in range(16):
+        for frame_idx in range(17):
             mid_cv: list[int] | None = None
             if frame_idx == 4:
                 mid_cv = [0, 0, 0, 0]
@@ -401,7 +401,7 @@ async def test_end_to_end_mixed_signal(dut):
                 dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
             elif frame_idx == 8:
                 mid_cv = [15, 15, 15, 15]
-            elif frame_idx == 12:
+            elif frame_idx == 13:
                 dac0_sel, dac1_sel = 2, 1  # untitleddroid (255) on DAC0, fractaltrees on DAC1
                 dut.ui_in.value = ((dac1_sel & 0x7) << 4) | ((dac0_sel & 0x7) << 1)
 
@@ -410,11 +410,11 @@ async def test_end_to_end_mixed_signal(dut):
                 exp_sample = [0] * len(FORMULAS)
             else:
                 t_idx = frame_idx - 1
-                if frame_idx <= 3:
+                if frame_idx <= 4:
                     params = (10, 2, 10, 0)
-                elif frame_idx <= 7:
+                elif frame_idx <= 8:
                     params = (5, 1, 3, 0)
-                elif frame_idx <= 11:
+                elif frame_idx <= 12:
                     params = (0, 0, 0, 0)
                 else:
                     params = (15, 15, 15, 15)
@@ -749,13 +749,15 @@ async def test_adc_ams_pvt(
     assert exp_codes2 == (15, 0, 12, 3), f"Unexpected Sweep 2 predicted codes: {exp_codes2}"
 
     adc_ams.set_voltages(vin1)
-    await adc_ams.start(duration_ns=1_600_000.0, analog_vcd=None)
+    await adc_ams.start(duration_ns=1_800_000.0, analog_vcd=None)
     try:
         dut.rst_n.value = 1
         await RisingEdge(dut.clk)
 
-        # Wait through Frames 0..3 (Sweep 1), switch to Sweep 2 at Frame 4, verify Frame 4 (t=3) & Frame 8 (t=7).
-        for frame in range(9):
+        # Wait through Frames 0..3 (Sweep 1), switch to Sweep 2 at Frame 4 (before tick 16's
+        # step 0 capture while tick 16 latches Sweep 1 via 1-tick cmp_q pipeline), and verify
+        # Frame 5 (t=4) & Frame 9 (t=8).
+        for frame in range(10):
             if frame == 4:
                 adc_ams.set_voltages(vin2)
                 vsums = adc_ams.vsum_voltages()
@@ -767,7 +769,7 @@ async def test_adc_ams_pvt(
             dac_mid = None
             for cyc in range(SAMPLE_CLKS):
                 await RisingEdge(dut.clk)
-                if frame in (4, 8):
+                if frame in (5, 9):
                     # Count high clocks over one complete 256-clock PWM cycle inside this
                     # 1000-clock audio sample (cyc=0 holds the prior sample's registered PWM bit).
                     if 1 <= cyc <= PWM_PERIOD:
@@ -777,22 +779,22 @@ async def test_adc_ams_pvt(
                     if cyc == SAMPLE_CLKS // 2:
                         dac_mid = dac.codes()
 
-            if frame == 4:
-                exp_f4 = [FORMULAS[p](3, *exp_codes1) for p in PWM_PINS]
-                got_f4 = [pwm_ones[p] for p in PWM_PINS]
-                assert got_f4 == exp_f4, (
-                    f"[{corner}/{rcorner} {vdd}V {temp}C] Sweep 1 Frame 4 PWM mismatch: "
-                    f"got {got_f4}, expected {exp_f4} (codes={exp_codes1})"
+            if frame == 5:
+                exp_f5 = [FORMULAS[p](4, *exp_codes1) for p in PWM_PINS]
+                got_f5 = [pwm_ones[p] for p in PWM_PINS]
+                assert got_f5 == exp_f5, (
+                    f"[{corner}/{rcorner} {vdd}V {temp}C] Sweep 1 Frame 5 PWM mismatch: "
+                    f"got {got_f5}, expected {exp_f5} (codes={exp_codes1})"
                 )
-                assert dac_mid == [exp_f4[2], exp_f4[1]]
-            elif frame == 8:
-                exp_f8 = [FORMULAS[p](7, *exp_codes2) for p in PWM_PINS]
-                got_f8 = [pwm_ones[p] for p in PWM_PINS]
-                assert got_f8 == exp_f8, (
-                    f"[{corner}/{rcorner} {vdd}V {temp}C] Sweep 2 Frame 8 PWM mismatch: "
-                    f"got {got_f8}, expected {exp_f8} (codes={exp_codes2})"
+                assert dac_mid == [exp_f5[2], exp_f5[1]]
+            elif frame == 9:
+                exp_f9 = [FORMULAS[p](8, *exp_codes2) for p in PWM_PINS]
+                got_f9 = [pwm_ones[p] for p in PWM_PINS]
+                assert got_f9 == exp_f9, (
+                    f"[{corner}/{rcorner} {vdd}V {temp}C] Sweep 2 Frame 9 PWM mismatch: "
+                    f"got {got_f9}, expected {exp_f9} (codes={exp_codes2})"
                 )
-                assert dac_mid == [exp_f8[2], exp_f8[1]]
+                assert dac_mid == [exp_f9[2], exp_f9[1]]
     finally:
         await adc_ams.stop()
 

@@ -252,9 +252,10 @@ impl MegaBytebeatDacSelAdcSweepTest {
     }
 
     fn next(self) {
-        // 16-tick ADC sweep latches knobs [5, 1, 3, 0] -> 0x0315 on tick 15; DAC0=track 2, DAC1=track 1.
+        // 16-tick ADC sweep (ticks 0..15) latches knobs [5, 1, 3, 0] -> 0x0315 on tick 16
+        // (1-tick cmp_q pipeline), sampled into pcm on tick 19 (t=4); DAC0=track 2, DAC1=track 1.
         let (tok, _, held_pcm) =
-            for (i, (tok, t_cnt, held_pcm)): (u32, (token, u32, u8[5])) in u32:0..u32:16 {
+            for (i, (tok, t_cnt, held_pcm)): (u32, (token, u32, u8[5])) in u32:0..u32:20 {
                 let tok = send(tok, self.en_s, true);
                 let tok = send(tok, self.step_s, false);
                 let tok = send(tok, self.step_mode_s, false);
@@ -266,14 +267,14 @@ impl MegaBytebeatDacSelAdcSweepTest {
                 assert_eq(got_pcm, held_pcm);
                 assert_eq(got_dac, u1[2]:[held_pcm[2][7+:u1], held_pcm[1][7+:u1]]);
                 if (i % u32:4) == u32:3 {
-                    let exp_params = if i == u32:15 { u16:0x0315 } else { u16:0x0a2a };
+                    let exp_params = if i >= u32:19 { u16:0x0315 } else { u16:0x0a2a };
                     (tok, t_cnt + u32:1, MegaBytebeat<u32:2, true>::samples(t_cnt, exp_params))
                 } else {
                     (tok, t_cnt, held_pcm)
                 }
             }((join(), u32:0, u8[5]:[0, ...]));
 
-        // Tick 16 observes the latched 0x0315 sweep result from tick 15.
+        // Tick 20 observes the latched 0x0315 sweep result computed on tick 19 (t=4).
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -283,7 +284,7 @@ impl MegaBytebeatDacSelAdcSweepTest {
         let (tok, got_pcm) = recv(tok, self.pcm_r);
         let (tok, got_dac) = recv(tok, self.dac_r);
         assert_eq(got_pcm, held_pcm);
-        assert_eq(got_pcm, MegaBytebeat<u32:2, true>::samples(u32:3, u16:0x0315));
+        assert_eq(got_pcm, MegaBytebeat<u32:2, true>::samples(u32:4, u16:0x0315));
         assert_eq(got_dac, u1[2]:[held_pcm[2][7+:u1], held_pcm[1][7+:u1]]);
         send(tok, self.terminator, true);
     }
@@ -319,8 +320,8 @@ impl MegaBytebeatDacSelectorFallbackTest {
     }
 
     fn next(self) {
-        // Advance 16 ticks so pcm holds non-zero samples from the latched 0x0315 sweep.
-        let tok = for (_, tok): (u32, token) in u32:0..u32:16 {
+        // Advance 20 ticks so pcm holds non-zero samples from the latched 0x0315 sweep (t=4).
+        let tok = for (_, tok): (u32, token) in u32:0..u32:20 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, false);
@@ -333,7 +334,7 @@ impl MegaBytebeatDacSelectorFallbackTest {
         }(join());
 
         // Out-of-range selectors [7, 6] fall back to [track 0, track 1].
-        let exp_pcm = MegaBytebeat<u32:2, true>::samples(u32:3, u16:0x0315);
+        let exp_pcm = MegaBytebeat<u32:2, true>::samples(u32:4, u16:0x0315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -444,8 +445,8 @@ impl MegaBytebeat5DacTest {
     }
 
     fn next(self) {
-        // 16-tick ADC sweep latches knobs [5, 1, 3, 0] -> 0x0315 on tick 15; verify all 5 DAC MSBs.
-        let tok = for (_, tok): (u32, token) in u32:0..u32:16 {
+        // 16-tick ADC sweep latches knobs [5, 1, 3, 0] -> 0x0315 on tick 16 (sampled at tick 19, t=4).
+        let tok = for (_, tok): (u32, token) in u32:0..u32:20 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, false);
@@ -456,7 +457,7 @@ impl MegaBytebeat5DacTest {
             tok
         }(join());
 
-        let exp_pcm = MegaBytebeat<u32:2, true>::samples(u32:3, u16:0x0315);
+        let exp_pcm = MegaBytebeat<u32:2, true>::samples(u32:4, u16:0x0315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
