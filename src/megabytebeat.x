@@ -176,7 +176,6 @@ impl MegaBytebeat {
             params_reg[12+:u4],
         ];
         let preset_track = if sel1 < (N_TRACKS as TrackSel) { sel1 } else { TrackSel:0 };
-        let dac_char_mask = sel1[0+:u2];
         let adc_ch0 = sel1[0+:u2];
         let adc_same = sel1[2+:u1] == u1:1;
 
@@ -184,15 +183,8 @@ impl MegaBytebeat {
             let code = match mode {
                 // Mode 5: ADC-bypass preset playback on selected dac1_sel track.
                 u3:5 => pcm[preset_track],
-                // Mode 6: uio_in drives DAC0 & DAC1 directly; sel1[1:0]: 00/11=both, 01=DAC0, 10=DAC1.
-                u3:6 => {
-                    let drv = match dac_char_mask {
-                        u2:1 => i == u32:0,
-                        u2:2 => i == u32:1,
-                        _ => true,
-                    };
-                    if drv { dac_ext } else { u8:0 }
-                },
+                // Mode 6: uio_in drives both DAC0 & DAC1 directly.
+                u3:6 => dac_ext,
                 // Mode 7: ADC->DAC loopback.
                 u3:7 => {
                     let adc_ch = if (i == u32:0) || adc_same { adc_ch0 } else { adc_ch0 + u2:1 };
@@ -214,11 +206,9 @@ impl MegaBytebeat {
         let dacs = dac::r2r_dac_bank<N_DAC>(en, dac_codes);
 
         // Digital outputs (clamped to 0 when !en):
-        //   - Modes 0..4, 5: uo_s = raw 8-bit PCM matching DAC0 (`ua[4]`), uio_s = 0
-        //   - Mode 6:        uo_s = dac_ext (`uio_in` echo), uio_s = 0
-        //   - Mode 7:        uo_s = {b, a} (`params_reg[7:0]`), uio_s = {d, c} (`params_reg[15:8]`)
+        //   - Modes 0..6: uo_s = dac_codes[0] (raw 8-bit PCM in 0..5, dac_ext echo in 6), uio_s = 0
+        //   - Mode 7:     uo_s = {b, a} (`params_reg[7:0]`), uio_s = {d, c} (`params_reg[15:8]`)
         let (uo_raw, uio_raw) = match mode {
-            u3:6 => (dac_ext, u8:0),
             u3:7 => (params_reg[0+:u8], params_reg[8+:u8]),
             _ => (dac_codes[0], u8:0),
         };
@@ -761,19 +751,19 @@ impl MegaBytebeatMode6DacCharTest {
     }
 
     fn next(self) {
-        // Mode 6 (DAC char): dac_ext = 0xa5 (MSB=1) drives both (00/11), DAC0 only (01), DAC1 only (10).
+        // Mode 6 (DAC char): dac_ext drives both DACs directly and uo_s echoes dac_ext regardless of sel1.
         let tok = send(join(), self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[6, 0]);  // both DACs
-        let tok = send(tok, self.dac_ext_s, u8:0xa5);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[6, 0]);
+        let tok = send(tok, self.dac_ext_s, u8:0xa5);  // MSB=1
         let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, dac_both) = recv(tok, self.dac_r);
+        let (tok, dac_hi) = recv(tok, self.dac_r);
         let (tok, uo_echo) = recv(tok, self.uo_r);
         let (tok, uio_zero) = recv(tok, self.uio_r);
-        assert_eq(dac_both, u1[2]:[1, 1]);
+        assert_eq(dac_hi, u1[2]:[1, 1]);
         assert_eq(uo_echo, u8:0xa5);
         assert_eq(uio_zero, u8:0);
 
@@ -782,40 +772,15 @@ impl MegaBytebeatMode6DacCharTest {
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[6, 1]);  // DAC0 only
-        let tok = send(tok, self.dac_ext_s, u8:0xa5);
-        let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, dac_only0) = recv(tok, self.dac_r);
-        let (tok, _) = recv(tok, self.uo_r);
-        let (tok, _) = recv(tok, self.uio_r);
-        assert_eq(dac_only0, u1[2]:[1, 0]);
-
-        let tok = send(tok, self.en_s, true);
-        let tok = send(tok, self.step_s, false);
-        let tok = send(tok, self.step_mode_s, false);
-        let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[6, 2]);  // DAC1 only
-        let tok = send(tok, self.dac_ext_s, u8:0xa5);
-        let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, dac_only1) = recv(tok, self.dac_r);
-        let (tok, _) = recv(tok, self.uo_r);
-        let (tok, _) = recv(tok, self.uio_r);
-        assert_eq(dac_only1, u1[2]:[0, 1]);
-
-        let tok = send(tok, self.en_s, true);
-        let tok = send(tok, self.step_s, false);
-        let tok = send(tok, self.step_mode_s, false);
-        let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[6, 3]);  // both DACs (mask 11)
+        let tok = send(tok, self.dac_sel_s, u3[2]:[6, 2]);  // sel1 ignored
         let tok = send(tok, self.dac_ext_s, u8:0x5a);       // MSB=0
         let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, dac_zero) = recv(tok, self.dac_r);
+        let (tok, dac_lo) = recv(tok, self.dac_r);
         let (tok, uo_echo2) = recv(tok, self.uo_r);
-        let (tok, _) = recv(tok, self.uio_r);
-        assert_eq(dac_zero, u1[2]:[0, 0]);
+        let (tok, uio_zero2) = recv(tok, self.uio_r);
+        assert_eq(dac_lo, u1[2]:[0, 0]);
         assert_eq(uo_echo2, u8:0x5a);
+        assert_eq(uio_zero2, u8:0);
 
         send(tok, self.terminator, true);
     }

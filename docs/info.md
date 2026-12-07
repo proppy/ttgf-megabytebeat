@@ -60,7 +60,7 @@ The 3 unused values (`5`, `6`, `7`) on `dac0_sel` (`ui[4:2]`) encode zero-FF bri
 | --------- | ---- | -------- | --------- | ---------- | ----------------------------------- |
 | **`0..4`** | **Normal playback** | `0x00` | Raw 8-bit `pcm[ui[4:2]]` (`uo[7]` = Audio PMOD MSB) | `uio_in[0]` = `t_reset` | `pcm[ui[4:2]]` / `pcm[ui[7:5]]` |
 | **`5`** (`101`) | **Preset playback (ADC bypass)** | `0x00` | Raw 8-bit `pcm_preset[ui[7:5]]` (`0x0a2a`) | `uio_in[0]` = `t_reset` | `pcm_preset[ui[7:5]]` on both DACs |
-| **`6`** (`110`) | **DAC characterization** | `0x00` | Echo of `uio_in[7:0]` | **`uio_in[7:0]`** = direct 8-bit DAC code | `ui[6:5]`: `00`/`11`=both, `01`=DAC0 only, `10`=DAC1 only |
+| **`6`** (`110`) | **DAC characterization** | `0x00` | Echo of `uio_in[7:0]` | **`uio_in[7:0]`** = direct 8-bit DAC code | `uio_in[7:0]` on both DACs |
 | **`7`** (`111`) | **ADC + ADC→DAC loopback** | `0xFF` | **`{adc[1], adc[0]}`** (`{b, a}`) | **`uio_out[7:0] = {adc[3], adc[2]}`** (`{d, c}`) | `DAC0={adc[ch0],4'b0}`, `DAC1={adc[ch1],4'b0}` (`ch0=ui[6:5]`, `ui[7]=1` mirrors `ch0`) |
 
 Samples are registered inside the XLS core for glitch-free updates at frame boundaries, and holding reset (`rst_n = 0`) or deselecting the project (`ena = 0`) combinationally clamps all 4 ADC ladders, both DAC ladders, `uo[7:0]`, `uio_out[7:0]`, and `uio_oe` to `0` (`0 V` / Hi-Z) for near-zero standby leakage.
@@ -69,7 +69,7 @@ Samples are registered inside the XLS core for glitch-free updates at frame boun
 
 - **Clock (`clk`):** Drive `clk` at `32.000 kHz` (`31.25 µs` period → `2.000 kHz` ADC refresh and exact `8000.000 Hz` bytebeat audio).
 - **Quick bring-up (no external pots):** Set `ui[4:2] = 5` (`101`, preset `0x0a2a`) and choose track `0..4` on `ui[7:5]`. Listen on `ua[4..5]` (buffered), an external R-2R PMOD on `uo[7:0]`, or a Tiny Tapeout Audio PMOD on `uo[7]`.
-- **DAC DNL/INL characterization:** Set `ui[4:2] = 6` (`110`), drive any 8-bit code `0x00..0xFF` on `uio_in[7:0]` (even with `clk` stopped for static DMM measurements), and use `ui[6:5]` to test both DACs (`00`) or isolate DAC0 (`01`) / DAC1 (`10`) for crosstalk.
+- **DAC DNL/INL characterization:** Set `ui[4:2] = 6` (`110`) and drive any 8-bit code `0x00..0xFF` on `uio_in[7:0]` (even with `clk` stopped for static DMM measurements) — both `ua[4]` and `ua[5]` follow `uio_in[7:0]` directly while `uo[7:0]` echoes it.
 - **ADC DNL/INL & loopback characterization:** Set `ui[4:2] = 7` (`111`) and read all 16 ADC bits simultaneously on `{uio[7:0], uo[7:0]}` = `{d, c, b, a}` while sweeping `ua[0..3]` and observing analog loopback on `ua[4..5]`.
 - **Grain-step / freeze (`ui[0]`, `ui[1]`) & soft reset (`uio[0]`):** In playback modes (`ui[4:2] <= 5`), leave `ui[1] = 0` for free-running `8 kHz` bytebeat, or set `ui[1] = 1` to hold the current `256`-sample (`32 ms`) grain in place and advance `+1` grain per rising edge on `ui[0]`. Pulse `uio[0]` HIGH to reset `t = 0`.
 - **Analog R-2R DACs (`ua[4..5]`):** Buffer `ua[4]` and `ua[5]` with a high-impedance op-amp or line-in (`>= 100 kΩ` input impedance; do not drive a low-impedance speaker directly from the `~20.7 kΩ` passive R-2R ladder).

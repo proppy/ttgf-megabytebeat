@@ -1078,7 +1078,7 @@ async def test_mode5_preset_adc_bypass(dut):
 
 @cocotb.test()
 async def test_mode6_dac_characterization(dut):
-    """Verify ui_in[4:2]=6 drives DAC0/DAC1 directly from uio_in[7:0] with channel masking."""
+    """Verify ui_in[4:2]=6 drives both DAC0 and DAC1 directly from uio_in[7:0]."""
     adc, dac = await init_dut(dut, dac0_sel=6, dac1_sel=0)
     adc.set_codes([10, 2, 10, 0])
     adc.start()
@@ -1087,7 +1087,6 @@ async def test_mode6_dac_characterization(dut):
         await ClockCycles(dut.clk, 2)
 
         for code in (0x00, 0x01, 0x55, 0x7F, 0x80, 0xAA, 0xFF):
-            # dac1_sel=0 -> both DACs driven directly from uio_in[7:0]
             dut.ui_in.value = pack_ui(6, 0)
             dut.uio_in.value = code
             await Timer(100, unit="ns")
@@ -1097,17 +1096,12 @@ async def test_mode6_dac_characterization(dut):
             assert dac.codes() == [code, code]
             assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [(code >> 7) & 1] * 2
 
-        # Channel isolation for crosstalk measurements: 01=DAC0 only, 10=DAC1 only.
+        # dac1_sel is ignored in Mode 6: both DACs still follow uio_in[7:0].
         dut.uio_in.value = 0xA5
-        dut.ui_in.value = pack_ui(6, 1)
-        await Timer(100, unit="ns")
-        assert int(dut.uo_out.value) == 0xA5
-        assert dac.codes() == [0xA5, 0x00]
-
         dut.ui_in.value = pack_ui(6, 2)
         await Timer(100, unit="ns")
         assert int(dut.uo_out.value) == 0xA5
-        assert dac.codes() == [0x00, 0xA5]
+        assert dac.codes() == [0xA5, 0xA5]
 
         # Standby clamp (ena=0) zeroes both DACs and uo_out echo.
         dut.ena.value = 0
