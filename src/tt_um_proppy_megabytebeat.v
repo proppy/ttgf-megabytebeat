@@ -13,12 +13,11 @@
 //       * `ui_in[4:2] = 0..4`: Normal playback (`uo_out` = raw 8-bit PCM matching DAC0, `uio_oe = 8'h00`)
 //       * `ui_in[4:2] = 5`:    Preset playback (ADC bypass `0x0a2a`, track = `ui_in[7:5]`, `uio_oe = 8'h00`)
 //       * `ui_in[4:2] = 6`:    DAC char (`uio_in[7:0]` -> DAC0/DAC1 directly, `uo_out` = echo, `uio_oe = 8'h00`)
-//       * `ui_in[4:2] = 7`:    ADC + ADC->DAC loopback (`uo_out = {b,a}`, `uio_out = {d,c}`, `uio_oe = 8'hFF`,
-//                              `ui_in[0] = 1` clamps DACs quiet)
+//       * `ui_in[4:2] = 7`:    ADC + ADC->DAC loopback (`uo_out = {b,a}`, `uio_out = {d,c}`, `uio_oe = 8'hFF`)
 //   - Combinational zero-standby power-gating (`rst || !ena`) clamps all 4 ADC ladders,
 //     both DAC ladders, `uo_out`, `uio_out`, and `uio_oe` to 0 (0 V / Hi-Z).
 module tt_um_proppy_megabytebeat (
-    input  wire [7:0] ui_in,    // [0]=step_in/dac_quiet, [1]=step_mode, [4:2]=dac0_sel/mode, [7:5]=dac1_sel
+    input  wire [7:0] ui_in,    // [0]=step_in, [1]=step_mode, [4:2]=dac0_sel/mode, [7:5]=dac1_sel
     output wire [7:0] uo_out,   // [7:0]=raw 8-bit DAC0 PCM (0..5), uio_in echo (6), {adc[1],adc[0]} (7)
     input  wire [7:0] uio_in,   // [0]=t_reset (0..5), [7:0]=direct 8-bit DAC code (6)
     output wire [7:0] uio_out,  // [7:0]={adc[3],adc[2]} (7), 8'h00 (0..6)
@@ -61,7 +60,7 @@ module tt_um_proppy_megabytebeat (
     );
 
     // Gate transport inputs off in characterization modes (6=DAC char uses uio_in[0] as DAC bit 0;
-    // 7=ADC char uses ui_in[0] as dac_quiet and drives uio_out[7:0]).
+    // 7=ADC char drives uio_out[7:0]).
     wire step_eff      = is_char_mode ? 1'b0 : step_rising;
     wire step_mode_eff = is_char_mode ? 1'b0 : step_mode_sync;
     wire t_rst_eff     = is_char_mode ? 1'b0 : t_rst_sync;
@@ -96,9 +95,6 @@ module tt_um_proppy_megabytebeat (
         ._dac_ext_r(uio_in),
         ._dac_ext_r_vld(1'b1),
         ._dac_ext_r_rdy(),
-        ._dac_quiet_r(ui_in[0]),
-        ._dac_quiet_r_vld(1'b1),
-        ._dac_quiet_r_rdy(),
         ._pcm_s(pcm_bus),
         ._pcm_s_vld(),
         ._pcm_s_rdy(1'b1),

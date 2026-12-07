@@ -19,7 +19,7 @@ project:
 
 pinout:
   # Inputs
-  ui[0]: "step_in (grain-step trigger in 0..5; dac_quiet=1 in mode 7)"
+  ui[0]: "step_in (external grain-step trigger, +256 samples/edge when step_mode=1)"
   ui[1]: "step_mode (0=free-run, 1=external step / in-place freeze)"
   ui[2]: "dac0_sel[0] / mode bit 0 (0..4=track, 5=preset, 6=DAC char, 7=ADC+loopback)"
   ui[3]: "dac0_sel[1] / mode bit 1"

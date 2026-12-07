@@ -33,8 +33,7 @@ pub type TrackSel = uN[std::clog2(N_TRACKS)];
 //       * `0..4`: normal playback (live ADCs; `uo_s = dac_codes[0]`, `uio_s = 0`)
 //       * `5`:    preset playback (ADC bypass, fixed `0x0a2a`; `dac1_sel` picks track for both DACs & `uo_s`)
 //       * `6`:    DAC characterization (`dac_ext_r` (`uio_in`) drives DAC0/DAC1 directly; `uo_s = dac_ext`)
-//       * `7`:    ADC + ADC->DAC loopback (`uo_s = {b,a}`, `uio_s = {d,c}`; DAC0/DAC1 mirror selected ADCs
-//                 unless `dac_quiet_r` is true)
+//       * `7`:    ADC + ADC->DAC loopback (`uo_s = {b,a}`, `uio_s = {d,c}`; DAC0/DAC1 mirror selected ADCs)
 pub proc MegaBytebeat<N_DAC: u32, DAC_SEL: bool, DEBUG_MODE: bool> {
     en_r: chan<bool> in,
     step_r: chan<bool> in,
@@ -43,7 +42,6 @@ pub proc MegaBytebeat<N_DAC: u32, DAC_SEL: bool, DEBUG_MODE: bool> {
     adc_in_r: chan<u4[4]> in,
     dac_sel_r: chan<TrackSel[N_DAC]> in,
     dac_ext_r: chan<u8> in,
-    dac_quiet_r: chan<bool> in,
     pcm_s: chan<u8[N_TRACKS]> out,
     dac_s: chan<u1[N_DAC]> out,
     uo_s: chan<u8> out,
@@ -107,7 +105,6 @@ impl MegaBytebeat {
         adc_in_r: chan<u4[4]> in,
         dac_sel_r: chan<TrackSel[N_DAC]> in,
         dac_ext_r: chan<u8> in,
-        dac_quiet_r: chan<bool> in,
         pcm_s: chan<u8[N_TRACKS]> out,
         dac_s: chan<u1[N_DAC]> out,
         uo_s: chan<u8> out,
@@ -121,7 +118,6 @@ impl MegaBytebeat {
             adc_in_r,
             dac_sel_r,
             dac_ext_r,
-            dac_quiet_r,
             pcm_s,
             dac_s,
             uo_s,
@@ -147,8 +143,7 @@ impl MegaBytebeat {
         let (tok_d, dac_sel) =
             recv_if(join(), self.dac_sel_r, DAC_SEL, TrackSel[N_DAC]:[TrackSel:0, ...]);
         let (tok_x, dac_ext) = recv_if(join(), self.dac_ext_r, DEBUG_MODE, u8:0);
-        let (tok_q, dac_quiet) = recv_if(join(), self.dac_quiet_r, DEBUG_MODE, false);
-        let tok = join(tok_e, tok_s, tok_m, tok_r, tok_a, tok_d, tok_x, tok_q);
+        let tok = join(tok_e, tok_s, tok_m, tok_r, tok_a, tok_d, tok_x);
 
         let sel0 = dac_sel[0];
         let sel1 = dac_sel[1];
@@ -194,13 +189,9 @@ impl MegaBytebeat {
                 };
                 if drv { dac_ext } else { u8:0 }
             } else if is_adc_char {
-                // Mode 7: ADC->DAC loopback (or 0 V when dac_quiet=1 for quiet ADC INL/DNL sweeps).
-                if dac_quiet {
-                    u8:0
-                } else {
-                    let adc_ch = if (i == u32:0) || adc_same { adc_ch0 } else { adc_ch0 + u2:1 };
-                    adc_nibbles[adc_ch] ++ u4:0
-                }
+                // Mode 7: ADC->DAC loopback.
+                let adc_ch = if (i == u32:0) || adc_same { adc_ch0 } else { adc_ch0 + u2:1 };
+                adc_nibbles[adc_ch] ++ u4:0
             } else if is_preset {
                 // Mode 5: ADC-bypass preset playback on selected dac1_sel track.
                 pcm[preset_track]
@@ -319,7 +310,6 @@ proc MegaBytebeatDacSelAdcSweepTest {
     adc_in_s: chan<u4[4]> out,
     dac_sel_s: chan<u3[2]> out,
     dac_ext_s: chan<u8> out,
-    dac_quiet_s: chan<bool> out,
     pcm_r: chan<u8[5]> in,
     dac_r: chan<u1[2]> in,
     uo_r: chan<u8> in,
@@ -335,13 +325,12 @@ impl MegaBytebeatDacSelAdcSweepTest {
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (dac_ext_s, dac_ext_r) = chan<u8>("dac_ext");
-        let (dac_quiet_s, dac_quiet_r) = chan<bool>("dac_quiet");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
         MegaBytebeat<u32:2, true, true>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r, dac_quiet_r,
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
@@ -353,7 +342,6 @@ impl MegaBytebeatDacSelAdcSweepTest {
             adc_in_s,
             dac_sel_s,
             dac_ext_s,
-            dac_quiet_s,
             pcm_r,
             dac_r,
             uo_r,
@@ -373,7 +361,6 @@ impl MegaBytebeatDacSelAdcSweepTest {
                 let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 0]);
                 let tok = send(tok, self.dac_sel_s, u3[2]:[2, 1]);
                 let tok = send(tok, self.dac_ext_s, u8:0);
-                let tok = send(tok, self.dac_quiet_s, false);
                 let (tok, got_pcm) = recv(tok, self.pcm_r);
                 let (tok, got_dac) = recv(tok, self.dac_r);
                 let (tok, got_uo) = recv(tok, self.uo_r);
@@ -401,7 +388,6 @@ impl MegaBytebeatDacSelAdcSweepTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[2, 1]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, got_pcm) = recv(tok, self.pcm_r);
         let (tok, got_dac) = recv(tok, self.dac_r);
         let (tok, got_uo) = recv(tok, self.uo_r);
@@ -425,7 +411,6 @@ proc MegaBytebeatDacSelectorFallbackTest {
     adc_in_s: chan<u4[4]> out,
     dac_sel_s: chan<u3[2]> out,
     dac_ext_s: chan<u8> out,
-    dac_quiet_s: chan<bool> out,
     pcm_r: chan<u8[5]> in,
     dac_r: chan<u1[2]> in,
     uo_r: chan<u8> in,
@@ -441,13 +426,12 @@ impl MegaBytebeatDacSelectorFallbackTest {
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (dac_ext_s, dac_ext_r) = chan<u8>("dac_ext");
-        let (dac_quiet_s, dac_quiet_r) = chan<bool>("dac_quiet");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
         MegaBytebeat<u32:2, true, true>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r, dac_quiet_r,
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
@@ -459,7 +443,6 @@ impl MegaBytebeatDacSelectorFallbackTest {
             adc_in_s,
             dac_sel_s,
             dac_ext_s,
-            dac_quiet_s,
             pcm_r,
             dac_r,
             uo_r,
@@ -477,7 +460,6 @@ impl MegaBytebeatDacSelectorFallbackTest {
             let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 0]);
             let tok = send(tok, self.dac_sel_s, u3[2]:[0, 1]);
             let tok = send(tok, self.dac_ext_s, u8:0);
-            let tok = send(tok, self.dac_quiet_s, false);
             let (tok, _) = recv(tok, self.pcm_r);
             let (tok, _) = recv(tok, self.dac_r);
             let (tok, _) = recv(tok, self.uo_r);
@@ -494,7 +476,6 @@ impl MegaBytebeatDacSelectorFallbackTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 0]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[0, 6]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, got_pcm) = recv(tok, self.pcm_r);
         let (tok, got_dac) = recv(tok, self.dac_r);
         let (tok, got_uo) = recv(tok, self.uo_r);
@@ -517,7 +498,6 @@ proc MegaBytebeatDacSelStandbyGatingTest {
     adc_in_s: chan<u4[4]> out,
     dac_sel_s: chan<u3[2]> out,
     dac_ext_s: chan<u8> out,
-    dac_quiet_s: chan<bool> out,
     pcm_r: chan<u8[5]> in,
     dac_r: chan<u1[2]> in,
     uo_r: chan<u8> in,
@@ -533,13 +513,12 @@ impl MegaBytebeatDacSelStandbyGatingTest {
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (dac_ext_s, dac_ext_r) = chan<u8>("dac_ext");
-        let (dac_quiet_s, dac_quiet_r) = chan<bool>("dac_quiet");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
         MegaBytebeat<u32:2, true, true>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r, dac_quiet_r,
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
@@ -551,7 +530,6 @@ impl MegaBytebeatDacSelStandbyGatingTest {
             adc_in_s,
             dac_sel_s,
             dac_ext_s,
-            dac_quiet_s,
             pcm_r,
             dac_r,
             uo_r,
@@ -569,7 +547,6 @@ impl MegaBytebeatDacSelStandbyGatingTest {
             let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
             let tok = send(tok, self.dac_sel_s, u3[2]:[2, 2]);
             let tok = send(tok, self.dac_ext_s, u8:0);
-            let tok = send(tok, self.dac_quiet_s, false);
             let (tok, _) = recv(tok, self.pcm_r);
             let (tok, _) = recv(tok, self.dac_r);
             let (tok, _) = recv(tok, self.uo_r);
@@ -585,7 +562,6 @@ impl MegaBytebeatDacSelStandbyGatingTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[2, 2]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, got_pcm_on) = recv(tok, self.pcm_r);
         let (tok, got_dac_on) = recv(tok, self.dac_r);
         let (tok, got_uo_on) = recv(tok, self.uo_r);
@@ -601,7 +577,6 @@ impl MegaBytebeatDacSelStandbyGatingTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[2, 2]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, got_dac_off) = recv(tok, self.dac_r);
         let (tok, got_uo_off) = recv(tok, self.uo_r);
@@ -623,7 +598,6 @@ proc MegaBytebeatCharacterizationModesTest {
     adc_in_s: chan<u4[4]> out,
     dac_sel_s: chan<u3[2]> out,
     dac_ext_s: chan<u8> out,
-    dac_quiet_s: chan<bool> out,
     pcm_r: chan<u8[5]> in,
     dac_r: chan<u1[2]> in,
     uo_r: chan<u8> in,
@@ -639,13 +613,12 @@ impl MegaBytebeatCharacterizationModesTest {
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
         let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
         let (dac_ext_s, dac_ext_r) = chan<u8>("dac_ext");
-        let (dac_quiet_s, dac_quiet_r) = chan<bool>("dac_quiet");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
         MegaBytebeat<u32:2, true, true>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r, dac_quiet_r,
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
@@ -657,7 +630,6 @@ impl MegaBytebeatCharacterizationModesTest {
             adc_in_s,
             dac_sel_s,
             dac_ext_s,
-            dac_quiet_s,
             pcm_r,
             dac_r,
             uo_r,
@@ -677,7 +649,6 @@ impl MegaBytebeatCharacterizationModesTest {
             let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
             let tok = send(tok, self.dac_sel_s, u3[2]:[5, 1]);  // preset mode, track 1
             let tok = send(tok, self.dac_ext_s, u8:0);
-            let tok = send(tok, self.dac_quiet_s, false);
             let (tok, _) = recv(tok, self.pcm_r);
             let (tok, _) = recv(tok, self.dac_r);
             let (tok, _) = recv(tok, self.uo_r);
@@ -694,7 +665,6 @@ impl MegaBytebeatCharacterizationModesTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[5, 1]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, got_pcm_p) = recv(tok, self.pcm_r);
         let (tok, got_dac_p) = recv(tok, self.dac_r);
         let (tok, got_uo_p) = recv(tok, self.uo_r);
@@ -712,7 +682,6 @@ impl MegaBytebeatCharacterizationModesTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[6, 0]);  // both DACs
         let tok = send(tok, self.dac_ext_s, u8:0xa5);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, dac_both) = recv(tok, self.dac_r);
         let (tok, uo_echo) = recv(tok, self.uo_r);
@@ -728,7 +697,6 @@ impl MegaBytebeatCharacterizationModesTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[6, 1]);  // DAC0 only
         let tok = send(tok, self.dac_ext_s, u8:0xa5);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, dac_only0) = recv(tok, self.dac_r);
         let (tok, _) = recv(tok, self.uo_r);
@@ -742,7 +710,6 @@ impl MegaBytebeatCharacterizationModesTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[6, 2]);  // DAC1 only
         let tok = send(tok, self.dac_ext_s, u8:0xa5);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, dac_only1) = recv(tok, self.dac_r);
         let (tok, _) = recv(tok, self.uo_r);
@@ -758,7 +725,6 @@ impl MegaBytebeatCharacterizationModesTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[7, 0]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, dac_lb01) = recv(tok, self.dac_r);
         let (tok, uo_adc) = recv(tok, self.uo_r);
@@ -766,23 +732,6 @@ impl MegaBytebeatCharacterizationModesTest {
         assert_eq(uo_adc, u8:0x0f);
         assert_eq(uio_adc, u8:0x3c);
         assert_eq(dac_lb01, u1[2]:[1, 0]);
-
-        // Mode 7 with dac_quiet=true clamps both DACs to 0 while keeping {uio, uo} live.
-        let tok = send(tok, self.en_s, true);
-        let tok = send(tok, self.step_s, false);
-        let tok = send(tok, self.step_mode_s, false);
-        let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[7, 2]);  // ch0=2 (c=12), ch1=3 (d=3)
-        let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, true);
-        let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, dac_q) = recv(tok, self.dac_r);
-        let (tok, uo_q) = recv(tok, self.uo_r);
-        let (tok, uio_q) = recv(tok, self.uio_r);
-        assert_eq(uo_q, u8:0x0f);
-        assert_eq(uio_q, u8:0x3c);
-        assert_eq(dac_q, u1[2]:[0, 0]);
 
         // Mode 7 with sel1 = 6 (same=1, ch0=2 -> c=12 MSB=1 on both DACs).
         let tok = send(tok, self.en_s, true);
@@ -792,7 +741,6 @@ impl MegaBytebeatCharacterizationModesTest {
         let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[7, 6]);
         let tok = send(tok, self.dac_ext_s, u8:0);
-        let tok = send(tok, self.dac_quiet_s, false);
         let (tok, _) = recv(tok, self.pcm_r);
         let (tok, dac_same) = recv(tok, self.dac_r);
         let (tok, _) = recv(tok, self.uo_r);
@@ -824,13 +772,12 @@ impl MegaBytebeat5DacTest {
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
         let (_, dac_sel_r) = chan<u3[5]>("dac_sel");
         let (_, dac_ext_r) = chan<u8>("dac_ext");
-        let (_, dac_quiet_r) = chan<bool>("dac_quiet");
         let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
         let (dac_s, dac_r) = chan<u1[5]>("dac");
         let (uo_s, _) = chan<u8>("uo");
         let (uio_s, _) = chan<u8>("uio");
         MegaBytebeat<u32:5, false, false>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r, dac_quiet_r,
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, pcm_r, dac_r }

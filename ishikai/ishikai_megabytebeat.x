@@ -20,14 +20,13 @@ impl MegaBytebeatIshikai {
         adc_in_r: chan<u4[4]> in,
         dac_sel_r: chan<megabytebeat::TrackSel[megabytebeat::N_TRACKS]> in,
         dac_ext_r: chan<u8> in,
-        dac_quiet_r: chan<bool> in,
         pcm_s: chan<u8[megabytebeat::N_TRACKS]> out,
         dac_s: chan<u1[megabytebeat::N_TRACKS]> out,
         uo_s: chan<u8> out,
         uio_s: chan<u8> out,
     ) -> Self {
         megabytebeat::MegaBytebeat<megabytebeat::N_TRACKS, false, false>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r, dac_quiet_r,
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {}

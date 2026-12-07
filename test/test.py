@@ -97,7 +97,7 @@ def pack_ui(
     step_mode: bool = False,
     step_in: bool = False,
 ) -> int:
-    """Pack ui_in[7:0]: [0]=step_in/dac_quiet, [1]=step_mode, [4:2]=dac0_sel/mode, [7:5]=dac1_sel."""
+    """Pack ui_in[7:0]: [0]=step_in, [1]=step_mode, [4:2]=dac0_sel/mode, [7:5]=dac1_sel."""
     return (
         ((dac1_sel & 0x7) << 5)
         | ((dac0_sel & 0x7) << 2)
@@ -1139,14 +1139,6 @@ async def test_mode7_adc_and_loopback_characterization(dut):
         dut.ui_in.value = pack_ui(7, 6)
         await Timer(100, unit="ns")
         assert dac.codes() == [12 << 4, 12 << 4]
-
-        # ui_in[0]=1 (dac_quiet) clamps both DACs to 0 V while keeping {uio_out, uo_out} live.
-        dut.ui_in.value = pack_ui(7, 2, step_in=True)
-        await Timer(100, unit="ns")
-        assert int(dut.uio_oe.value) == 0xFF
-        assert int(dut.uo_out.value) == 0x15
-        assert int(dut.uio_out.value) == 0x3C
-        assert dac.codes() == [0, 0]
 
         # Standby (ena=0) returns uio_oe to Hi-Z and clamps outputs + ladders to 0.
         dut.ena.value = 0
