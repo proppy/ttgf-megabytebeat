@@ -111,6 +111,8 @@ module megabytebeat_macro (
     wire        t_rst_rdy;
     wire        adc_rdy;
     wire        dac_sel_rdy;
+    wire        bar_out;
+    wire        bar_vld;
 
     megabytebeat u_megabytebeat (
         .clk             (gclk),
@@ -140,12 +142,16 @@ module megabytebeat_macro (
         ._pcm_s_rdy      (1'b1),
         ._dac_s          (ua[8:4]),
         ._dac_s_vld      (dac_vld),
-        ._dac_s_rdy      (1'b1)
+        ._dac_s_rdy      (1'b1),
+        // Unused on ISHI-KAI frozen padring: tie rdy=1 so synthesis trims _bar_s to zero gates.
+        ._bar_s          (bar_out),
+        ._bar_s_vld      (bar_vld),
+        ._bar_s_rdy      (1'b1)
     );
 
     wire _unused = &{
         pcm_bus, pcm_vld, dac_vld, en_rdy, step_rdy, step_mode_rdy, t_rst_rdy,
-        adc_rdy, dac_sel_rdy, div_en_rdy, div_tick_vld, 1'b0
+        adc_rdy, dac_sel_rdy, bar_out, bar_vld, div_en_rdy, div_tick_vld, 1'b0
     };
 
 endmodule

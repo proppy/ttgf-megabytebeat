@@ -10,10 +10,12 @@
 //       * 2x 8-bit poly R-2R DACs (`ua[5:4]`, instantiated inside XLS via #[extern_verilog],
 //         selected by `ui_in[3:1]` and `ui_in[6:4]`)
 //   - 5x 8-bit ultrasonic PWM audio outputs on `uo_out[{7,3,2,1,0}]` (8.000 MHz / 256 = 31.25 kHz)
-//   - Combinational zero-standby power-gating (`rst || !ena`) clamps all 4 ADC and 2 DAC ladders to 0 V.
+//   - Zero-FF Eurorack bar trigger (`bar_out`: `t[13:7] == 7'b0`) on `uo_out[4]` (16.0 ms every 2.048 s)
+//   - Combinational zero-standby power-gating (`rst || !ena`) clamps all 4 ADC ladders,
+//     both DAC ladders, and `uo_out[4]` (`bar_out`) to 0 (0 V).
 module tt_um_proppy_megabytebeat (
     input  wire [7:0] ui_in,    // [0]=step_in, [3:1]=dac0_sel, [6:4]=dac1_sel, [7]=step_mode
-    output wire [7:0] uo_out,   // [0..3,7]=5x PWM audio, [6:4]=0
+    output wire [7:0] uo_out,   // [0..3,7]=5x PWM audio, [4]=bar_out, [6:5]=0
     input  wire [7:0] uio_in,   // [0]=t_reset (active-HIGH soft reset of t), [7:1]=unused
     output wire [7:0] uio_out,  // 0
     output wire [7:0] uio_oe,   // 0 (all inputs)
@@ -67,6 +69,7 @@ module tt_um_proppy_megabytebeat (
     // Fused XLS core: 4x sc_adc_ramp_1ch_4b -> step_sync -> 5-track synth -> 2x sc_r2r_dac_8bit
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};
     wire [39:0] pcm_bus;
+    wire        bar_out;
 
     megabytebeat u_megabytebeat (
         .clk(clk),
@@ -94,7 +97,10 @@ module tt_um_proppy_megabytebeat (
         ._pcm_s_rdy(1'b1),
         ._dac_s(ua[5:4]),
         ._dac_s_vld(),
-        ._dac_s_rdy(1'b1)
+        ._dac_s_rdy(1'b1),
+        ._bar_s(bar_out),
+        ._bar_s_vld(),
+        ._bar_s_rdy(1'b1)
     );
 
     // 5x 8-bit PWM audio outputs on uo_out[{7,3,2,1,0}] directly from registered pcm
@@ -102,7 +108,8 @@ module tt_um_proppy_megabytebeat (
     pwm_audio u_pwm1 (.clk(clk), .rst_n(rst_n), .sample(pcm_bus[15:8]),  .pwm(uo_out[1]));
     pwm_audio u_pwm2 (.clk(clk), .rst_n(rst_n), .sample(pcm_bus[23:16]), .pwm(uo_out[2]));
     pwm_audio u_pwm3 (.clk(clk), .rst_n(rst_n), .sample(pcm_bus[31:24]), .pwm(uo_out[3]));
-    assign uo_out[6:4] = 3'b000;
+    assign uo_out[4]   = analog_en && bar_out;
+    assign uo_out[6:5] = 2'b00;
     pwm_audio u_pwm7 (.clk(clk), .rst_n(rst_n), .sample(pcm_bus[39:32]), .pwm(uo_out[7]));
 
     assign uio_out = 8'h00;

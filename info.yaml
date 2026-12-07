@@ -35,7 +35,7 @@ pinout:
   uo[1]: "fractaltrees PWM audio"
   uo[2]: "untitleddroid PWM audio"
   uo[3]: "atunetoshare PWM audio"
-  uo[4]: ""
+  uo[4]: "bar_out (16 ms Eurorack bar trigger every 2.048 s; t[13:7] == 0)"
   uo[5]: ""
   uo[6]: ""
   uo[7]: "sierpinskiharmony PWM audio"

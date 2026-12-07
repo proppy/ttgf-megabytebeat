@@ -43,10 +43,27 @@ SAMPLE_CLKS = 4 * TICK_DIV  # 1000 clocks per exact 8000 Hz audio sample
 FREQ = SAMPLE_RATE * SAMPLE_CLKS  # 8.000 MHz
 PERIOD_PS = 125_000  # 8.000 MHz (= 250 * 32 kHz core tick = 1000 * 8 kHz audio; 31.25 kHz PWM)
 PWM_PINS = (0, 1, 2, 3, 7)
+BAR_OUT_PIN = 4
 ADC_IN_NETS = ("ua[0]", "ua[1]", "ua[2]", "ua[3]")
 DAC_OUT_NETS = ("ua[4]", "ua[5]")
 SIM_SUFFIX = "glsim" if os.environ.get("GATES") == "yes" else "sim"
 SIM_NAME = os.environ.get("SIM", "verilator")
+
+
+def bar_out_bit(t: int) -> int:
+    """Zero-FF Eurorack bar trigger anchored to raw `t`: HIGH when `t[13:7] == 7'b0`."""
+    return int(((t >> 7) & 0x7F) == 0)
+
+
+def read_uo_out(dut) -> int:
+    assert dut.uo_out.value.is_resolvable, f"Unresolvable uo_out: {dut.uo_out.value}"
+    uo = int(dut.uo_out.value)
+    assert ((uo >> 5) & 0x3) == 0, f"Unused uo_out[6:5] non-zero: 0b{uo:08b}"
+    return uo
+
+
+def read_bar_out(dut) -> int:
+    return (read_uo_out(dut) >> BAR_OUT_PIN) & 1
 
 
 def the42melody(t: int, a: int, b: int, c: int, d: int) -> int:
@@ -244,15 +261,16 @@ async def init_dut(dut, dac0_sel: int = 0, dac1_sel: int = 1, vdd: float = 3.3):
 
 @cocotb.test()
 async def test_reset_and_standby_power_gating(dut):
-    """Verify rst_n=0 and combinational ena=0 clamp all 4 ADC and 2 DAC ladders to 0 V."""
+    """Verify rst_n=0 and combinational ena=0 clamp all 4 ADC, 2 DAC ladders, and bar_out to 0."""
     adc, dac = await init_dut(dut, dac0_sel=2, dac1_sel=1)
 
-    # During reset: all 4 ADC ladders (in=~4'hF=0) and both DAC ladders (in=0) clamped to 0 V.
+    # During reset (even at t == 0): all 4 ADC ladders, both DAC ladders, and bar_out clamped to 0.
     assert int(dut.uio_oe.value) == 0x00
     assert int(dut.uio_out.value) == 0x00
     assert adc.ladder_codes() == [0] * 4
     assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
     assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+    assert read_bar_out(dut) == 0
 
     # Release reset and drive CV inputs so the synth produces non-zero DAC codes.
     adc.set_codes([10, 2, 10, 0])
@@ -261,14 +279,18 @@ async def test_reset_and_standby_power_gating(dut):
         dut.rst_n.value = 1
         await ClockCycles(dut.clk, 3 * SAMPLE_CLKS + SAMPLE_CLKS // 2)
         assert any(c != 0 for c in dac.codes()), f"Expected active DAC output, got {dac.codes()}"
+        assert read_bar_out(dut) == 1  # t == 3 (< 128) -> bar_out HIGH
 
-        # Deselecting project (ena=0) combinationally clamps both DACs and all 4 ADCs without a clock edge.
+        # Deselecting project (ena=0) combinationally clamps DACs, ADCs, and bar_out without a clock edge.
         dut.ena.value = 0
         await Timer(10, unit="ns")
         assert adc.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+        assert read_bar_out(dut) == 0
         dut.ena.value = 1
+        await Timer(10, unit="ns")
+        assert read_bar_out(dut) == 1
     finally:
         adc.stop()
 
@@ -310,9 +332,12 @@ async def test_end_to_end_mixed_signal(dut):
         ua_mid: list[int],
         v_spice_mid: list[float] | None,
         cur_sels: tuple[int, int],
+        exp_bar_out: int,
     ) -> tuple[float, float]:
+        bar_mask = (exp_bar_out & 1) << BAR_OUT_PIN
         exp_frame = [
-            sum(
+            bar_mask
+            | sum(
                 (((pwm_phase + k) % PWM_PERIOD) < exp_sample[ch]) << ch
                 for ch in range(len(FORMULAS))
             )
@@ -429,6 +454,7 @@ async def test_end_to_end_mixed_signal(dut):
                 ua_mid,
                 v_spice_mid,
                 (dac0_sel, dac1_sel),
+                bar_out_bit(frame_idx),
             )
             max_tran_vs_lut_lsb = max(max_tran_vs_lut_lsb, w_tran)
             max_err_lsb = max(max_err_lsb, w_ideal)
@@ -441,6 +467,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert adc_py.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+        assert read_bar_out(dut) == 0
         max_standby_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
             await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (< 1 core tick = 250 clks)
@@ -454,6 +481,7 @@ async def test_end_to_end_mixed_signal(dut):
             f"ena=1 recovery DAC codes mismatch: got {dac.codes()}, expected {active_codes}"
         )
         assert [int(dut.ua.value[4]), int(dut.ua.value[5])] == [(c >> 7) & 1 for c in active_codes]
+        assert read_bar_out(dut) == 1
         max_ena_recover_lsb = 0.0
         if mixed_ams is not None and dac_ams is not None:
             await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz (still within same audio frame)
@@ -474,6 +502,7 @@ async def test_end_to_end_mixed_signal(dut):
         assert adc_py.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
         assert int(dut.ua.value[4]) == 0 and int(dut.ua.value[5]) == 0
+        assert read_bar_out(dut) == 0
         max_reset_mv = 0.0
         if mixed_ams is not None and dac_ams is not None:
             await ClockCycles(dut.clk, 200)  # 25 us @ 8.000 MHz
@@ -499,6 +528,7 @@ async def test_end_to_end_mixed_signal(dut):
                 ua_mid,
                 v_spice_mid,
                 (dac0_sel, dac1_sel),
+                bar_out_bit(restart_idx),
             )
             max_tran_vs_lut_lsb = max(max_tran_vs_lut_lsb, w_tran)
             max_err_lsb = max(max_err_lsb, w_ideal)
@@ -974,6 +1004,10 @@ class _TransportHarness:
                 f"Transport DAC mismatch at tick={self._tick} t=0x{self.t:08x}: "
                 f"got {got_dacs}, expected {exp_dacs}"
             )
+            assert read_bar_out(self.dut) == bar_out_bit(self.t), (
+                f"bar_out mismatch at tick={self._tick} t=0x{self.t:08x}: "
+                f"got {read_bar_out(self.dut)}, expected {bar_out_bit(self.t)}"
+            )
             self.seen_grains.add((self.t >> 8) & 0xFFFFFF)
 
             await ClockCycles(self.dut.clk, rem_tick)
@@ -1047,3 +1081,67 @@ async def test_t_reset_pulse_and_hold(dut):
         await tr.run_ticks(8, step_mode=True)
         assert tr.seen_grains == {0, 1}
         assert tr.t == 2
+
+
+@cocotb.test()
+async def test_bar_out_transport_and_wrap(dut):
+    """Verify #58 zero-FF bar_out standby clamp at t=0, 16384-sample wrap via step_in, and t_reset."""
+    await init_dut(dut)
+
+    # Even with t == 0, rst_n == 0 forces uo_out[4] == 0 combinationally; uio stays all-input.
+    assert read_bar_out(dut) == 0
+    assert int(dut.uio_oe.value) == 0x00 and int(dut.uio_out.value) == 0x00
+
+    # Release reset (no clock edge needed): bar_out rises immediately at t == 0.
+    dut.rst_n.value = 1
+    await Timer(10, unit="ns")
+    assert read_bar_out(dut) == 1
+
+    # Combinational standby clamp at t == 0 (no clock edge).
+    dut.ena.value = 0
+    await Timer(10, unit="ns")
+    assert read_bar_out(dut) == 0
+    dut.ena.value = 1
+    await Timer(10, unit="ns")
+    assert read_bar_out(dut) == 1
+
+    # Fast-forward grain 0 -> 64 (t = 0x4010, t[13:7] == 7'b0) via 64 short step_in pulses
+    # so 4-state Icarus GL verifies the exact 16384-sample bar wrap in ~70 ticks.
+    async with _TransportHarness(dut) as tr:
+        await tr.run_ticks(1, step_mode=True)
+        assert tr.t == 0 and read_bar_out(dut) == 1
+
+        # 64 consecutive step_in pulses advance grain 0 -> 64 while osc advances 0 -> 16 (< 128).
+        # _TransportHarness asserts bar_out == bar_out_bit(tr.t) on every tick (1 at grain=0, 0 on 1..63).
+        await tr.run_ticks(64, step_mode=True, short_step=True)
+        assert (tr.t >> 8) == 64 and (tr.t & 0xFF) == 16
+
+        # Tick 65: grain == 64 (t = 0x4010 = 16400, t[13:7] == 0) -> bar_out rises HIGH!
+        await tr.run_ticks(1, step_mode=True)
+        assert read_bar_out(dut) == 1
+
+        # Step grain 64 -> 65 -> bar_out falls LOW.
+        await tr.run_ticks(1, step_mode=True, short_step=True)
+        await tr.run_ticks(1, step_mode=True)
+        assert (tr.t >> 8) == 65 and read_bar_out(dut) == 0
+
+        # Pulse t_reset -> t returns to 0 and bar_out rises HIGH again.
+        await tr.run_ticks(1, step_mode=True, short_rst=True)
+        await tr.run_ticks(1, step_mode=True)
+        assert tr.t == 0 and read_bar_out(dut) == 1
+
+
+@cocotb.test()
+async def test_bar_out_pulse_width(dut):
+    """Verify free-running bar_out stays HIGH for exactly 128 samples (t=0..127) then falls at t=128."""
+    await init_dut(dut)
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+    for t in range(132):
+        await Timer((SAMPLE_CLKS // 2) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
+        assert read_bar_out(dut) == bar_out_bit(t), (
+            f"bar_out pulse width mismatch at t={t}: got {read_bar_out(dut)}, exp {bar_out_bit(t)}"
+        )
+        await Timer((SAMPLE_CLKS - SAMPLE_CLKS // 2) * PERIOD_PS - PERIOD_PS // 2, unit="ps")
+        await RisingEdge(dut.clk)
