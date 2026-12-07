@@ -18,7 +18,7 @@ import wave
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 from analog_model import (
     AdcAmsBridge,
@@ -253,13 +253,15 @@ async def test_reset_and_standby_power_gating(dut):
     adc.set_codes([10, 2, 10, 0])
     adc.start()
     try:
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 1
         await ClockCycles(dut.clk, 3 * SAMPLE_CLKS + SAMPLE_CLKS // 2)
         assert any(c != 0 for c in dac.codes()), f"Expected active DAC output, got {dac.codes()}"
 
         # Deselecting project (ena=0) combinationally clamps both DACs, all 4 ADCs, and uo_out.
+        await FallingEdge(dut.clk)
         dut.ena.value = 0
-        await Timer(10, unit="ns")
+        await Timer(100, unit="ns")
         assert int(dut.uo_out.value) == 0x00
         assert adc.ladder_codes() == [0] * 4
         assert dac.codes() == [0, 0] and dac.voltages() == [0.0, 0.0]
@@ -333,17 +335,20 @@ async def test_end_to_end_mixed_signal(dut):
                 )
         return worst_tran, worst_ideal
 
-    async def _run_frame(mid_cv: list[int] | None = None):
+    async def _run_frame(mid_cv: list[int] | None = None, ui_val: int | None = None):
         uo_mid = 0
         dac_mid: list[int] = []
         ua_mid: list[int] = []
         v_spice_mid: list[float] | None = None
         for cyc in range(SAMPLE_CLKS):
-            # Mid-tick CV update before tick 0's posedge: verifies registered State.pcm holds the
-            # in-flight frame glitch-free while the new sweep starts at step 0.
-            if mid_cv is not None and cyc == 0:
-                await Timer(PERIOD_PS // 2, unit="ps")
-                _drive_cv(mid_cv)
+            # Mid-tick CV / ui_in update on FallingEdge before tick 0's posedge: satisfies SDF
+            # setup/hold checks and verifies State.pcm holds the in-flight frame glitch-free.
+            if cyc == 0 and (mid_cv is not None or ui_val is not None):
+                await FallingEdge(dut.clk)
+                if ui_val is not None:
+                    dut.ui_in.value = ui_val
+                if mid_cv is not None:
+                    _drive_cv(mid_cv)
             await RisingEdge(dut.clk)
             if cyc == SAMPLE_CLKS // 2:
                 assert dut.uo_out.value.is_resolvable
@@ -363,6 +368,7 @@ async def test_end_to_end_mixed_signal(dut):
         adc_py.start()
 
     try:
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 1
 
         # Frame 0: reset pcm = 0; Sweep 1 (ticks 0..15) latches CV1=(5,1,3,0) on tick 16 (1-tick cmp_q pipeline).
@@ -376,17 +382,18 @@ async def test_end_to_end_mixed_signal(dut):
         max_tran_vs_lut_lsb = 0.0
         for frame_idx in range(17):
             mid_cv: list[int] | None = None
+            ui_val: int | None = None
             if frame_idx == 4:
                 mid_cv = [0, 0, 0, 0]
                 dac0_sel, dac1_sel = 0, 4  # the42melody on DAC0, sierpinskiharmony on DAC1
-                dut.ui_in.value = pack_ui(dac0_sel, dac1_sel)
+                ui_val = pack_ui(dac0_sel, dac1_sel)
             elif frame_idx == 8:
                 mid_cv = [15, 15, 15, 15]
             elif frame_idx == 13:
                 dac0_sel, dac1_sel = 2, 1  # untitleddroid (255) on DAC0, fractaltrees on DAC1
-                dut.ui_in.value = pack_ui(dac0_sel, dac1_sel)
+                ui_val = pack_ui(dac0_sel, dac1_sel)
 
-            uo_mid, dac_mid, ua_mid, v_spice_mid = await _run_frame(mid_cv=mid_cv)
+            uo_mid, dac_mid, ua_mid, v_spice_mid = await _run_frame(mid_cv=mid_cv, ui_val=ui_val)
             if frame_idx == 0:
                 exp_sample = [0] * len(FORMULAS)
             else:
@@ -418,6 +425,7 @@ async def test_end_to_end_mixed_signal(dut):
         active_codes = dac.codes()
         active_uo = int(dut.uo_out.value)
         assert any(c > 0 for c in active_codes), f"Expected non-zero DAC codes: {active_codes}"
+        await FallingEdge(dut.clk)
         dut.ena.value = 0
         await Timer(25, unit="us")
         assert int(dut.uo_out.value) == 0x00
@@ -431,7 +439,7 @@ async def test_end_to_end_mixed_signal(dut):
             assert max_standby_mv < 1.0, f"Standby V_spice={standby_v} exceeds 1 mV"
 
         dut.ena.value = 1
-        await Timer(25, unit="us")  # 50 us total into Frame 17 (still same audio frame)
+        await Timer(25, unit="us")  # still inside Frame 17 before tick 71 updates State.pcm
         assert int(dut.uo_out.value) == active_uo
         assert dac.codes() == active_codes, (
             f"ena=1 recovery DAC codes mismatch: got {dac.codes()}, expected {active_codes}"
@@ -451,6 +459,7 @@ async def test_end_to_end_mixed_signal(dut):
 
         # Mid-stream rst_n=0 clamps all ladders to <1 mV and restarts cleanly at Frame 0 / t=0.
         _drive_cv([5, 1, 3, 0])
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 0
         await ClockCycles(
             dut.clk, 2
@@ -465,6 +474,7 @@ async def test_end_to_end_mixed_signal(dut):
             max_reset_mv = max(abs(v) for v in reset_v) * 1e3
             assert max_reset_mv < 1.0, f"Mid-stream rst_n=0 V_spice={reset_v} exceeds 1 mV"
 
+        await FallingEdge(dut.clk)
         dut.rst_n.value = 1
         for restart_idx in range(4):
             uo_mid, dac_mid, ua_mid, v_spice_mid = await _run_frame()

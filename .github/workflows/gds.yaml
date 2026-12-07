@@ -88,7 +88,7 @@ jobs:
           uv run python src/dac.py --check-spef gen/final/spef --channels 2 --out-nets ua[4],ua[5]
           uv run python src/adc.py --check-spef gen/final/spef
 
-      - name: Upload passive ADC/DAC SPICE, Magic PEX & post-PnR SPEF for GL AMS co-sim
+      - name: Upload passive ADC/DAC SPICE, Magic PEX, post-PnR SPEF & worst-corner SDF for GL sim
         uses: actions/upload-artifact@v7
         with:
           name: dac-spice
@@ -98,6 +98,8 @@ jobs:
             gen/adc/r2r_ladder_4bit_sum.spice
             gen/adc/r2r_ladder_4bit_sum.pex.spice
             gen/final/spef/**/*.spef
+            gen/final/sdf/max_ss_125C_3v00/*.sdf
+            gen/final/sdf/min_ff_n40C_3v60/*.sdf
 
       - name: Publish TTGF26c custom GDS artifact
         uses: TinyTapeout/tt-gds-action/custom_gds@ttgf26c
@@ -158,7 +160,7 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Run GL tests (4-state Icarus + Verilator + ngspice AMS)
+      - name: Run GL tests (4-state Icarus + max_ss/min_ff SDF + Verilator + ngspice AMS)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           AMS_NGSPICE: "1"
@@ -168,6 +170,20 @@ jobs:
           rm -f tb.vcd tb.fst results.xml
           make clean
           GATES=yes SIM=icarus COCOTB_TEST_FILTER="'test_reset_and_standby_power_gating|test_end_to_end_mixed_signal|test_mode5_preset_adc_bypass|test_mode6_dac_characterization|test_mode7_adc_and_loopback_characterization'" make
+          python -m cocotb_tools.check_results results.xml
+          rm -f tb.vcd tb.fst results.xml
+          AMS_NGSPICE=0 GATES=yes SIM=icarus \
+            SDF_FILE="$PWD/../gen/final/sdf/max_ss_125C_3v00/tt_um_proppy_megabytebeat__max_ss_125C_3v00.sdf" \
+            SDF_TIMING=max \
+            COCOTB_TEST_FILTER="'test_reset_and_standby_power_gating|test_end_to_end_mixed_signal'" \
+            make
+          python -m cocotb_tools.check_results results.xml
+          rm -f tb.vcd tb.fst results.xml
+          AMS_NGSPICE=0 GATES=yes SIM=icarus \
+            SDF_FILE="$PWD/../gen/final/sdf/min_ff_n40C_3v60/tt_um_proppy_megabytebeat__min_ff_n40C_3v60.sdf" \
+            SDF_TIMING=min \
+            COCOTB_TEST_FILTER="'test_reset_and_standby_power_gating|test_end_to_end_mixed_signal'" \
+            make
           python -m cocotb_tools.check_results results.xml
           rm -f tb.vcd tb.fst results.xml
           make clean
