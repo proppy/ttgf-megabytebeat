@@ -48,6 +48,14 @@ jobs:
           uv run python src/dac.py
           uv run python src/adc.py
 
+      - name: Verify 8-bit DAC & 4-bit ADC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run pytest test/test_monte_carlo.py -v
+          uv run python src/dac.py --mc 50
+          uv run python src/adc.py --mc 50
+
       - name: Generate SystemVerilog for megabytebeat
         uses: ./.github/actions/xls-action
         with:
@@ -67,33 +75,18 @@ jobs:
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat
 
-      - name: Generate SystemVerilog for clk_div
-        uses: ./.github/actions/xls-action
-        with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
-          dslx-path: src/clk_div.x
-          dslx-top: ClkDiv250
-          ir-path: src/clk_div.ir
-          opt-ir-path: src/clk_div.opt.ir
-          verilog-path: src/clk_div.sv
-          verilog-module-name: clk_div
-          verilog-reset-signal-name: reset
-          use-system-verilog: true
-          clock-period-ps: 125000
-          delay-model: gf180mcu_3v3
-          area-model: gf180mcu_3v3
-          artifact-name: xls-generated-clk-div
-
-      - name: Run DSLX unit tests (adc_ramp.x, dac.x, bytebeat.x, megabytebeat.x)
+      - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x)
         run: |
           XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
-          for f in src/adc_ramp.x src/dac.x src/bytebeat.x src/megabytebeat.x; do
+          for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x; do
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
 
       - name: Run input_sync unit tests (cocotb + pytest)
         run: uv run pytest test/test_input_sync.py -v
+
+      - name: Run LEF antenna unit tests (pytest)
+        run: uv run pytest test/test_lef_antenna.py -v
 
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
