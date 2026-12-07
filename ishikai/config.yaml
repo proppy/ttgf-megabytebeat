@@ -104,6 +104,7 @@ EXTRA_EXCLUDED_CELLS:
   - gf180mcu_fd_sc_mcu7t5v0__dlyd_1
   - gf180mcu_fd_sc_mcu7t5v0__dlyd_2
   - gf180mcu_fd_sc_mcu7t5v0__dlyd_4
+  - gf180mcu_fd_sc_mcu7t5v0__clkbuf_3
 
 # Placement / routing tuning
 # Repair design slew/cap against slow corner with realistic OpenRCX wire cap (0.22 fF/um)
