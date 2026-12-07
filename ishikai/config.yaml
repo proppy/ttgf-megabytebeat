@@ -83,11 +83,13 @@ PDN_VPITCH: 60
 PDN_HPITCH: 60
 PDN_ENABLE_PINS: True
 
-# Protect analog nets/drivers/comparators, ICG, and padring tie outputs from OpenROAD Resizer
+# Protect analog nets/drivers/comparators and padring tie outputs from OpenROAD Resizer
+# (u_icg is preserved by Yosys (* keep *), skipped by OpenROAD Resizer as a clock gate/clock net,
+#  and intentionally omitted from RSZ_DONT_TOUCH_RX so OpenROAD can repair clk_en -> u_icg/E)
 IGNORE_DISCONNECTED_MODULES:
   - r2r_ladder_8bit
   - r2r_ladder_4bit_sum
-RSZ_DONT_TOUCH_RX: ".*(u_tiel|u_tieh|u_bufh|u_bufl|u_icg|u_term|u_buf|u_inv|u_cmp|u_r2r|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|^ua\\[).*"
+RSZ_DONT_TOUCH_RX: ".*(u_tiel|u_tieh|u_bufh|u_bufl|u_term|u_buf|u_inv|u_cmp|u_r2r|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|^ua\\[).*"
 DESIGN_REPAIR_BUFFER_OUTPUT_PORTS: False
 EXTRA_EXCLUDED_CELLS:
   - gf180mcu_fd_sc_mcu7t5v0__dlya_1
@@ -102,13 +104,17 @@ EXTRA_EXCLUDED_CELLS:
   - gf180mcu_fd_sc_mcu7t5v0__dlyd_1
   - gf180mcu_fd_sc_mcu7t5v0__dlyd_2
   - gf180mcu_fd_sc_mcu7t5v0__dlyd_4
+  - gf180mcu_fd_sc_mcu7t5v0__clkbuf_3
 
 # Placement / routing tuning
 # Repair design slew/cap against slow corner with realistic OpenRCX wire cap (0.22 fF/um)
 # Units match GF180MCU Liberty: Ohm/um and pF/um (fixed in open-pdks#582 / PDK 2fdf40d5)
 DEFAULT_CORNER: nom_ss_125C_4v50
 DESIGN_REPAIR_MAX_SLEW_PCT: 40
+RUN_POST_GRT_DESIGN_REPAIR: True
 GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 20
+GRT_DESIGN_REPAIR_MAX_CAP_PCT: 20
+CTS_DISTANCE_BETWEEN_BUFFERS: 80
 LAYERS_RC:
   "*":
     Metal2: {res: 0.225636, cap: 0.00022}

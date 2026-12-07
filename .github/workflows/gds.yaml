@@ -87,8 +87,16 @@ jobs:
             gen/tt_config.json
           uv run python src/dac.py --check-spef gen/final/spef --channels 2 --out-nets ua[4],ua[5]
           uv run python src/adc.py --check-spef gen/final/spef
+          uv run python -c '
+          import json
+          m = json.load(open("gen/final/metrics.json"))
+          for p in ("design__max_slew_violation__count", "design__max_cap_violation__count"):
+              vals = {k: v for k, v in m.items() if (k == p or k.startswith(p + "__corner:")) and v is not None}
+              assert vals and max(vals.values()) == 0, f"{p} non-zero: {vals}"
+              print(f"{p}: 0 across {len(vals)} entries")
+          '
 
-      - name: Upload passive ADC/DAC SPICE, Magic PEX, post-PnR SPEF & worst-corner SDF for GL sim
+      - name: Upload passive ADC/DAC SPICE, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS co-sim & SDF sim
         uses: actions/upload-artifact@v7
         with:
           name: dac-spice

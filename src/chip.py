@@ -33,6 +33,8 @@ TAP_W = 1.12  # gf180mcu_fd_sc_mcu7t5v0__filltie (2 sites)
 TAP_PITCH = 39.20  # 70 sites
 CLKBUF20_W = 34.72  # gf180mcu_fd_sc_mcu7t5v0__clkbuf_20 (62 sites)
 AOI21_1_W = 4.48  # gf180mcu_fd_sc_mcu7t5v0__aoi21_1 (8 sites)
+INV_4_W = 5.60  # gf180mcu_fd_sc_mcu7t5v0__inv_4 (10 sites, max resize headroom for u_post)
+ADC_CMP_PAIR_W = round(AOI21_1_W + INV_4_W, 2)  # 10.08 um (18 sites)
 
 ADC_CELL_NAME = "r2r_ladder_4bit_sum"
 ADC_MACRO_W = 28.00
@@ -266,6 +268,107 @@ def _plan_dac_driver_placements(
         for pin_suffix, _ in pin_specs:
             inst, x, row_y, orient = placed[(ch, pin_suffix)]
             ordered[inst] = {"location": [x, row_y], "orientation": orient}
+    return ordered
+
+
+def _plan_adc_cmp_post_placements(
+    adc_paths: list[str],
+    adc_coords: list[tuple[float, float]],
+    rows: list[tuple[float, bool, float]],
+    core_x0: float,
+    core_x1: float,
+    macro_obstacles: list[tuple[float, float, float, float]] | None = None,
+    reserved_placements: list[tuple[float, float, float]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Pin each ADC's `(u_cmp, u_post)` pair side-by-side in a tapcell-free bay near `vsum`."""
+    obstacles = macro_obstacles or []
+    reserved = reserved_placements or []
+
+    row_info: list[tuple[float, bool]] = []
+    row_blocked: dict[float, list[tuple[float, float]]] = {}
+    for row_y, is_fs, tap0 in rows:
+        ry = round(row_y, 2)
+        if ry in row_blocked:
+            continue
+        row_info.append((ry, is_fs))
+        blocked: list[tuple[float, float]] = []
+        tx = tap0
+        while tx + TAP_W <= core_x1 + 1e-6:
+            if tx >= core_x0 - 1e-6:
+                blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
+            tx = round(tx + TAP_PITCH, 2)
+        for ox0, oy0, ox1, oy1 in obstacles:
+            if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
+                blocked.append(
+                    (
+                        max(core_x0, _snap_down(ox0 - ENDCAP_W, SITE_W)),
+                        min(core_x1, _snap_up(ox1 + ENDCAP_W, SITE_W)),
+                    )
+                )
+        for r_y, rx0, rx1 in reserved:
+            if abs(r_y - ry) <= 1e-6:
+                blocked.append(
+                    (
+                        max(core_x0, _snap_down(rx0, SITE_W)),
+                        min(core_x1, _snap_up(rx1, SITE_W)),
+                    )
+                )
+        row_blocked[ry] = blocked
+
+    def _free_bays(ry: float) -> list[tuple[float, float]]:
+        intervals = sorted(row_blocked[ry])
+        merged: list[tuple[float, float]] = []
+        for a, b in intervals:
+            if a >= b:
+                continue
+            if merged and a <= merged[-1][1] + 1e-6:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        bays: list[tuple[float, float]] = []
+        cursor = core_x0
+        for a, b in merged:
+            bx0, bx1 = round(cursor, 2), round(min(a, core_x1), 2)
+            if bx1 - bx0 >= ADC_CMP_PAIR_W - 1e-6:
+                bays.append((bx0, bx1))
+            cursor = max(cursor, b)
+        if core_x1 - cursor >= ADC_CMP_PAIR_W - 1e-6:
+            bays.append((round(cursor, 2), round(core_x1, 2)))
+        return bays
+
+    ordered: dict[str, dict[str, Any]] = {}
+    for adc_path, (mx, my) in zip(adc_paths, adc_coords, strict=True):
+        prefix = adc_path.removesuffix(".u_r2r")
+        px = mx + ADC_OUT_PIN_X
+        py = my + ADC_OUT_PIN_Y
+        min_ry = my + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO
+        best: tuple[float, float, float, float, float, bool] | None = None
+        for ry, is_fs in row_info:
+            if ry <= min_ry - 1e-6:
+                continue
+            for bx0, bx1 in _free_bays(ry):
+                x_min = _snap_up(bx0, SITE_W)
+                x_max = _snap_down(bx1 - ADC_CMP_PAIR_W, SITE_W)
+                if x_min > x_max + 1e-6:
+                    continue
+                x_ideal = _snap_nearest(px - 0.5 * AOI21_1_W, SITE_W)
+                x = round(min(max(x_ideal, x_min), x_max), 2)
+                if x < bx0 - 1e-6 or round(x + ADC_CMP_PAIR_W, 2) > bx1 + 1e-6:
+                    continue
+                dx = abs((x + 0.5 * AOI21_1_W) - px)
+                dy = abs((ry + 0.5 * ROW_H) - py)
+                cand = (round(dx + dy, 4), round(dy, 4), round(dx, 4), ry, x, is_fs)
+                if best is None or cand < best:
+                    best = cand
+        assert best is not None, f"No tapcell-free bay for {prefix}.u_cmp/{prefix}.u_post"
+        _, _, _, ry, x, is_fs = best
+        row_blocked[ry].append((x, round(x + ADC_CMP_PAIR_W, 2)))
+        orient = "FS" if is_fs else "N"
+        ordered[f"{prefix}.u_cmp"] = {"location": [x, ry], "orientation": orient}
+        ordered[f"{prefix}.u_post"] = {
+            "location": [round(x + AOI21_1_W, 2), ry],
+            "orientation": orient,
+        }
     return ordered
 
 
@@ -530,33 +633,34 @@ def plan_tinytapeout_placements(
     )
     adc_specs = [spec for spec in specs if spec.cell == ADC_CELL_NAME]
     if adc_specs:
-        first_cmp_y = _snap_up(macro_y + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-        cmp_rows: list[tuple[float, bool, float]] = []
-        for r in range(2):
-            ry = round(first_cmp_y + r * ROW_H, 2)
+        # Normal rows above the ADC macro-boundary row (y = 27.44) and below DAC driver rows
+        first_adc_y = _snap_up(macro_y + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
+        adc_rows: list[tuple[float, bool, float]] = []
+        ry = first_adc_y
+        while ry < first_drv_y - 1e-6:
             row_idx = int(round((ry - tmpl["row_y0"]) / ROW_H))
             is_fs = (row_idx % 2 == 1) ^ tmpl["row0_is_fs"]
             tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
-            cmp_rows.append((ry, is_fs, tap0))
-        drv_obstacles = [
+            adc_rows.append((ry, is_fs, tap0))
+            ry = round(ry + ROW_H, 2)
+        reserved_drv = [
             (
-                info["location"][0],
-                info["location"][1],
-                round(info["location"][0] + CLKBUF20_W, 2),
-                round(info["location"][1] + ROW_H, 2),
+                float(info["location"][1]),
+                float(info["location"][0]),
+                round(float(info["location"][0]) + CLKBUF20_W, 2),
             )
             for info in drv_placements.values()
         ]
-        drv_placements.update(
-            _plan_adc_cmp_placements(
-                [spec.path for spec in adc_specs],
-                [coords_by_path[spec.path] for spec in adc_specs],
-                rows=cmp_rows,
-                core_x0=core_x0,
-                core_x1=core_x1,
-                macro_obstacles=[*obstacles, *drv_obstacles],
-            )
+        adc_placements = _plan_adc_cmp_post_placements(
+            [spec.path for spec in adc_specs],
+            [coords_by_path[spec.path] for spec in adc_specs],
+            rows=adc_rows,
+            core_x0=core_x0,
+            core_x1=core_x1,
+            macro_obstacles=obstacles,
+            reserved_placements=reserved_drv,
         )
+        drv_placements.update(adc_placements)
     return macros_by_cell, drv_placements
 
 
@@ -773,7 +877,9 @@ def generate_config(
     cfg["IGNORE_DISCONNECTED_MODULES"] = [
         cell for cell in (DAC_CELL_NAME, ADC_CELL_NAME) if cell in macros_by_cell
     ]
-    cfg["EXTRA_EXCLUDED_CELLS"] = list(DLY_EXCLUDED_CELLS)
+    cfg["EXTRA_EXCLUDED_CELLS"] = list(
+        dict.fromkeys([*(cfg.get("EXTRA_EXCLUDED_CELLS") or []), *DLY_EXCLUDED_CELLS])
+    )
     macros_cfg = cfg.setdefault("MACROS", {})
     for cell_name, insts in macros_by_cell.items():
         macros_cfg.setdefault(cell_name, {})["instances"] = insts
@@ -788,10 +894,15 @@ def generate_config(
         )
 
     counts = ", ".join(f"{len(insts)}x {cell}" for cell, insts in macros_by_cell.items())
-    print(
-        f"[chip] Generated {target} config -> {out_path} "
-        f"({counts}, {len(drv_placements)}x clkbuf_20 drivers)"
-    )
+    n_adc_cmp = sum(1 for k in drv_placements if k.endswith(".u_cmp"))
+    n_adc_post = sum(1 for k in drv_placements if k.endswith(".u_post"))
+    n_dac_drv = len(drv_placements) - n_adc_cmp - n_adc_post
+    placement_summary = f"{n_dac_drv}x clkbuf_20 drivers"
+    if n_adc_cmp and n_adc_post == n_adc_cmp:
+        placement_summary += f", {n_adc_cmp}x ADC u_cmp/u_post pairs"
+    elif n_adc_cmp:
+        placement_summary += f", {n_adc_cmp}x ADC u_cmp"
+    print(f"[chip] Generated {target} config -> {out_path} ({counts}, {placement_summary})")
     for cell_name, insts in macros_by_cell.items():
         for name, info in insts.items():
             print(

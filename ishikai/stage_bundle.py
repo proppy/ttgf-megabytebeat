@@ -213,6 +213,15 @@ def validate_bundle(bundle_dir: Path) -> dict:
         if val is None or val < 0:
             failures.append(f"{key}={val} (expected >= 0)")
 
+    for prefix in ("design__max_slew_violation__count", "design__max_cap_violation__count"):
+        vals = [
+            val
+            for key, val in metrics.items()
+            if (key == prefix or key.startswith(f"{prefix}__corner:")) and val is not None
+        ]
+        if not vals or max(vals) != 0:
+            failures.append(f"{prefix}={max(vals) if vals else None} (expected 0)")
+
     if failures:
         raise RuntimeError("Signoff metric gate failed: " + "; ".join(failures))
 
