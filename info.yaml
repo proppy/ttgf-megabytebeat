@@ -3,9 +3,9 @@ project:
   title:        "megabytebeat"
   author:       "proppy"
   discord:      "proppy"
-  description:  "Mixed-signal bytebeat synth: 4x 4-bit ramp ADCs, grain-step & t_reset transport, 5-track XLS core, 2x 8-bit poly R-2R DACs, and 5x PWM."
+  description:  "Mixed-signal bytebeat synth (32 kHz single-cycle): 4x 4-bit ramp ADCs, transport, 5-track XLS core, 2x 8-bit poly R-2R DACs, 5x 1-bit MSBs."
   language:     "xls"
-  clock_hz:     8000000  # 8.000 MHz (= 250 * 32 kHz core tick = 1000 * 8 kHz audio; 31.25 kHz PWM)
+  clock_hz:     32000  # 32.000 kHz (= 16 * 2 kHz ADC sweep = 4 * 8000 Hz audio; zero multicycle SDC)
   tiles: "2x2"
   analog_pins: 6
   uses_vapwr: false
@@ -13,8 +13,6 @@ project:
   source_files:
     - "tt_um_proppy_megabytebeat.v"
     - "input_sync.v"
-    - "pwm_audio.v"
-    - "clk_div.sv"
     - "megabytebeat.sv"
     - "sc_adc_ramp_1ch_4b.v"
     - "sc_r2r_dac_8bit.v"
@@ -31,14 +29,14 @@ pinout:
   ui[7]: "step_mode (0=free-run, 1=external step / in-place freeze)"
 
   # Outputs
-  uo[0]: "the42melody PWM audio"
-  uo[1]: "fractaltrees PWM audio"
-  uo[2]: "untitleddroid PWM audio"
-  uo[3]: "atunetoshare PWM audio"
+  uo[0]: "the42melody 1-bit MSB audio"
+  uo[1]: "fractaltrees 1-bit MSB audio"
+  uo[2]: "untitleddroid 1-bit MSB audio"
+  uo[3]: "atunetoshare 1-bit MSB audio"
   uo[4]: ""
   uo[5]: ""
   uo[6]: ""
-  uo[7]: "sierpinskiharmony PWM audio"
+  uo[7]: "sierpinskiharmony 1-bit MSB audio"
 
   # Bidirectional pins (inputs; uio_oe = 0x00)
   uio[0]: "t_reset (active-HIGH soft reset of t = 0)"
