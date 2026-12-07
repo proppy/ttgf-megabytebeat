@@ -176,8 +176,7 @@ impl MegaBytebeat {
             params_reg[12+:u4],
         ];
         let preset_track = if sel1 < (N_TRACKS as TrackSel) { sel1 } else { TrackSel:0 };
-        let adc_ch0 = sel1[0+:u2];
-        let adc_same = sel1[2+:u1] == u1:1;
+        let adc_bank = sel1[0+:u1];
 
         let dac_codes = for (i, acc): (u32, u8[N_DAC]) in u32:0..N_DAC {
             let code = match mode {
@@ -185,11 +184,8 @@ impl MegaBytebeat {
                 u3:5 => pcm[preset_track],
                 // Mode 6: uio_in drives both DAC0 & DAC1 directly.
                 u3:6 => dac_ext,
-                // Mode 7: ADC->DAC loopback.
-                u3:7 => {
-                    let adc_ch = if (i == u32:0) || adc_same { adc_ch0 } else { adc_ch0 + u2:1 };
-                    adc_nibbles[adc_ch] ++ u4:0
-                },
+                // Mode 7: ADC->DAC loopback (ui[5]=0 -> adc[0,1]; ui[5]=1 -> adc[2,3]).
+                u3:7 => adc_nibbles[adc_bank ++ (i as u1)] ++ u4:0,
                 // Modes 0..4: normal playback (or 5-DAC ISHI-KAI when DAC_SEL=false).
                 _ => {
                     let fallback = (i % N_TRACKS) as TrackSel;
@@ -836,13 +832,13 @@ impl MegaBytebeatMode7AdcLoopbackTest {
     }
 
     fn next(self) {
-        // Run 17 ticks so the 16-step ramp + 1-tick cmp_q pipeline latches [15, 0, 12, 3] -> 0x3c0f.
+        // Run 17 ticks so the 16-step ramp + 1-tick cmp_q pipeline latches [15, 0, 12, 9] -> 0x9c0f.
         let tok = for (_, tok): (u32, token) in u32:0..u32:17 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, false);
             let tok = send(tok, self.t_rst_s, false);
-            let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
+            let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
             let tok = send(tok, self.dac_sel_s, u3[2]:[7, 0]);
             let tok = send(tok, self.dac_ext_s, u8:0);
             let (tok, _) = recv(tok, self.pcm_r);
@@ -852,13 +848,13 @@ impl MegaBytebeatMode7AdcLoopbackTest {
             tok
         }(join());
 
-        // Mode 7 (ADC + ADC->DAC loopback): params_reg holds 0x3c0f ({d=3, c=12, b=0, a=15}).
-        // sel1 = 0 (ch0=0 -> a=15 MSB=1, ch1=1 -> b=0 MSB=0): uo=0x0f, uio=0x3c, dacs=[1, 0].
+        // Mode 7 (ADC + ADC->DAC loopback): params_reg holds 0x9c0f ({d=9, c=12, b=0, a=15}).
+        // sel1[0] = 0 -> DAC0=a(15, MSB=1), DAC1=b(0, MSB=0); uo=0x0f, uio=0x9c.
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
+        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[7, 0]);
         let tok = send(tok, self.dac_ext_s, u8:0);
         let (tok, _) = recv(tok, self.pcm_r);
@@ -866,22 +862,22 @@ impl MegaBytebeatMode7AdcLoopbackTest {
         let (tok, uo_adc) = recv(tok, self.uo_r);
         let (tok, uio_adc) = recv(tok, self.uio_r);
         assert_eq(uo_adc, u8:0x0f);
-        assert_eq(uio_adc, u8:0x3c);
+        assert_eq(uio_adc, u8:0x9c);
         assert_eq(dac_lb01, u1[2]:[1, 0]);
 
-        // Mode 7 with sel1 = 6 (same=1, ch0=2 -> c=12 MSB=1 on both DACs).
+        // Mode 7 with sel1[0] = 1 -> DAC0=c(12, MSB=1), DAC1=d(9, MSB=1).
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 3]);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[7, 6]);
+        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[7, 1]);
         let tok = send(tok, self.dac_ext_s, u8:0);
         let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, dac_same) = recv(tok, self.dac_r);
+        let (tok, dac_lb23) = recv(tok, self.dac_r);
         let (tok, _) = recv(tok, self.uo_r);
         let (tok, _) = recv(tok, self.uio_r);
-        assert_eq(dac_same, u1[2]:[1, 1]);
+        assert_eq(dac_lb23, u1[2]:[1, 1]);
 
         send(tok, self.terminator, true);
     }

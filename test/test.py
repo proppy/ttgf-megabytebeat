@@ -1131,18 +1131,13 @@ async def test_mode7_adc_and_loopback_characterization(dut):
         assert int(dut.uio_oe.value) == 0xFF
         assert int(dut.uo_out.value) == 0x15  # {b=1, a=5}
         assert int(dut.uio_out.value) == 0x3C  # {d=3, c=12}
-        # dac1_sel=0 -> ch0=0 (a=5), ch1=1 (b=1)
+        # ui[5]=0 (dac1_sel=0) -> DAC0=a(5), DAC1=b(1)
         assert dac.codes() == [5 << 4, 1 << 4]
 
-        # dac1_sel=2 -> ch0=2 (c=12), ch1=3 (d=3)
-        dut.ui_in.value = pack_ui(7, 2)
+        # ui[5]=1 (dac1_sel=1) -> DAC0=c(12), DAC1=d(3)
+        dut.ui_in.value = pack_ui(7, 1)
         await Timer(100, unit="ns")
         assert dac.codes() == [12 << 4, 3 << 4]
-
-        # dac1_sel=6 (same=1, ch0=2) -> both DACs mirror c=12
-        dut.ui_in.value = pack_ui(7, 6)
-        await Timer(100, unit="ns")
-        assert dac.codes() == [12 << 4, 12 << 4]
 
         # Standby (ena=0) returns uio_oe to Hi-Z and clamps outputs + ladders to 0.
         dut.ena.value = 0
