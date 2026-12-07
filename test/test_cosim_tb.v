@@ -68,7 +68,9 @@ module test_cosim_tb (
     assign dac_d_3  = u_dut.analog_en ? u_dut.pcm_bus[31:24] : 8'h00;
     assign dac_d_4  = u_dut.analog_en ? u_dut.pcm_bus[39:32] : 8'h00;
 
-    // Passive debug monitor observing `adc_step` + `cmp_0..3` on `u_dut.gclk` for pytest assertions.
+    // Passive debug monitor mirroring 1-tick pipelined `AdcState` (`cmp_q` + `primed`) on `u_dut.gclk`.
+    reg [3:0]  adc_cmp_q   = 4'd0;
+    reg        adc_primed  = 1'b0;
     reg [3:0]  adc_done    = 4'd0;
     reg [3:0]  adc_v0      = 4'ha;
     reg [3:0]  adc_v1      = 4'h2;
@@ -77,18 +79,21 @@ module test_cosim_tb (
     reg [15:0] held_params = 16'h0a2a;
     reg        tick_r      = 1'b0;
 
-    wire [3:0] cmp_vec = {cmp_3, cmp_2, cmp_1, cmp_0};
-    wire       is_zero = (adc_step == 4'd0);
-    wire       is_last = (adc_step == 4'd15);
-    wire [3:0] d_prev  = is_zero ? 4'd0 : adc_done;
-    wire [3:0] trig    = ~d_prev & (~cmp_vec | {4{is_last}});
-    wire [3:0] nv0     = trig[0] ? adc_step : adc_v0;
-    wire [3:0] nv1     = trig[1] ? adc_step : adc_v1;
-    wire [3:0] nv2     = trig[2] ? adc_step : adc_v2;
-    wire [3:0] nv3     = trig[3] ? adc_step : adc_v3;
+    wire [3:0] cmp_vec   = {cmp_3, cmp_2, cmp_1, cmp_0};
+    wire [3:0] eval_step = adc_step - 4'd1;
+    wire       is_zero   = (eval_step == 4'd0);
+    wire       is_last   = adc_primed && (eval_step == 4'd15);
+    wire [3:0] d_prev    = is_zero ? 4'd0 : adc_done;
+    wire [3:0] trig      = ~d_prev & (~adc_cmp_q | {4{is_last}});
+    wire [3:0] nv0       = trig[0] ? eval_step : adc_v0;
+    wire [3:0] nv1       = trig[1] ? eval_step : adc_v1;
+    wire [3:0] nv2       = trig[2] ? eval_step : adc_v2;
+    wire [3:0] nv3       = trig[3] ? eval_step : adc_v3;
 
     always @(posedge u_dut.gclk) begin
         if (u_dut.rst) begin
+            adc_cmp_q   <= 4'd0;
+            adc_primed  <= 1'b0;
             adc_done    <= 4'd0;
             adc_v0      <= 4'ha;
             adc_v1      <= 4'h2;
@@ -97,12 +102,16 @@ module test_cosim_tb (
             held_params <= 16'h0a2a;
             tick_r      <= 1'b0;
         end else begin
-            adc_done <= d_prev | trig;
-            adc_v0   <= nv0;
-            adc_v1   <= nv1;
-            adc_v2   <= nv2;
-            adc_v3   <= nv3;
-            if (is_last) held_params <= {nv3, nv2, nv1, nv0};
+            adc_cmp_q  <= cmp_vec;
+            adc_primed <= 1'b1;
+            if (adc_primed) begin
+                adc_done <= d_prev | trig;
+                adc_v0   <= nv0;
+                adc_v1   <= nv1;
+                adc_v2   <= nv2;
+                adc_v3   <= nv3;
+                if (is_last) held_params <= {nv3, nv2, nv1, nv0};
+            end
             tick_r <= (adc_step[1:0] == 2'b11);
         end
     end
