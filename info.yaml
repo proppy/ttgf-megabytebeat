@@ -3,7 +3,7 @@ project:
   title:        "megabytebeat"
   author:       "proppy"
   discord:      "proppy"
-  description:  "Mixed-signal bytebeat synth (32 kHz single-cycle): 4x 4-bit ramp ADCs, transport, 5-track XLS core, 2x 8-bit poly R-2R DACs, 5x 1-bit MSBs."
+  description:  "Mixed-signal bytebeat synth (32 kHz single-cycle): 4x 4-bit ramp ADCs, transport, 5-track XLS core, 2x 8-bit poly R-2R DACs, 8-bit raw PCM + characterization modes."
   language:     "xls"
   clock_hz:     32000  # 32.000 kHz (= 16 * 2 kHz ADC sweep = 4 * 8000 Hz audio; zero multicycle SDC)
   tiles: "2x2"
@@ -19,34 +19,34 @@ project:
 
 pinout:
   # Inputs
-  ui[0]: "step_in (external grain-step trigger, +256 samples/edge when step_mode=1)"
-  ui[1]: "dac0_sel[0] (DAC0 track select bit 0)"
-  ui[2]: "dac0_sel[1] (DAC0 track select bit 1)"
-  ui[3]: "dac0_sel[2] (DAC0 track select bit 2)"
-  ui[4]: "dac1_sel[0] (DAC1 track select bit 0)"
-  ui[5]: "dac1_sel[1] (DAC1 track select bit 1)"
-  ui[6]: "dac1_sel[2] (DAC1 track select bit 2)"
-  ui[7]: "step_mode (0=free-run, 1=external step / in-place freeze)"
+  ui[0]: "step_in (grain-step trigger in 0..5; dac_quiet=1 in mode 7)"
+  ui[1]: "step_mode (0=free-run, 1=external step / in-place freeze)"
+  ui[2]: "dac0_sel[0] / mode bit 0 (0..4=track, 5=preset, 6=DAC char, 7=ADC+loopback)"
+  ui[3]: "dac0_sel[1] / mode bit 1"
+  ui[4]: "dac0_sel[2] / mode bit 2"
+  ui[5]: "dac1_sel[0] (DAC1 track / preset track / char channel select bit 0)"
+  ui[6]: "dac1_sel[1] (DAC1 track / preset track / char channel select bit 1)"
+  ui[7]: "dac1_sel[2] (DAC1 track / preset track / loopback same-ch bit)"
 
-  # Outputs
-  uo[0]: "the42melody 1-bit MSB audio"
-  uo[1]: "fractaltrees 1-bit MSB audio"
-  uo[2]: "untitleddroid 1-bit MSB audio"
-  uo[3]: "atunetoshare 1-bit MSB audio"
-  uo[4]: ""
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: "sierpinskiharmony 1-bit MSB audio"
+  # Outputs (raw 8-bit parallel PCM in 0..5, uio_in echo in 6, {adc[1],adc[0]} in 7)
+  uo[0]: "dac0_pcm[0] (0..5) / uio_in[0] echo (6) / adc_a[0] (7)"
+  uo[1]: "dac0_pcm[1] (0..5) / uio_in[1] echo (6) / adc_a[1] (7)"
+  uo[2]: "dac0_pcm[2] (0..5) / uio_in[2] echo (6) / adc_a[2] (7)"
+  uo[3]: "dac0_pcm[3] (0..5) / uio_in[3] echo (6) / adc_a[3] (7)"
+  uo[4]: "dac0_pcm[4] (0..5) / uio_in[4] echo (6) / adc_b[0] (7)"
+  uo[5]: "dac0_pcm[5] (0..5) / uio_in[5] echo (6) / adc_b[1] (7)"
+  uo[6]: "dac0_pcm[6] (0..5) / uio_in[6] echo (6) / adc_b[2] (7)"
+  uo[7]: "dac0_pcm[7] MSB / Audio PMOD (0..5) / uio_in[7] echo (6) / adc_b[3] (7)"
 
-  # Bidirectional pins (inputs; uio_oe = 0x00)
-  uio[0]: "t_reset (active-HIGH soft reset of t = 0)"
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  # Bidirectional pins (uio_oe = 0x00 in modes 0..6, 0xFF in mode 7)
+  uio[0]: "t_reset (0..5) / dac_ext[0] (6) / adc_c[0] out (7)"
+  uio[1]: "dac_ext[1] (6) / adc_c[1] out (7)"
+  uio[2]: "dac_ext[2] (6) / adc_c[2] out (7)"
+  uio[3]: "dac_ext[3] (6) / adc_c[3] out (7)"
+  uio[4]: "dac_ext[4] (6) / adc_d[0] out (7)"
+  uio[5]: "dac_ext[5] (6) / adc_d[1] out (7)"
+  uio[6]: "dac_ext[6] (6) / adc_d[2] out (7)"
+  uio[7]: "dac_ext[7] (6) / adc_d[3] out (7)"
 
   # Analog pins
   ua[0]: "adc_in[0] (param a analog CV, 0-3.3 V)"

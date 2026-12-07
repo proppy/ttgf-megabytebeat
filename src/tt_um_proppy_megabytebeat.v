@@ -8,17 +8,21 @@
 //     the fused XLS `megabytebeat` core 1:1:
 //       * 4x 4-bit resistive-summing ramp ADCs (`ua[3:0]`, instantiated inside XLS via #[extern_verilog])
 //       * 5-track 8-bit bytebeat synthesizer (advances every 4 clocks = 8000.000 Hz exact)
-//       * 2x 8-bit poly R-2R DACs (`ua[5:4]`, instantiated inside XLS via #[extern_verilog],
-//         selected by `ui_in[3:1]` and `ui_in[6:4]`)
-//   - 5x zero-FF 1-bit track MSB outputs on `uo_out[{7,3,2,1,0}]` (8.000 kHz, quiet-by-default)
+//       * 2x 8-bit poly R-2R DACs (`ua[5:4]`, instantiated inside XLS via #[extern_verilog])
+//   - Pinout (`ui_in[1:0]` transport, `ui_in[4:2]` dac0_sel / mode, `ui_in[7:5]` dac1_sel):
+//       * `ui_in[4:2] = 0..4`: Normal playback (`uo_out` = raw 8-bit PCM matching DAC0, `uio_oe = 8'h00`)
+//       * `ui_in[4:2] = 5`:    Preset playback (ADC bypass `0x0a2a`, track = `ui_in[7:5]`, `uio_oe = 8'h00`)
+//       * `ui_in[4:2] = 6`:    DAC char (`uio_in[7:0]` -> DAC0/DAC1 directly, `uo_out` = echo, `uio_oe = 8'h00`)
+//       * `ui_in[4:2] = 7`:    ADC + ADC->DAC loopback (`uo_out = {b,a}`, `uio_out = {d,c}`, `uio_oe = 8'hFF`,
+//                              `ui_in[0] = 1` clamps DACs quiet)
 //   - Combinational zero-standby power-gating (`rst || !ena`) clamps all 4 ADC ladders,
-//     both DAC ladders, and `uo_out` to 0 (0 V).
+//     both DAC ladders, `uo_out`, `uio_out`, and `uio_oe` to 0 (0 V / Hi-Z).
 module tt_um_proppy_megabytebeat (
-    input  wire [7:0] ui_in,    // [0]=step_in, [3:1]=dac0_sel, [6:4]=dac1_sel, [7]=step_mode
-    output wire [7:0] uo_out,   // [0..3,7]=5x 1-bit track MSBs, [6:4]=0
-    input  wire [7:0] uio_in,   // [0]=t_reset (active-HIGH soft reset of t), [7:1]=unused
-    output wire [7:0] uio_out,  // 0
-    output wire [7:0] uio_oe,   // 0 (all inputs)
+    input  wire [7:0] ui_in,    // [0]=step_in/dac_quiet, [1]=step_mode, [4:2]=dac0_sel/mode, [7:5]=dac1_sel
+    output wire [7:0] uo_out,   // [7:0]=raw 8-bit DAC0 PCM (0..5), uio_in echo (6), {adc[1],adc[0]} (7)
+    input  wire [7:0] uio_in,   // [0]=t_reset (0..5), [7:0]=direct 8-bit DAC code (6)
+    output wire [7:0] uio_out,  // [7:0]={adc[3],adc[2]} (7), 8'h00 (0..6)
+    output wire [7:0] uio_oe,   // 8'hFF in mode 7 (when active), 8'h00 otherwise
     /* verilator lint_off UNUSEDSIGNAL */
     /* verilator lint_off UNDRIVEN */
     inout  wire [7:0] ua,       // ua[3:0]=adc_in[3:0], ua[4]=dac0, ua[5]=dac1
@@ -31,10 +35,13 @@ module tt_um_proppy_megabytebeat (
     wire rst       = !rst_n;
     wire analog_en = rst_n && ena;
 
+    wire is_char_mode = (ui_in[4:2] == 3'd6) || (ui_in[4:2] == 3'd7);
+    wire is_adc_char  = (ui_in[4:2] == 3'd7);
+
     // 2-FF CDC synchronizers (`input_sync`, tick_en=1 at 32.000 kHz) for async Eurorack transport:
     //   - ui_in[0]  (step_in):   `sync_edge` emits a single-tick rising-edge pulse (`step_rising`)
     //                            without re-triggering if held HIGH
-    //   - ui_in[7]  (step_mode): static mode level (`sync_level`)
+    //   - ui_in[1]  (step_mode): static mode level (`sync_level`)
     //   - uio_in[0] (t_reset):   active-HIGH soft reset of `t` (`sync_level`)
     wire step_rising;
     wire step_mode_sync;
@@ -45,7 +52,7 @@ module tt_um_proppy_megabytebeat (
         .sync_level(), .sync_edge(step_rising), .sync_stretched()
     );
     input_sync #(.PULSE_STRETCH(0)) u_sync_mode (
-        .clk(clk), .rst(rst), .tick_en(1'b1), .async_in(ui_in[7]),
+        .clk(clk), .rst(rst), .tick_en(1'b1), .async_in(ui_in[1]),
         .sync_level(step_mode_sync), .sync_edge(), .sync_stretched()
     );
     input_sync #(.PULSE_STRETCH(0)) u_sync_trst (
@@ -53,9 +60,17 @@ module tt_um_proppy_megabytebeat (
         .sync_level(t_rst_sync), .sync_edge(), .sync_stretched()
     );
 
+    // Gate transport inputs off in characterization modes (6=DAC char uses uio_in[0] as DAC bit 0;
+    // 7=ADC char uses ui_in[0] as dac_quiet and drives uio_out[7:0]).
+    wire step_eff      = is_char_mode ? 1'b0 : step_rising;
+    wire step_mode_eff = is_char_mode ? 1'b0 : step_mode_sync;
+    wire t_rst_eff     = is_char_mode ? 1'b0 : t_rst_sync;
+
     // Fused XLS core running 1:1 at 32.000 kHz: 4x ramp ADC -> transport -> 5-track synth -> 2x R-2R DAC
     wire [15:0] adc_in_packed = {3'b0, ua[3], 3'b0, ua[2], 3'b0, ua[1], 3'b0, ua[0]};
     wire [39:0] pcm_bus;
+    wire [7:0]  uo_core;
+    wire [7:0]  uio_core;
 
     megabytebeat u_megabytebeat (
         .clk(clk),
@@ -63,44 +78,46 @@ module tt_um_proppy_megabytebeat (
         ._en_r(analog_en),
         ._en_r_vld(1'b1),
         ._en_r_rdy(),
-        ._step_r(step_rising),
+        ._step_r(step_eff),
         ._step_r_vld(1'b1),
         ._step_r_rdy(),
-        ._step_mode_r(step_mode_sync),
+        ._step_mode_r(step_mode_eff),
         ._step_mode_r_vld(1'b1),
         ._step_mode_r_rdy(),
-        ._t_rst_r(t_rst_sync),
+        ._t_rst_r(t_rst_eff),
         ._t_rst_r_vld(1'b1),
         ._t_rst_r_rdy(),
         ._adc_in_r(adc_in_packed),
         ._adc_in_r_vld(1'b1),
         ._adc_in_r_rdy(),
-        ._dac_sel_r(ui_in[6:1]),
+        ._dac_sel_r(ui_in[7:2]),
         ._dac_sel_r_vld(1'b1),
         ._dac_sel_r_rdy(),
+        ._dac_ext_r(uio_in),
+        ._dac_ext_r_vld(1'b1),
+        ._dac_ext_r_rdy(),
+        ._dac_quiet_r(ui_in[0]),
+        ._dac_quiet_r_vld(1'b1),
+        ._dac_quiet_r_rdy(),
         ._pcm_s(pcm_bus),
         ._pcm_s_vld(),
         ._pcm_s_rdy(1'b1),
         ._dac_s(ua[5:4]),
         ._dac_s_vld(),
-        ._dac_s_rdy(1'b1)
+        ._dac_s_rdy(1'b1),
+        ._uo_s(uo_core),
+        ._uo_s_vld(),
+        ._uo_s_rdy(1'b1),
+        ._uio_s(uio_core),
+        ._uio_s_vld(),
+        ._uio_s_rdy(1'b1)
     );
 
-    // 5x zero-FF 1-bit track MSB outputs on uo_out[{7,3,2,1,0}] (clamped to 0 on standby/reset)
-    assign uo_out[0]   = analog_en && pcm_bus[7];
-    assign uo_out[1]   = analog_en && pcm_bus[15];
-    assign uo_out[2]   = analog_en && pcm_bus[23];
-    assign uo_out[3]   = analog_en && pcm_bus[31];
-    assign uo_out[6:4] = 3'b000;
-    assign uo_out[7]   = analog_en && pcm_bus[39];
+    assign uo_out  = analog_en ? uo_core  : 8'h00;
+    assign uio_out = analog_en ? uio_core : 8'h00;
+    assign uio_oe  = (analog_en && is_adc_char) ? 8'hFF : 8'h00;
 
-    assign uio_out = 8'h00;
-    assign uio_oe  = 8'h00;
-
-    wire _unused = &{
-        pcm_bus[6:0], pcm_bus[14:8], pcm_bus[22:16], pcm_bus[30:24], pcm_bus[38:32],
-        uio_in[7:1], 1'b0
-    };
+    wire _unused = &{pcm_bus, 1'b0};
 endmodule
 
 `default_nettype wire
