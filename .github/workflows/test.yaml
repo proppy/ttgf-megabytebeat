@@ -103,6 +103,9 @@ jobs:
       - name: Run input_sync unit tests (cocotb + pytest)
         run: uv run pytest test/test_input_sync.py -v
 
+      - name: Run LEF antenna unit tests (pytest)
+        run: uv run pytest test/test_lef_antenna.py -v
+
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
