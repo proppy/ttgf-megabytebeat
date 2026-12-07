@@ -48,6 +48,14 @@ jobs:
           uv run python src/dac.py
           uv run python src/adc.py
 
+      - name: Verify 8-bit DAC & 4-bit ADC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run pytest test/test_monte_carlo.py -v
+          uv run python src/dac.py --mc 50
+          uv run python src/adc.py --mc 50
+
       - name: Generate SystemVerilog for megabytebeat
         uses: ./.github/actions/xls-action
         with:
@@ -94,6 +102,9 @@ jobs:
 
       - name: Run input_sync unit tests (cocotb + pytest)
         run: uv run pytest test/test_input_sync.py -v
+
+      - name: Run LEF antenna unit tests (pytest)
+        run: uv run pytest test/test_lef_antenna.py -v
 
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
