@@ -152,6 +152,7 @@ def _build_verilator_cosim_so(
                 "\n".join(defines),
                 (TEST_DIR / "test_cosim_tb.v").read_text(),
                 macro_sv,
+                (SRC_DIR / "input_sync.v").read_text(),
                 _CLK_DIV_BYPASS_V,
                 core_v.read_text(),
                 (SRC_DIR / "sc_adc_ramp_1ch_4b.v").read_text(),

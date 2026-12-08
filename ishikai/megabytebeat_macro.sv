@@ -19,6 +19,10 @@
 //   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s) drive all
 //     static control pins (PD, PU) of the megabytebeat South digital I/O pads, guaranteeing
 //     ZERO GNSS-VDD cells on any megabytebeat net.
+//   * South transport inputs (`step_in`, `step_mode`, `t_reset`) are 2-FF synchronized on
+//     `gclk` (32.000 kHz -> zero dynamic switching while `ena == 0`). When their South pads
+//     have internal pull-downs (`PD = vdd_bb_hi_s`), leaving them unconnected defaults to 0
+//     (free-run playback).
 
 `default_nettype none
 
@@ -30,6 +34,9 @@ module megabytebeat_macro (
     input  wire       clk,
     input  wire       rst_n,
     input  wire       ena,
+    input  wire       step_in,
+    input  wire       step_mode,
+    input  wire       t_reset,
     inout  wire [8:0] ua,
     output wire       vdd_bb_hi_s,
     output wire       vss_lo_s
@@ -97,6 +104,44 @@ module megabytebeat_macro (
     wire rst       = !eff_rst_n;
     wire analog_en = eff_rst_n;
 
+    // 2-FF CDC synchronizers (`input_sync`, clocked on `gclk` = 32.000 kHz, tick_en=1) for
+    // async Eurorack transport — zero dynamic switching when `ena == 0`, matching TT:
+    //   - step_in:   `sync_edge` emits a single-tick rising-edge pulse (`step_rising`)
+    //                without re-triggering if held HIGH
+    //   - step_mode: static mode level (`sync_level`, 0 = free-run, 1 = external grain-step)
+    //   - t_reset:   active-HIGH soft reset of `t` (`sync_level`)
+    wire step_sync_lvl, step_rising, step_sync_str;
+    wire step_mode_sync, mode_sync_edge, mode_sync_str;
+    wire t_rst_sync, trst_sync_edge, trst_sync_str;
+
+    input_sync #(.PULSE_STRETCH(1)) u_sync_step (
+        .clk            (gclk),
+        .rst            (rst),
+        .tick_en        (1'b1),
+        .async_in       (step_in),
+        .sync_level     (step_sync_lvl),
+        .sync_edge      (step_rising),
+        .sync_stretched (step_sync_str)
+    );
+    input_sync #(.PULSE_STRETCH(0)) u_sync_mode (
+        .clk            (gclk),
+        .rst            (rst),
+        .tick_en        (1'b1),
+        .async_in       (step_mode),
+        .sync_level     (step_mode_sync),
+        .sync_edge      (mode_sync_edge),
+        .sync_stretched (mode_sync_str)
+    );
+    input_sync #(.PULSE_STRETCH(0)) u_sync_trst (
+        .clk            (gclk),
+        .rst            (rst),
+        .tick_en        (1'b1),
+        .async_in       (t_reset),
+        .sync_level     (t_rst_sync),
+        .sync_edge      (trst_sync_edge),
+        .sync_stretched (trst_sync_str)
+    );
+
     // Fused XLS core runs 1:1 on clock-gated 32.000 kHz gclk (8.000 MHz / 250):
     //   - 16-step ramp ADC sweep -> 32.000 kHz / 16 = 2.000 kHz CV update rate
     //   - 5-track bytebeat synth advances every 4 ticks -> 32.000 kHz / 4 = 8000.000 Hz exact audio
@@ -123,14 +168,13 @@ module megabytebeat_macro (
         ._en_r           (analog_en),
         ._en_r_vld       (1'b1),
         ._en_r_rdy       (en_rdy),
-        // Free-run on ISHI-KAI (zero extra digital pads): tie transport inputs inactive.
-        ._step_r         (1'b0),
+        ._step_r         (step_rising),
         ._step_r_vld     (1'b1),
         ._step_r_rdy     (step_rdy),
-        ._step_mode_r    (1'b0),
+        ._step_mode_r    (step_mode_sync),
         ._step_mode_r_vld(1'b1),
         ._step_mode_r_rdy(step_mode_rdy),
-        ._t_rst_r        (1'b0),
+        ._t_rst_r        (t_rst_sync),
         ._t_rst_r_vld    (1'b1),
         ._t_rst_r_rdy    (t_rst_rdy),
         ._adc_in_r       (adc_in_packed),
@@ -161,7 +205,9 @@ module megabytebeat_macro (
         pcm_bus, pcm_vld, dac_vld, en_rdy, step_rdy, step_mode_rdy, t_rst_rdy,
         adc_rdy, dac_sel_rdy, dac_ext_rdy,
         uo_unused, uo_vld, uio_unused, uio_vld,
-        div_en_rdy, div_tick_vld, 1'b0
+        div_en_rdy, div_tick_vld,
+        step_sync_lvl, step_sync_str, mode_sync_edge, mode_sync_str, trst_sync_edge, trst_sync_str,
+        1'b0
     };
 
 endmodule

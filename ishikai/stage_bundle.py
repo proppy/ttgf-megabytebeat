@@ -15,6 +15,7 @@ REQUIRED_SRC_FILES = (
     "clk_div.x",
     "clk_div.v",
     "dac.x",
+    "input_sync.v",
     "megabytebeat.x",
     "megabytebeat.ir",
     "megabytebeat.opt.ir",

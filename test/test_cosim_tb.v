@@ -29,23 +29,9 @@ module test_cosim_tb (
     output wire [7:0] dac_d_3,
     output wire [7:0] dac_d_4
 );
-    // 2-FF synchronizer on the Eurorack Schmitt-trigger pad input (preserves port in d_cosim)
-    reg bpm_ff0 = 1'b0;
-    /* verilator lint_off UNUSEDSIGNAL */
-    reg bpm_ff1 = 1'b0;
-    /* verilator lint_on UNUSEDSIGNAL */
-    always @(posedge clk) begin
-        if (!rst_n) begin
-            bpm_ff0 <= 1'b0;
-            bpm_ff1 <= 1'b0;
-        end else begin
-            bpm_ff0 <= bpm_in;
-            bpm_ff1 <= bpm_ff0;
-        end
-    end
-
     // Instantiate the real 5-DAC ISHI-KAI macro (`ishikai/megabytebeat_macro.sv`), driving SPICE
-    // comparator outputs onto `ua[3:0]` (`r2r_ladder_4bit_sum` forwards `sum_in` under -DSIM).
+    // comparator outputs onto `ua[3:0]` (`r2r_ladder_4bit_sum` forwards `sum_in` under -DSIM)
+    // and feeding the Eurorack Schmitt-trigger pad (`bpm_in`) into `step_in` (free-run mode).
     wire [8:0] ua;
     wire       vdd_bb_hi_s, vss_lo_s;
     assign ua[3:0] = {cmp_3, cmp_2, cmp_1, cmp_0};
@@ -53,6 +39,9 @@ module test_cosim_tb (
         .clk        (clk),
         .rst_n      (rst_n),
         .ena        (1'b1),
+        .step_in    (bpm_in),
+        .step_mode  (1'b0),
+        .t_reset    (1'b0),
         .ua         (ua),
         .vdd_bb_hi_s(vdd_bb_hi_s),
         .vss_lo_s   (vss_lo_s)

@@ -23,7 +23,7 @@ if { [info exists ::env(MAX_CAPACITANCE_CONSTRAINT)] } {
 }
 
 set clocks [get_clocks clk]
-set dig_inputs [get_ports {ena rst_n}]
+set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset}]
 set dig_outputs [get_ports {vdd_bb_hi_s vss_lo_s}]
 set ana_ports [get_ports {ua[*]}]
 
