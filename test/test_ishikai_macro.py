@@ -11,7 +11,6 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 from cocotb_tools.runner import get_runner
-import pytest
 
 from analog_model import R2RAdcModel, R2RDacModel
 
@@ -357,13 +356,13 @@ def _resolve_rtl(env_var: str, default_path: Path) -> Path:
     return path
 
 
-def _build_macro(build_root: Path, *, name: str, clk_div_v: Path) -> tuple[object, Path]:
+def _run_macro_tests(tmp_path: Path, *, name: str, clk_div_v: Path, test_filter: str) -> None:
     sim = os.environ.get("SIM", "verilator")
     core_v = _resolve_rtl("ISHIKAI_CORE_RTL", SRC_DIR / "megabytebeat.v")
-    tb_v = build_root / f"tb_{name}.v"
+    tb_v = tmp_path / f"tb_{name}.v"
     tb_v.write_text(_TB_WRAPPER_V, encoding="utf-8")
     runner = get_runner(sim)
-    build_dir = build_root / f"build_{name}"
+    build_dir = tmp_path / f"build_{name}"
     runner.build(
         sources=[
             tb_v,
@@ -383,58 +382,36 @@ def _build_macro(build_root: Path, *, name: str, clk_div_v: Path) -> tuple[objec
         build_dir=build_dir,
         always=True,
     )
-    return runner, build_dir
-
-
-def _run_cocotb_case(built: tuple[object, Path], test_filter: str) -> None:
-    runner, build_dir = built
     runner.test(
         hdl_toplevel="ishikai_macro_tb",
         test_module="test_ishikai_macro",
-        test_filter=f"^{test_filter}$",
+        test_filter=test_filter,
         build_dir=build_dir,
         extra_env={"PYTHONPATH": str(Path(__file__).resolve().parent)},
     )
 
 
-@pytest.fixture(scope="module")
-def _transport_build(tmp_path_factory: pytest.TempPathFactory) -> tuple[object, Path]:
-    root = tmp_path_factory.mktemp("ishikai_transport")
-    bypass_v = root / "clk_div_bypass.v"
+def test_ishikai_macro_transport(tmp_path: Path) -> None:
+    """Run all `megabytebeat_macro` transport `@cocotb.test()` scenarios."""
+    bypass_v = tmp_path / "clk_div_bypass.v"
     bypass_v.write_text(_CLK_DIV_BYPASS_V, encoding="utf-8")
-    return _build_macro(root, name="transport", clk_div_v=bypass_v)
+    _run_macro_tests(
+        tmp_path,
+        name="transport",
+        clk_div_v=bypass_v,
+        test_filter=(
+            "cocotb_(standby_ties_and_clamp|free_run|step_mode_freeze_and_wrap|"
+            "step_in_rising_edge_and_hold|t_reset_soft_reset|ena_flush_clears_syncs)"
+        ),
+    )
 
 
-@pytest.fixture(scope="module")
-def _div250_build(tmp_path_factory: pytest.TempPathFactory) -> tuple[object, Path]:
-    root = tmp_path_factory.mktemp("ishikai_div250")
+def test_ishikai_macro_div250(tmp_path: Path) -> None:
+    """Run all `/250` `clk_div` + `u_icg` clock-gating `@cocotb.test()` scenarios."""
     clk_div_v = _resolve_rtl("ISHIKAI_CLK_DIV_RTL", SRC_DIR / "clk_div.v")
-    return _build_macro(root, name="div250", clk_div_v=clk_div_v)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "cocotb_standby_ties_and_clamp",
-        "cocotb_free_run",
-        "cocotb_step_mode_freeze_and_wrap",
-        "cocotb_step_in_rising_edge_and_hold",
-        "cocotb_t_reset_soft_reset",
-        "cocotb_ena_flush_clears_syncs",
-    ],
-)
-def test_ishikai_macro_transport(_transport_build: tuple[object, Path], case: str) -> None:
-    """Run each `megabytebeat_macro` transport scenario as an isolated cocotb test."""
-    _run_cocotb_case(_transport_build, case)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "cocotb_div250_quiet_when_disabled",
-        "cocotb_div250_active_and_flush",
-    ],
-)
-def test_ishikai_macro_div250(_div250_build: tuple[object, Path], case: str) -> None:
-    """Run each `/250` `clk_div` + `u_icg` clock-gating scenario as an isolated cocotb test."""
-    _run_cocotb_case(_div250_build, case)
+    _run_macro_tests(
+        tmp_path,
+        name="div250",
+        clk_div_v=clk_div_v,
+        test_filter="cocotb_div250_(quiet_when_disabled|active_and_flush)",
+    )
