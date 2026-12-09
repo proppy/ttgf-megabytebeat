@@ -1,6 +1,10 @@
 meta:
   version: 3
   flow: Classic
+  substituting_steps:
+    # Run a 2nd post-GRT slew/cap repair pass after post-GRT hold repair so residual and
+    # hold-buffer-induced slew violations are cleared to 0 before DetailedRouting.
+    +OpenROAD.ResizerTimingPostGRT: OpenROAD.RepairDesignPostGRT
 
 DESIGN_NAME: megabytebeat_macro
 VERILOG_FILES:
