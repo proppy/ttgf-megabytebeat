@@ -372,94 +372,6 @@ def _plan_adc_cmp_post_placements(
     return ordered
 
 
-def _plan_adc_cmp_placements(
-    adc_paths: list[str],
-    adc_coords: list[tuple[float, float]],
-    rows: list[tuple[float, bool, float]],
-    core_x0: float,
-    core_x1: float,
-    macro_obstacles: list[tuple[float, float, float, float]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Pin each ADC channel's `aoi21_1` (`u_cmp`) into a tapcell-free bay near `u_r2r.out` (`vsum`).
-
-    Keeps the analog summing node `vsum` short (< 50 Ohm) regardless of global placement shifts.
-    """
-    obstacles = [
-        (ox0 - TAP_W, oy0, ox1 + TAP_W, oy1) for ox0, oy0, ox1, oy1 in (macro_obstacles or [])
-    ]
-    prefixes = [p.removesuffix(".u_r2r") for p in adc_paths]
-    placed_boxes: list[tuple[float, float, float, float]] = []
-    ordered: dict[str, dict[str, Any]] = {}
-
-    seen_rows: list[tuple[float, bool, float]] = []
-    seen_ys: set[float] = set()
-    for row_y, is_fs, tap0 in rows:
-        ry = round(row_y, 2)
-        if ry not in seen_ys:
-            seen_ys.add(ry)
-            seen_rows.append((ry, is_fs, tap0))
-
-    for prefix, (mx, my) in zip(prefixes, adc_coords, strict=True):
-        px = mx + ADC_OUT_PIN_X
-        py = my + ADC_OUT_PIN_Y
-        best = None
-        for ry, is_fs, tap0 in seen_rows:
-            if abs((ry + 0.5 * ROW_H) - py) > 25.0:
-                continue
-            blocked: list[tuple[float, float]] = []
-            tx = tap0
-            while tx + TAP_W <= core_x1 + 1e-6:
-                if tx >= core_x0 - 1e-6:
-                    blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
-                tx = round(tx + TAP_PITCH, 2)
-            for ox0, oy0, ox1, oy1 in (*obstacles, *placed_boxes):
-                if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
-                    blocked.append(
-                        (
-                            max(core_x0, _snap_down(ox0, SITE_W)),
-                            min(core_x1, _snap_up(ox1, SITE_W)),
-                        )
-                    )
-            blocked.sort()
-            merged: list[tuple[float, float]] = []
-            for a, b in blocked:
-                if a >= b:
-                    continue
-                if merged and a <= merged[-1][1] + 1e-6:
-                    merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-                else:
-                    merged.append((a, b))
-
-            free_bays: list[tuple[float, float]] = []
-            cursor = core_x0
-            for a, b in merged:
-                bx0, bx1 = round(cursor, 2), round(min(a, core_x1), 2)
-                if bx1 - bx0 >= AOI21_1_W - 1e-6:
-                    free_bays.append((bx0, bx1))
-                cursor = max(cursor, b)
-            if core_x1 - cursor >= AOI21_1_W - 1e-6:
-                free_bays.append((round(cursor, 2), round(core_x1, 2)))
-
-            orient = "FS" if is_fs else "N"
-            for bx0, bx1 in free_bays:
-                n_steps = int(round((bx1 - AOI21_1_W - bx0) / SITE_W))
-                for k in range(n_steps + 1):
-                    x = round(bx0 + k * SITE_W, 2)
-                    if x + AOI21_1_W > bx1 + 1e-6:
-                        continue
-                    dx = abs((x + 0.5 * AOI21_1_W) - px)
-                    dy = abs((ry + 0.5 * ROW_H) - py)
-                    cand = (round(dx + dy, 4), round(dx, 4), x, ry, orient)
-                    if best is None or cand < best:
-                        best = cand
-        assert best is not None, f"No tapcell-free bay for {prefix}.u_cmp"
-        _, _, x, ry, orient = best
-        placed_boxes.append((x, ry, round(x + AOI21_1_W, 2), round(ry + ROW_H, 2)))
-        ordered[f"{prefix}.u_cmp"] = {"location": [x, ry], "orientation": orient}
-
-    return ordered
-
-
 def parse_tt_def_template(def_path: Path) -> dict[str, Any]:
     """Parse DBU, die area, ROW grid, and `ua[k]` pin X coordinates from `tt_analog_2x2.def`."""
     txt = def_path.read_text(encoding="utf-8")
@@ -796,23 +708,23 @@ def plan_ishikai_placements(
                 is_fs = row_idx % 2 == 1
                 tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
                 cmp_rows.append((ry, is_fs, tap0))
-        drv_obstacles = [
+        reserved_drv = [
             (
-                info["location"][0],
-                info["location"][1],
-                round(info["location"][0] + CLKBUF20_W, 2),
-                round(info["location"][1] + ROW_H, 2),
+                float(info["location"][1]),
+                float(info["location"][0]),
+                round(float(info["location"][0]) + CLKBUF20_W, 2),
             )
             for info in drv_placements.values()
         ]
         drv_placements.update(
-            _plan_adc_cmp_placements(
+            _plan_adc_cmp_post_placements(
                 [spec.path for spec in adc_specs],
                 [coords_by_path[spec.path] for spec in adc_specs],
                 rows=cmp_rows,
                 core_x0=core_x0,
                 core_x1=core_x1,
-                macro_obstacles=[*obstacles, *drv_obstacles],
+                macro_obstacles=obstacles,
+                reserved_placements=reserved_drv,
             )
         )
     return macros_by_cell, drv_placements
