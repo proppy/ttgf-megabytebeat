@@ -337,17 +337,12 @@ fn megabytebeat_samples_test() {
         u8[5]:[0, 0, 0, 0, 0],
     );
     let got = MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:2048, params);
-    assert_eq(got[0], bytebeat::the42melody(u32:2048, bytebeat::THE42_MASK_LUT[10], u8:10));
-    assert_eq(
-        got[1],
-        bytebeat::fractaltrees(u32:2048, bytebeat::FRACTAL_M0_LUT[10], bytebeat::FRACTAL_M1_LUT[10]),
-    );
-    assert_eq(got[2], bytebeat::untitleddroid(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
-    assert_eq(
-        got[3],
-        bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, bytebeat::ATUNE_MASK_LUT[10]),
-    );
-    assert_eq(got[4], bytebeat::sierpinskiharmony(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
+    let p = bytebeat::Params::unpack(u16:0x0a2a);
+    assert_eq(got[0], bytebeat::The42Melody::sample(u32:2048, p));
+    assert_eq(got[1], bytebeat::FractalTrees::sample(u32:2048, p));
+    assert_eq(got[2], bytebeat::UntitledDroid::sample(u32:2048, p));
+    assert_eq(got[3], bytebeat::ATuneToShare::sample(u32:2048, p));
+    assert_eq(got[4], bytebeat::SierpinskiHarmony::sample(u32:2048, p));
 }
 
 #[test]

@@ -98,19 +98,11 @@ jobs:
             --verilog src/megabytebeat.v \
             --out gen/ishikai_config.yaml
 
-      - name: Setup Python for LibreLane 3.1
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install LibreLane
-        run: pip install --pre "librelane==3.1.0.dev6"
-
       - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x ADC + 8x DAC, 8.000 MHz /250)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
-          librelane \
+          uvx --prerelease=allow --from "librelane==3.1.0.dev6" librelane \
             -m "$PDK_ROOT" \
             -m "$PWD" \
             --docker-no-tty \
