@@ -6,15 +6,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 from cocotb_tools.runner import get_runner
-import pytest
 
 TEST_DIR = Path(__file__).resolve().parent
 if str(TEST_DIR) not in sys.path:
@@ -25,62 +22,6 @@ from formulas import eval_tracks_16  # noqa: E402
 
 REPO_ROOT = TEST_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
-ISHIKAI_DIR = REPO_ROOT / "ishikai"
-
-_TB_WRAPPER_V = """\
-`default_nettype none
-module ishikai16_tb (
-    input  wire        clk,
-    input  wire        rst,
-    input  wire        en,
-    input  wire        step_in,
-    input  wire        step_mode,
-    input  wire        t_rst,
-    input  wire [3:0]  ua_in,
-    input  wire [19:0] dac_sel,
-    output wire [39:0] pcm_bus,
-    output wire [4:0]  dac_out
-);
-    wire [15:0] adc_in_packed = {
-        3'b0, ua_in[3], 3'b0, ua_in[2], 3'b0, ua_in[1], 3'b0, ua_in[0]
-    };
-    wire en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, dac_sel_rdy;
-    wire pcm_vld, dac_vld;
-
-    megabytebeat16 u_dut (
-        .clk             (clk),
-        .reset           (rst),
-        ._en_r           (en),
-        ._en_r_vld       (1'b1),
-        ._en_r_rdy       (en_rdy),
-        ._step_r         (step_in),
-        ._step_r_vld     (1'b1),
-        ._step_r_rdy     (step_rdy),
-        ._step_mode_r    (step_mode),
-        ._step_mode_r_vld(1'b1),
-        ._step_mode_r_rdy(step_mode_rdy),
-        ._t_rst_r        (t_rst),
-        ._t_rst_r_vld    (1'b1),
-        ._t_rst_r_rdy    (t_rst_rdy),
-        ._adc_in_r       (adc_in_packed),
-        ._adc_in_r_vld   (1'b1),
-        ._adc_in_r_rdy   (adc_rdy),
-        ._dac_sel_r      (dac_sel),
-        ._dac_sel_r_vld  (1'b1),
-        ._dac_sel_r_rdy  (dac_sel_rdy),
-        ._pcm_s          (pcm_bus),
-        ._pcm_s_vld      (pcm_vld),
-        ._pcm_s_rdy      (1'b1),
-        ._dac_s          (dac_out),
-        ._dac_s_vld      (dac_vld),
-        ._dac_s_rdy      (1'b1)
-    );
-    wire _unused = &{
-        en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, dac_sel_rdy, pcm_vld, dac_vld, 1'b0
-    };
-endmodule
-`default_nettype wire
-"""
 
 _INIT_PARAMS = (10, 2, 10, 0)
 
@@ -93,7 +34,7 @@ def _pack_sel(sels: tuple[int, int, int, int, int]) -> int:
 
 
 def _unpack_pcm(pcm_bus: int) -> list[int]:
-    return [(pcm_bus >> (8 * i)) & 0xFF for i in range(5)]
+    return [(pcm_bus >> (8 * i)) & 0xFF for i in range(16)]
 
 
 class _Core16Harness:
@@ -108,8 +49,7 @@ class _Core16Harness:
         self._active_params = _INIT_PARAMS
         self._in_flight_params = _INIT_PARAMS
         self._sweep_params = _INIT_PARAMS
-        self._held_pcm = [0] * 5
-        self._step_pending = False
+        self._held_pcm = [0] * 16
 
     async def __aenter__(self) -> _Core16Harness:
         cocotb.start_soon(Clock(self.dut.clk, 100, unit="ns").start())
@@ -147,7 +87,7 @@ class _Core16Harness:
         step_mode: bool = False,
         t_rst: bool = False,
     ) -> tuple[list[int], list[int]]:
-        """Drive inputs for 1 clock, verify `pcm_bus` and 5-DAC codes, and advance state."""
+        """Drive inputs for 1 clock, verify all 16 PCM outputs and 5 DAC codes, and advance state."""
         self.dut.en.value = 1 if en else 0
         self.dut.step_in.value = 1 if step_in else 0
         self.dut.step_mode.value = 1 if step_mode else 0
@@ -157,7 +97,7 @@ class _Core16Harness:
 
         got_pcm = _unpack_pcm(int(self.dut.pcm_bus.value))
         got_dacs = self.dac.codes()
-        exp_dacs = self._held_pcm if en else [0] * 5
+        exp_dacs = [self._held_pcm[s] for s in sels] if en else [0] * 5
         assert got_pcm == self._held_pcm, (
             f"PCM mismatch at tick={self.tick} t=0x{self.t:08x}: "
             f"got {got_pcm}, expected {self._held_pcm}"
@@ -170,30 +110,22 @@ class _Core16Harness:
         await RisingEdge(self.dut.clk)
         await FallingEdge(self.dut.clk)
 
-        # Mirror MegaBytebeat16 state transition:
+        # Mirror unified MegaBytebeat<16, 5, true, false> state transition:
         #   - tick 0 starts capturing sweep 0; tick 16 latches sweep 0 & starts sweep 1, etc.
-        #   - sample_tick (phase 3) latches muxed PCM & applies deferred step_pending
+        #   - sample_tick (phase 3) latches all 16 PCM outputs
         if (self.tick % 16) == 0:
             if self.tick > 0:
                 self._active_params = self._in_flight_params
             self._in_flight_params = self._sweep_params
 
-        phase = self.tick % 4
-        sample_tick = phase == 3
+        sample_tick = (self.tick % 4) == 3
         if sample_tick:
-            all_16 = eval_tracks_16(self.t, *self._active_params)
-            self._held_pcm = [all_16[s] for s in sels]
-
-        step_apply = (self._step_pending or step_in) if sample_tick else False
-        if t_rst or sample_tick:
-            self._step_pending = False
-        elif step_mode and step_in:
-            self._step_pending = True
+            self._held_pcm = eval_tracks_16(self.t, *self._active_params)
 
         if t_rst:
             self.t = 0
         elif step_mode:
-            grain = ((self.t >> 8) + (1 if step_apply else 0)) & 0xFFFFFF
+            grain = ((self.t >> 8) + (1 if step_in else 0)) & 0xFFFFFF
             osc = ((self.t & 0xFF) + (1 if sample_tick else 0)) & 0xFF
             self.t = (grain << 8) | osc
         else:
@@ -205,7 +137,7 @@ class _Core16Harness:
 
 @cocotb.test()
 async def cocotb_all_16_tracks_and_live_lut_sweep(dut):
-    """Select all 16 tracks across 5 DACs and verify live ADC LUT sweeps + 4-cycle divider."""
+    """Select all 16 tracks across 5 DACs and verify live ADC LUT sweeps."""
     banks: list[tuple[int, int, int, int, int]] = [
         (0, 1, 2, 3, 4),
         (5, 6, 7, 8, 9),
@@ -227,7 +159,7 @@ async def cocotb_all_16_tracks_and_live_lut_sweep(dut):
             for _ in range(4):
                 await h.tick_once(sels=sel)
 
-        # Frames 8..11 (ticks 32..47): play [15, 0, 15, 0] across all 16 tracks (incl. m1=511 divider).
+        # Frames 8..11 (ticks 32..47): play [15, 0, 15, 0] across all 16 tracks.
         for frame in range(4):
             sel = banks[frame % 4]
             for _ in range(4):
@@ -238,16 +170,17 @@ async def cocotb_all_16_tracks_and_live_lut_sweep(dut):
 
 
 @cocotb.test()
-async def cocotb_transport_step_pending_and_t_rst(dut):
-    """Verify mid-frame `step_in` defers to phase 3 (`step_pending`) and `t_rst` resets `t`."""
+async def cocotb_transport_step_and_t_rst(dut):
+    """Verify `step_mode` / `step_in` grain stepping and `t_rst` soft reset on all 16 tracks."""
     sel = (1, 2, 7, 13, 15)
     async with _Core16Harness(dut) as h:
-        # Frame 0: assert step_in on phase 1 while step_mode=1 -> t advances to 0x0101 on phase 3.
+        # Frame 0: assert step_in on tick 1 while step_mode=1 -> grain increments to 1,
+        # sample_tick evaluates t=0x0100 and advances to t=0x0101.
         for cyc in range(4):
             await h.tick_once(sels=sel, step_mode=True, step_in=(cyc == 1))
         assert h.t == 0x0101
 
-        # Frame 1: evaluates t=0x0101 across all 4 divider phases, then advances to 0x0102.
+        # Frame 1: evaluates t=0x0101 and advances to t=0x0102.
         for _ in range(4):
             await h.tick_once(sels=sel, step_mode=True)
         assert h.t == 0x0102
@@ -269,94 +202,31 @@ async def cocotb_standby_en_clamps_dacs(dut):
         for _ in range(12):
             await h.tick_once(sels=sel, en=True)
         pcm_on, dacs_on = await h.tick_once(sels=sel, en=True)
-        assert any(v != 0 for v in pcm_on)
-        assert dacs_on == pcm_on
+        exp_on = [pcm_on[s] for s in sel]
+        assert any(v != 0 for v in exp_on)
+        assert dacs_on == exp_on
 
         _, dacs_off = await h.tick_once(sels=sel, en=False)
         assert dacs_off == [0, 0, 0, 0, 0]
 
 
-def _find_xls_dir() -> Path | None:
-    if (
-        shutil.which("ir_converter_main")
-        and shutil.which("opt_main")
-        and shutil.which("codegen_main")
-    ):
-        return Path(shutil.which("ir_converter_main") or "").resolve().parent
-    for candidate in sorted(Path("/tmp").glob("xls-*"), reverse=True):
-        if (candidate / "ir_converter_main").is_file() and (candidate / "codegen_main").is_file():
-            return candidate
-    return None
-
-
-def _resolve_or_build_rtl(tmp_path: Path) -> Path:
-    env_rtl = os.environ.get("ISHIKAI16_CORE_RTL")
-    if env_rtl:
-        path = Path(env_rtl)
-        if not path.is_file():
-            raise FileNotFoundError(f"ISHIKAI16_CORE_RTL={path} does not exist")
-        return path
-
-    xls_dir = _find_xls_dir()
-    if xls_dir is None:
-        pytest.skip("MegaBytebeatIshikai16 RTL unavailable (set ISHIKAI16_CORE_RTL or install XLS)")
-
-    stdlib_path = xls_dir / "xls/dslx/stdlib"
-    ir_path = tmp_path / "megabytebeat16.ir"
-    opt_path = tmp_path / "megabytebeat16.opt.ir"
-    out_v = tmp_path / "megabytebeat16.v"
-
-    for cmd, dest in (
-        (
-            [
-                str(xls_dir / "ir_converter_main"),
-                f"--dslx_stdlib_path={stdlib_path}",
-                f"--dslx_path={SRC_DIR}",
-                "--top=MegaBytebeatIshikai16",
-                str(ISHIKAI_DIR / "ishikai_megabytebeat.x"),
-            ],
-            ir_path,
-        ),
-        (
-            [
-                str(xls_dir / "opt_main"),
-                "--delay_model=gf180mcu_5v0",
-                "--area_model=gf180mcu_5v0",
-                str(ir_path),
-            ],
-            opt_path,
-        ),
-        (
-            [
-                str(xls_dir / "codegen_main"),
-                "--module_name=megabytebeat16",
-                "--use_system_verilog=false",
-                "--clock_period_ps=31250000",
-                "--delay_model=gf180mcu_5v0",
-                "--reset=reset",
-                "--ffi_fallback_delay_ps=500",
-                str(opt_path),
-            ],
-            out_v,
-        ),
-    ):
-        with open(dest, "wb") as fh:
-            subprocess.run(cmd, check=True, stdout=fh)
-    return out_v
+def _resolve_rtl(env_var: str, default_path: Path) -> Path:
+    path = Path(os.environ.get(env_var, str(default_path)))
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path} (generate XLS RTL first or set {env_var})")
+    return path
 
 
 def test_ishikai_16tracks(tmp_path: Path) -> None:
     """Run cocotb RTL tests for 16-track `MegaBytebeatIshikai16`."""
     sim = os.environ.get("SIM", "verilator")
-    core_v = _resolve_or_build_rtl(tmp_path)
-    tb_v = tmp_path / "tb_ishikai16.v"
-    tb_v.write_text(_TB_WRAPPER_V, encoding="utf-8")
+    core_v = _resolve_rtl("ISHIKAI16_CORE_RTL", SRC_DIR / "megabytebeat16.v")
 
     runner = get_runner(sim)
     build_dir = tmp_path / "build"
     runner.build(
         sources=[
-            tb_v,
+            TEST_DIR / "tb_ishikai_16tracks.v",
             core_v,
             SRC_DIR / "sc_adc_ramp_1ch_4b.v",
             SRC_DIR / "r2r_ladder_4bit_sum.v",

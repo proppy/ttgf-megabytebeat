@@ -184,57 +184,6 @@ pub fn mod255_u32(x: u32) -> u32 {
     r as u32
 }
 
-// 16-stage restoring-division remainder step: advances `rem_in` (< divisor <= 511) across 16 MSB-first
-// bits of `chunk` using a `u10` intermediate (max `r_shift = 2*510 + 1 = 1021 < 1024`, never overflows).
-// Zero-guard: `divisor == 0` maps to `1` (remainder 0); XLS constant-folds this away when called with
-// strictly non-zero `FRACTAL_M0_LUT` / `FRACTAL_M1_LUT` entries.
-pub fn div_mod_step16(rem_in: u9, chunk: u16, divisor: u9) -> u9 {
-    let div_nz = if divisor == u9:0 { u9:1 } else { divisor };
-    let div10 = div_nz as u10;
-    let (rem, _) = for (_, (r, c)): (u32, (u9, u16)) in u32:0..u32:16 {
-        let r_shift = r ++ c[15+:u1];
-        let r_next = if r_shift >= div10 { (r_shift - div10) as u9 } else { r_shift as u9 };
-        (r_next, c << u16:1)
-    }((rem_in, chunk));
-    rem
-}
-
-pub struct FractalDivState {
-    rem: u9,
-    r0: u8,
-}
-
-// One phase of the 4-cycle time-shared restoring divider for `fractaltrees(t, m0, m1)`:
-//   - phase 0: `m0` high 16 bits (`t[31:16]`) -> `state.rem`
-//   - phase 1: `m0` low 16 bits (`t[15:0]`)  -> `state.r0`, clears `state.rem`
-//   - phase 2: `m1` high 16 bits (`t[31:16]`) -> `state.rem`
-//   - phase 3: `m1` low 16 bits (`t[15:0]`)  -> returns complete `(t as u8) | r0 | (r1 as u8)`
-// Callers keep `t`, `m0`, and `m1` invariant across phases 0..3 (or assert `rst` to clear state).
-pub fn fractaltrees_step(
-    state: FractalDivState,
-    t: u32,
-    m0: u8,
-    m1: u9,
-    phase: u2,
-    rst: bool,
-) -> (FractalDivState, u8) {
-    let rem_in = if phase[0+:u1] == u1:0 { u9:0 } else { state.rem };
-    let chunk = if phase[0+:u1] == u1:0 { t[16+:u16] } else { t[0+:u16] };
-    let divisor = if phase[1+:u1] == u1:0 { m0 as u9 } else { m1 };
-    let rem_out = div_mod_step16(rem_in, chunk, divisor);
-
-    let next_rem = if rst || (phase[0+:u1] == u1:1) { u9:0 } else { rem_out };
-    let next_r0 = if rst {
-        u8:0
-    } else if phase == u2:1 {
-        rem_out as u8
-    } else {
-        state.r0
-    };
-    let sample = if t == u32:0 { u8:0 } else { (t as u8) | state.r0 | (rem_out as u8) };
-    (FractalDivState { rem: next_rem, r0: next_r0 }, sample)
-}
-
 // Track 5: Algorithmic Symphony #1 — `t*(((t>>12)|(t>>8))&(63&(t>>4)))` (viznut, 2011-09-18)
 pub fn viznut_orig(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
     let m = ((d as u8) << u8:2) | u8:3;
@@ -379,39 +328,38 @@ pub fn child_swings(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
     s as u8
 }
 
-// Evaluate all 16 tracks concurrently on a shared `t: u32` counter using an externally supplied
-// Track 1 (`fractaltrees`) sample so `MegaBytebeat16` can time-share a single 16-stage restoring
-// divider across the 4 clocks of each 8 kHz audio sample instead of instantiating 64 stages.
-pub fn samples_16_with_ft(t: u32, packed_params: u16, ft_sample: u8) -> u8[N_TRACKS_16] {
+// Dispatch a single track by compile-time index so `samples<N_TRACKS>` can use `unroll_for!`
+// and let XLS instantiate only tracks `0..N_TRACKS-1` for each target specialization.
+pub fn track_sample(track: u32, t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    match track {
+        u32:0 => the42melody(t, THE42_MASK_LUT[a], c as u8),
+        u32:1 => fractaltrees(t, FRACTAL_M0_LUT[a], FRACTAL_M1_LUT[c]),
+        u32:2 => untitleddroid(t, a, b, c, d),
+        u32:3 => atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
+        u32:4 => sierpinskiharmony(t, a, b, c, d),
+        u32:5 => viznut_orig(t, a, b, c, d),
+        u32:6 => lost_in_space(t, a, b, c, d),
+        u32:7 => viznut_melody(t, a, b, c, d),
+        u32:8 => rrrola_ca98(t, a, b, c, d),
+        u32:9 => street_surfer(t, a, b, c, d),
+        u32:10 => viznut_xpansive_varjo(t, a, b, c, d),
+        u32:11 => stimmer_melody(t, a, b, c, d),
+        u32:12 => crowd(t, a, b, c, d),
+        u32:13 => neurofunk(t, a, b, c, d),
+        u32:14 => aliens_encounter_drums(t, a, b, c, d),
+        _ => child_swings(t, a, b, c, d),
+    }
+}
+
+// Evaluate `N_TRACKS` tracks concurrently on a shared `t: u32` counter (enabling XLS cross-track CSE).
+pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
     let a = packed_params[0+:u4];
     let b = packed_params[4+:u4];
     let c = packed_params[8+:u4];
     let d = packed_params[12+:u4];
-    u8[N_TRACKS_16]:[
-        the42melody(t, THE42_MASK_LUT[a], c as u8),
-        ft_sample,
-        untitleddroid(t, a, b, c, d),
-        atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
-        sierpinskiharmony(t, a, b, c, d),
-        viznut_orig(t, a, b, c, d),
-        lost_in_space(t, a, b, c, d),
-        viznut_melody(t, a, b, c, d),
-        rrrola_ca98(t, a, b, c, d),
-        street_surfer(t, a, b, c, d),
-        viznut_xpansive_varjo(t, a, b, c, d),
-        stimmer_melody(t, a, b, c, d),
-        crowd(t, a, b, c, d),
-        neurofunk(t, a, b, c, d),
-        aliens_encounter_drums(t, a, b, c, d),
-        child_swings(t, a, b, c, d),
-    ]
-}
-
-// Evaluate all 16 tracks concurrently on a shared `t: u32` counter (enabling XLS cross-track CSE).
-pub fn samples_16(t: u32, packed_params: u16) -> u8[N_TRACKS_16] {
-    let a = packed_params[0+:u4];
-    let c = packed_params[8+:u4];
-    samples_16_with_ft(t, packed_params, fractaltrees(t, FRACTAL_M0_LUT[a], FRACTAL_M1_LUT[c]))
+    unroll_for! (i, acc): (u32, u8[N_TRACKS]) in u32:0..N_TRACKS {
+        update(acc, i, track_sample(i, t, a, b, c, d))
+    }(u8[N_TRACKS]:[0, ...])
 }
 
 #[test]
@@ -430,34 +378,6 @@ fn mod255_u32_test() {
 }
 
 #[test]
-fn fractaltrees_step_4cycle_parity_test() {
-    // Verify 4-cycle time-shared divider matches `fractaltrees(t, m0, m1)` bit-exact across
-    // all 16 LUT entries (including m1=511), zero-guards, and u32::MAX.
-    let ts = u32[8]:[
-        u32:0, u32:1, u32:255, u32:256, u32:512, u32:65535, u32:0x12345678, u32:0xffffffff,
-    ];
-    for (idx, _): (u32, ()) in u32:0..u32:16 {
-        let m0 = FRACTAL_M0_LUT[idx];
-        let m1 = FRACTAL_M1_LUT[idx];
-        for (ti, _): (u32, ()) in u32:0..u32:8 {
-            let t = ts[ti];
-            let (st0, _) = fractaltrees_step(FractalDivState { rem: u9:0, r0: u8:0 }, t, m0, m1, u2:0, false);
-            let (st1, _) = fractaltrees_step(st0, t, m0, m1, u2:1, false);
-            let (st2, _) = fractaltrees_step(st1, t, m0, m1, u2:2, false);
-            let (_, got) = fractaltrees_step(st2, t, m0, m1, u2:3, false);
-            assert_eq(got, fractaltrees(t, m0, m1));
-        }(());
-    }(());
-    // Zero-guard parity when raw 0 divisor is passed directly.
-    let t_z = u32:0x12345678;
-    let (z0, _) = fractaltrees_step(FractalDivState { rem: u9:0, r0: u8:0 }, t_z, u8:0, u9:0, u2:0, false);
-    let (z1, _) = fractaltrees_step(z0, t_z, u8:0, u9:0, u2:1, false);
-    let (z2, _) = fractaltrees_step(z1, t_z, u8:0, u9:0, u2:2, false);
-    let (_, got_z) = fractaltrees_step(z2, t_z, u8:0, u9:0, u2:3, false);
-    assert_eq(got_z, fractaltrees(t_z, u8:0, u9:0));
-}
-
-#[test]
 fn canonical_16_tracks_bit_exact_test() {
     // Verify all 16 tracks match canonical 32-bit C/JS expressions at DEFAULT_PARAMS_16
     // across low, mid, phrase-boundary, and u32::MAX timestamps.
@@ -470,31 +390,31 @@ fn canonical_16_tracks_bit_exact_test() {
         let nt = !t;
         let neg_t = nt + u32:1;
 
-        assert_eq(samples_16(t, DEFAULT_PARAMS_16[0])[0], (t * (u32:42 & (t >> u32:10))) as u8);
+        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[0])[0], (t * (u32:42 & (t >> u32:10))) as u8);
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[1])[1],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[1])[1],
             (t | (t % u32:255) | (t % u32:257)) as u8,
         );
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[3])[3],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[3])[3],
             ((t * ((t >> u32:9) | (t >> u32:13))) & u32:16) as u8,
         );
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[5])[5],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[5])[5],
             (t * (((t >> u32:12) | (t >> u32:8)) & (u32:63 & (t >> u32:4)))) as u8,
         );
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[6])[6],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[6])[6],
             (((t * ((t >> u32:8) | (t >> u32:9))) & u32:46 & (t >> u32:8)) ^
              ((t & (t >> u32:13)) | (t >> u32:6))) as u8,
         );
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[7])[7],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[7])[7],
             ((t * ((u32:3 + (u32:1 ^ ((t >> u32:10) & u32:5))) *
                    (u32:5 + (u32:3 & (t >> u32:14))))) >> ((t >> u32:8) & u32:3)) as u8,
         );
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[8])[8],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[8])[8],
             ((t * ((u32:0xca98ca98 >> ((t >> u32:9) & u32:30)) & u32:15)) | (t >> u32:8)) as u8,
         );
         let exp9 = if (t & u32:4096) != u32:0 {
@@ -502,19 +422,19 @@ fn canonical_16_tracks_bit_exact_test() {
         } else {
             (t >> u32:3) | (if (t & u32:8192) != u32:0 { t << u32:2 } else { t })
         };
-        assert_eq(samples_16(t, DEFAULT_PARAMS_16[9])[9], exp9 as u8);
+        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[9])[9], exp9 as u8);
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[10])[10],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[10])[10],
             ((((t >> u32:7) | t | (t >> u32:6)) * u32:10) +
              (u32:4 * ((t & (t >> u32:13)) | (t >> u32:6)))) as u8,
         );
         let exp11 = (((t * (u32:4 | (u32:7 & (t >> u32:13)))) >> ((nt >> u32:11) & u32:1)) & u32:128) +
                     ((t * ((t >> u32:11) & (t >> u32:13)) * ((nt >> u32:9) & u32:3)) & u32:127);
-        assert_eq(samples_16(t, DEFAULT_PARAMS_16[11])[11], exp11 as u8);
+        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[11])[11], exp11 as u8);
         let sh12 = (u32:4 - (u32:1 ^ (u32:7 & (t >> u32:19)))) & u32:31;
         let exp12 = ((t << u32:1) ^ (((t << u32:1) + (t >> u32:7)) & (t >> u32:12))) |
                     (t >> sh12) | (t >> u32:7);
-        assert_eq(samples_16(t, DEFAULT_PARAMS_16[12])[12], exp12 as u8);
+        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[12])[12], exp12 as u8);
         let m13 = (if (t & u32:4096) != u32:0 {
             if (t & u32:65535) < u32:59392 { u32:7 } else { t & u32:7 }
         } else { u32:16 }) + (u32:1 & (t >> u32:14));
@@ -522,14 +442,14 @@ fn canonical_16_tracks_bit_exact_test() {
         let sh13_1 = if (t & u32:16384) != u32:0 {
             if (t & u32:4096) != u32:0 { u32:10 } else { u32:3 }
         } else { u32:2 };
-        assert_eq(samples_16(t, DEFAULT_PARAMS_16[13])[13], (((t * m13) >> sh13_0) | (t >> sh13_1)) as u8);
+        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[13])[13], (((t * m13) >> sh13_0) | (t >> sh13_1)) as u8);
         let p14 = if (t & u32:16384) != u32:0 { u32:6 } else { u32:5 };
         let e14 = u32:4 - (u32:1 & (t >> u32:8));
         let sh14 = u32:3 & (t >> (if (t & u32:4096) != u32:0 { u32:2 } else { u32:9 }));
         let dr14 = t >> (if (t & u32:4096) != u32:0 { u32:3 } else { u32:4 });
-        assert_eq(samples_16(t, DEFAULT_PARAMS_16[14])[14], (((t * p14 * e14) >> sh14) | dr14) as u8);
+        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[14])[14], (((t * p14 * e14) >> sh14) | dr14) as u8);
         assert_eq(
-            samples_16(t, DEFAULT_PARAMS_16[15])[15],
+            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[15])[15],
             (((t >> u32:9) & (u32:2 * t) & (u32:10 * t)) | ((t >> u32:5) & (u32:6 * t))) as u8,
         );
     }(());
@@ -550,7 +470,7 @@ fn narrowed_16_tracks_boundary_params_test() {
             let b = p[4+:u4];
             let c = p[8+:u4];
             let d = p[12+:u4];
-            let got = samples_16(t, p);
+            let got = samples<N_TRACKS_16>(t, p);
 
             let m7_0 = ((a as u32) + u32:1) + (u32:1 ^ ((t >> (b as u32)) & u32:5));
             let m7_1 = ((c as u32) + u32:1) + (u32:3 & (t >> (d as u32)));

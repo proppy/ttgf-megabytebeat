@@ -25,7 +25,7 @@ impl MegaBytebeatTT {
         uo_s: chan<u8> out,
         uio_s: chan<u8> out,
     ) -> Self {
-        megabytebeat::MegaBytebeat<u32:2, true, true>::new(
+        megabytebeat::MegaBytebeat<megabytebeat::N_TRACKS, u32:2, true, true>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();

@@ -32,6 +32,25 @@ jobs:
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat-ishikai
 
+      - name: Generate Verilog for megabytebeat16
+        uses: ./.github/actions/xls-action
+        with:
+          xls-repo: proppy/xls
+          xls-version: v0.0.0-11264-g628b096fe
+          dslx-path: ishikai/ishikai_megabytebeat.x
+          dslx-top: MegaBytebeatIshikai16
+          ir-path: src/megabytebeat16.ir
+          opt-ir-path: src/megabytebeat16.opt.ir
+          verilog-path: src/megabytebeat16.v
+          verilog-module-name: megabytebeat16
+          verilog-reset-signal-name: reset
+          use-system-verilog: false
+          clock-period-ps: 31250000
+          delay-model: gf180mcu_5v0
+          area-model: gf180mcu_5v0
+          ffi-fallback-delay-ps: 500
+          artifact-name: xls-generated-megabytebeat16-ishikai
+
       - name: Generate Verilog for clk_div
         uses: ./.github/actions/xls-action
         with:
@@ -86,8 +105,8 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI macro RTL tests (transport & /250 clock-gating)
-        run: uv run pytest test/test_ishikai_macro.py -v
+      - name: Run ISHI-KAI macro & 16-track RTL tests
+        run: uv run pytest test/test_ishikai_macro.py test/test_ishikai_16tracks.py -v
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:

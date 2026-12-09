@@ -37,8 +37,8 @@
 ```
 
 Extended Play of canonical 2011 & popular Dollchan BYTEBEAT greatest hits on-a-chip:
-- **Tiny Tapeout (`MegaBytebeatTT`)**: frozen at Tracks `0..4` (5 tracks with PR #98 per-formula 16-entry LUTs on Tracks 0, 1, 3).
-- **ISHI-KAI (`MegaBytebeatIshikai16`)**: all 16 tracks (`0..15`) muxable across 5 simultaneous 8-bit R-2R DACs, using PR #98 LUTs on Tracks 0, 1, 3 and a 4-cycle time-shared restoring divider for Track 1 (`fractaltrees`).
+- **Tiny Tapeout (`MegaBytebeatTT`)**: frozen at Tracks `0..4` (`MegaBytebeat<5, 2, true, true>`, with PR #98 per-formula 16-entry LUTs on Tracks 0, 1, 3).
+- **ISHI-KAI (`MegaBytebeatIshikai16`)**: all 16 tracks (`0..15`) muxable across 5 simultaneous 8-bit R-2R DACs (`MegaBytebeat<16, 5, true, false>`, with PR #98 LUTs on Tracks 0, 1, 3).
 
 | Track | ID | Title | Artist (Year) | Category | Default (`{d,c,b,a}`) |
 | :---: | :--- | :--- | :--- | :--- | :---: |
