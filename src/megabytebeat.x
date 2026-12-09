@@ -67,8 +67,10 @@ impl MegaBytebeat {
         let c = packed_params[8+:u4];
         let d = packed_params[12+:u4];
         u8[N_TRACKS]:[
-            bytebeat::the42melody(t, a, b, c, d), bytebeat::fractaltrees(t, a, b, c, d),
-            bytebeat::untitleddroid(t, a, b, c, d), bytebeat::atunetoshare(t, a, b, c, d),
+            bytebeat::the42melody(t, bytebeat::THE42_MASK_LUT[a], c as u8),
+            bytebeat::fractaltrees(t, bytebeat::FRACTAL_M0_LUT[a], bytebeat::FRACTAL_M1_LUT[c]),
+            bytebeat::untitleddroid(t, a, b, c, d),
+            bytebeat::atunetoshare(t, a, b, bytebeat::ATUNE_MASK_LUT[c]),
             bytebeat::sierpinskiharmony(t, a, b, c, d),
         ]
     }
@@ -277,14 +279,29 @@ fn megabytebeat_advance_t_reset_test() {
 #[test]
 fn megabytebeat_samples_test() {
     let params = u16:0x0a2a;  // a=0xa, b=0x2, c=0xa, d=0x0
-    assert_eq(MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0x0000), u8[5]:[0, 0, 0, 0, 0]);
-    assert_eq(MegaBytebeat<u32:2, true, true>::samples(u32:0, params), u8[5]:[0, 0, 0, 0, 0]);
-    assert_eq(MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0xffff), u8[5]:[0, 0, 0, 0, 0]);
+    assert_eq(
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0x0000),
+        u8[5]:[0, 0, 0, 0, 0],
+    );
+    assert_eq(
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, params),
+        u8[5]:[0, 0, 0, 0, 0],
+    );
+    assert_eq(
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0xffff),
+        u8[5]:[0, 0, 0, 0, 0],
+    );
     let got = MegaBytebeat<u32:2, true, true>::samples(u32:2048, params);
-    assert_eq(got[0], bytebeat::the42melody(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
-    assert_eq(got[1], bytebeat::fractaltrees(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
+    assert_eq(got[0], bytebeat::the42melody(u32:2048, bytebeat::THE42_MASK_LUT[10], u8:10));
+    assert_eq(
+        got[1],
+        bytebeat::fractaltrees(u32:2048, bytebeat::FRACTAL_M0_LUT[10], bytebeat::FRACTAL_M1_LUT[10]),
+    );
     assert_eq(got[2], bytebeat::untitleddroid(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
-    assert_eq(got[3], bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
+    assert_eq(
+        got[3],
+        bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, bytebeat::ATUNE_MASK_LUT[10]),
+    );
     assert_eq(got[4], bytebeat::sierpinskiharmony(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
 }
 
@@ -928,7 +945,7 @@ impl MegaBytebeat5DacTest {
             tok
         }(join());
 
-        let exp_pcm = MegaBytebeat<u32:2, true, true>::samples(u32:4, u16:0x0315);
+        let exp_pcm = MegaBytebeat<u32:5, false, false>::samples(u32:4, u16:0x0315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);

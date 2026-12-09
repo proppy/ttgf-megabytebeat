@@ -28,11 +28,14 @@ from analog_model import (
     R2RDacModel,
 )
 
-SRC_DIR = Path(__file__).resolve().parent.parent / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+TEST_DIR = Path(__file__).resolve().parent
+SRC_DIR = TEST_DIR.parent / "src"
+for _path in (TEST_DIR, SRC_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import analog  # noqa: E402
+from formulas import eval_tracks  # noqa: E402
 
 SAMPLE_RATE = 8000
 TICK_DIV = 1  # Direct 32.000 kHz core tick (no /250 divider)
@@ -46,35 +49,23 @@ SIM_SUFFIX = "glsim" if os.environ.get("GATES") == "yes" else "sim"
 SIM_NAME = os.environ.get("SIM", "verilator")
 
 
-def the42melody(t: int, a: int, b: int, c: int, d: int) -> int:
-    ab = (b << 4) | a
-    cd = (d << 4) | c
-    return (t * (ab & (t >> cd))) & 0xFF
+def _track_fn(track_idx: int, name: str):
+    def _fn(t: int, a: int, b: int, c: int, d: int) -> int:
+        return eval_tracks(t, a, b, c, d)[track_idx]
+
+    _fn.__name__ = name
+    return _fn
 
 
-def fractaltrees(t: int, a: int, b: int, c: int, d: int) -> int:
-    ab = (b << 4) | a
-    ab_nz = 1 if ab == 0 else ab
-    cd = (d << 4) | c
-    return (t | (t % ab_nz) | (t % (cd + 2))) & 0xFF
-
-
-def untitleddroid(t: int, a: int, b: int, c: int, d: int) -> int:
-    cond = (t >> a) & b
-    s = (t >> c) if cond != 0 else (((~t + 1) & 0xFFFFFFFF) >> d)
-    return s & 0xFF
-
-
-def atunetoshare(t: int, a: int, b: int, c: int, d: int) -> int:
-    cd = (d << 4) | c
-    return (t * ((t >> a) | (t >> b)) & cd) & 0xFF
-
-
-def sierpinskiharmony(t: int, a: int, b: int, c: int, d: int) -> int:
-    return (((t * a) & (t >> b)) | ((t * c) & (t >> d))) & 0xFF
+the42melody = _track_fn(0, "the42melody")
+fractaltrees = _track_fn(1, "fractaltrees")
+untitleddroid = _track_fn(2, "untitleddroid")
+atunetoshare = _track_fn(3, "atunetoshare")
+sierpinskiharmony = _track_fn(4, "sierpinskiharmony")
 
 
 def silence(t: int, a: int, b: int, c: int, d: int) -> int:
+    del t, a, b, c, d
     return 0
 
 
@@ -1086,7 +1077,7 @@ async def test_mode6_dac_characterization(dut):
         dut.rst_n.value = 1
         await ClockCycles(dut.clk, 2)
 
-        for code in (0x00, 0x01, 0x55, 0x7F, 0x80, 0xAA, 0xFF):
+        for code in (0x00, 0x01, 0x02, 0x55, 0x7F, 0x80, 0xAA, 0xFD, 0xFF):
             dut.ui_in.value = pack_ui(6, 0)
             dut.uio_in.value = code
             await Timer(100, unit="ns")

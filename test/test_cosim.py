@@ -24,13 +24,15 @@ import pytest
 TEST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TEST_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for _path in (TEST_DIR, SRC_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import adc  # noqa: E402
 import analog  # noqa: E402
 import chip  # noqa: E402
 import dac  # noqa: E402
+from formulas import eval_tracks as _eval_tracks_py  # noqa: E402
 import gf180  # noqa: E402
 
 TRACKS = 5
@@ -228,23 +230,6 @@ def _write_d_cosim_inst(
             ]
         )
     )
-
-
-def _eval_tracks_py(t_idx: int, a: int, b: int, c: int, d: int) -> list[int]:
-    ab = (b << 4) | a
-    cd = (d << 4) | c
-    ab_nz = 1 if ab == 0 else ab
-    cd2 = cd + 2
-    cond0 = (t_idx >> a) & b
-    p0 = t_idx >> c
-    p1 = ((~t_idx & 0xFFFFFFFF) + 1) >> d
-    return [
-        (t_idx * (ab & (t_idx >> cd))) & 0xFF,
-        (t_idx | (t_idx % ab_nz) | (t_idx % cd2)) & 0xFF,
-        (p0 if cond0 != 0 else p1) & 0xFF,
-        (t_idx * ((t_idx >> a) | (t_idx >> b)) & cd) & 0xFF,
-        (((t_idx * a) & (t_idx >> b)) | ((t_idx * c) & (t_idx >> d))) & 0xFF,
-    ]
 
 
 @pytest.fixture(scope="module")

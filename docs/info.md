@@ -44,13 +44,20 @@ Extended Play of some of the 2011's BYTEBEAT greatest hits on-a-chip:
 
 The unified XLS core runs single-cycle at `32.000 kHz` (`31.25 µs` period, zero multicycle SDC), digitizing 4× analog CV inputs (`a = ua[0]`, `b = ua[1]`, `c = ua[2]`, `d = ua[3]`) via four on-chip **4-bit resistive-summing ramp ADCs** (`r2r_ladder_4bit_sum`, `16`-step ramp → `2.000 kHz` parameter refresh) and computing 5 concurrent 8-bit PCM bytebeat streams at exact `8.000 kHz` (`32.000 kHz / 4`):
 
-| Track (`ui` sel) | Formula | Original Params |
-| ---------------- | ------- | --------------- |
-| `0` | `t*({b,a}&t>>{d,c})` | `a=0xa,b=0x2,c=0xa,d=0x0` |
-| `1` | `t\|t%{b,a}\|t%(2+{d,c})` | `a=0xf,b=0xf,c=0xf,d=0xf` |
+| Track (`ui` sel) | Formula (4-bit LUT-quantized knobs) | Canonical Knobs |
+| ---------------- | ----------------------------------- | --------------- |
+| `0` | `t*(THE42_MASK_LUT[a]&t>>c)` | `a=0xa` (`42`), `c=0xa` (`10`) |
+| `1` | `t\|t%FRACTAL_M0_LUT[a]\|t%FRACTAL_M1_LUT[c]` | `a=0xf` (`255`), `c=0xa` (`257`) |
 | `2` | `t>>a&b?t>>c:-t>>d` | `a=0x6,b=0x1,c=0x5,d=0x4` |
-| `3` | `t*(t>>a\|t>>b)&{d,c}` | `a=0x9,b=0xd,c=0x0,d=0x1` |
+| `3` | `t*(t>>a\|t>>b)&ATUNE_MASK_LUT[c]` | `a=0x9,b=0xd,c=0x0` (`16`) or `c=0xa` (`123`) |
 | `4` | `t*a&(t>>b)\|t*c&(t>>d)` | `a=0x5,b=0x7,c=0x3,d=0xa` |
+
+Per-formula 16-entry LUTs (strictly ascending, zero dead zones):
+
+- `THE42_MASK_LUT[a]`: `[14, 18, 21, 23, 26, 29, 30, 35, 37, 39, 42, 46, 54, 63, 123, 255]`
+- `FRACTAL_M0_LUT[a]`: `[3, 5, 7, 15, 31, 63, 85, 113, 127, 171, 191, 223, 241, 251, 253, 255]`
+- `FRACTAL_M1_LUT[c]`: `[9, 17, 33, 65, 97, 129, 161, 193, 225, 251, 257, 259, 271, 319, 385, 511]`
+- `ATUNE_MASK_LUT[c]`: `[16, 24, 32, 46, 55, 63, 64, 85, 96, 111, 123, 127, 160, 192, 219, 255]`
 
 ### Operating & Characterization Modes (`ui[4:2]`)
 
