@@ -5,7 +5,7 @@
 // `DAC_SEL`, & `DEBUG_MODE`).
 // Composes 4x 4-bit ramp ADCs (`adc_ramp::AdcState::step` via #[extern_verilog]),
 // `N_TRACKS` canonical bytebeat formulas from `src/bytebeat.x` (single shared `t: u32` counter
-// enabling XLS cross-track CSE via `unroll_for!`), and `N_DAC` 8-bit poly R-2R DACs
+// enabling XLS cross-track CSE via `bytebeat::samples<N_TRACKS>`), and `N_DAC` 8-bit poly R-2R DACs
 // (`dac::r2r_dac_bank<N_DAC>` via #[extern_verilog]) with combinational `en` standby power-gating.
 //
 // Specialized by thin target top wrappers:
