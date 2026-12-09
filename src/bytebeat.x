@@ -36,6 +36,23 @@ pub fn fractaltrees(t: u32, m0: u8, m1: u9) -> u8 {
     s as u8
 }
 
+#[test]
+fn fractaltrees_mod_test() {
+    // Verify zero-guards (m0 == 0 -> 1, m1 == 0 -> 1) and iterative_div_mod parity with %.
+    for (t, _): (u32, ()) in u32:0..u32:64 {
+        for (m0, _): (u8, ()) in u8:0..u8:8 {
+            let m0_nz = if m0 == u8:0 { u32:1 } else { m0 as u32 };
+            let expected = (t | (t % m0_nz) | (t % u32:257)) as u8;
+            assert_eq(fractaltrees(t, m0, u9:257), expected);
+        }(());
+        assert_eq(fractaltrees(t, u8:255, u9:0), (t | (t % u32:255)) as u8);
+    }(());
+    // Large t with canonical divisors (255, 257).
+    let t_hi = u32:0x12345678;
+    let canon_hi = (t_hi | (t_hi % u32:255) | (t_hi % u32:257)) as u8;
+    assert_eq(fractaltrees(t_hi, FRACTAL_M0_LUT[15], FRACTAL_M1_LUT[10]), canon_hi);
+}
+
 pub fn untitleddroid(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
     let cond0 = t >> (a as u32) & (b as u32);
     let p0 = t >> (c as u32);
@@ -91,23 +108,6 @@ fn lut_invariants_test() {
             assert_eq(ATUNE_MASK_LUT[i - u32:1] < mat, true);
         };
     }(());
-}
-
-#[test]
-fn fractaltrees_mod_test() {
-    // Verify zero-guards (m0 == 0 -> 1, m1 == 0 -> 1) and iterative_div_mod parity with %.
-    for (t, _): (u32, ()) in u32:0..u32:64 {
-        for (m0, _): (u8, ()) in u8:0..u8:8 {
-            let m0_nz = if m0 == u8:0 { u32:1 } else { m0 as u32 };
-            let expected = (t | (t % m0_nz) | (t % u32:257)) as u8;
-            assert_eq(fractaltrees(t, m0, u9:257), expected);
-        }(());
-        assert_eq(fractaltrees(t, u8:255, u9:0), (t | (t % u32:255)) as u8);
-    }(());
-    // Large t with canonical divisors (255, 257).
-    let t_hi = u32:0x12345678;
-    let canon_hi = (t_hi | (t_hi % u32:255) | (t_hi % u32:257)) as u8;
-    assert_eq(fractaltrees(t_hi, FRACTAL_M0_LUT[15], FRACTAL_M1_LUT[10]), canon_hi);
 }
 
 #[test]
