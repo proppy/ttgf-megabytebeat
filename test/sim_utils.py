@@ -196,16 +196,51 @@ def write_wav_16bit(path: Path, voltages: list[float], vdd: float) -> None:
         wf.writeframes(pcm.tobytes())
 
 
+_CHILD_PATH_ENV_VARS: tuple[tuple[str, bool], ...] = (
+    ("SPEF_FILE", True),
+    ("R2R_SPICE", False),
+    ("ADC_R2R_SPICE", False),
+    ("PDK_ROOT", False),
+)
+
+
+def _resolve_env_path(raw: str, *, allow_disable: bool = False) -> str:
+    """Resolve a relative or `~`-prefixed path env var before cocotb changes CWD.
+
+    Checks caller CWD first, then `REPO_ROOT`. Nonexistent relative paths and
+    SPEF disable sentinels (`allow_disable=True`) are returned untouched so
+    downstream validators still fail loudly or honor explicit disable values.
+    """
+    stripped = raw.strip()
+    if not stripped:
+        return raw
+    if allow_disable and stripped.lower() in _SPEF_DISABLE_VALUES:
+        return stripped
+    p = Path(stripped).expanduser()
+    if p.is_absolute():
+        return str(p.resolve()) if p.exists() else str(p)
+    cwd_cand = Path.cwd() / p
+    if cwd_cand.exists():
+        return str(cwd_cand.resolve())
+    repo_cand = REPO_ROOT / p
+    if repo_cand.exists():
+        return str(repo_cand.resolve())
+    return raw
+
+
 def resolve_variant_spef(variant: VariantConfig) -> Path | None:
     """Resolve optional post-PnR SPEF for `variant`, never cross-contaminating TT/ISHI-KAI."""
     env_spef = os.environ.get("SPEF_FILE", "").strip()
     if env_spef:
         if env_spef.lower() in _SPEF_DISABLE_VALUES:
             return None
-        found = dac_mod.find_spef(Path(env_spef))
+        cand = Path(env_spef).expanduser()
+        found = dac_mod.find_spef(cand)
+        if found is None and not cand.is_absolute():
+            found = dac_mod.find_spef(REPO_ROOT / cand)
         if found is None:
             raise FileNotFoundError(f"SPEF_FILE requested but not found: {env_spef}")
-        return found
+        return found.resolve()
     if os.environ.get("GATES") == "yes" and variant.spef_default.exists():
         return dac_mod.find_spef(variant.spef_default)
     return None
@@ -290,7 +325,9 @@ def resolve_variant_sources(
         pdk_env = os.environ.get("PDK_ROOT", "").strip()
         if not pdk_env:
             raise RuntimeError("GATES=yes requires PDK_ROOT to be set for GF180MCU stdcell Verilog")
-        stdcell_dir = Path(pdk_env) / "gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog"
+        stdcell_dir = (
+            Path(_resolve_env_path(pdk_env)) / "gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog"
+        )
         primitives_v = stdcell_dir / "primitives.v"
         stdcells_v = stdcell_dir / "gf180mcu_fd_sc_mcu7t5v0.v"
         for p in (primitives_v, stdcells_v):
@@ -521,6 +558,15 @@ def run_cocotb_test(
         env["SDF_TIMING"] = validated_timing or "max"
     if extra_env:
         env.update(extra_env)
+
+    # Resolve path env vars consumed inside the cocotb child process (which runs with
+    # CWD = `test/sim_build/<variant>_<sim>_<mode>/`) against caller CWD / `REPO_ROOT`.
+    for key, allow_disable in _CHILD_PATH_ENV_VARS:
+        raw = env.get(key)
+        if raw is None:
+            raw = os.environ.get(key)
+        if raw is not None and raw.strip():
+            env[key] = _resolve_env_path(raw, allow_disable=allow_disable)
 
     env_overrides = dict(env)
     if test_filter is not None:

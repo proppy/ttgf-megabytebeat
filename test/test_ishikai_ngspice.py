@@ -99,10 +99,14 @@ class CosimRun:
 def _resolve_core_rtl(gen_dir: Path) -> Path:
     explicit = os.environ.get("COSIM_CORE_RTL", "").strip()
     if explicit:
-        path = Path(explicit)
+        path = Path(explicit).expanduser()
+        if not path.is_file() and not path.is_absolute():
+            repo_cand = REPO_ROOT / path
+            if repo_cand.is_file():
+                return repo_cand.resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Missing COSIM_CORE_RTL: {path}")
-        return path
+        return path.resolve()
     for cand in (
         SRC_DIR / "megabytebeat.v",
         SRC_DIR / "megabytebeat.sv",
@@ -130,7 +134,11 @@ def _resolve_cosim_spef(gen_dir: Path) -> Path | None:
     if env_spef.lower() in ("0", "none", "off", "false"):
         return None
     if env_spef:
-        return dac.find_spef(Path(env_spef))
+        cand = Path(env_spef).expanduser()
+        found = dac.find_spef(cand)
+        if found is None and not cand.is_absolute():
+            found = dac.find_spef(REPO_ROOT / cand)
+        return found.resolve() if found is not None else None
     for cand in (REPO_ROOT / "ishikai/final/spef", gen_dir / "final/spef"):
         if cand.is_dir():
             found = dac.find_spef(cand)

@@ -70,6 +70,19 @@ def find_r2r_instances(dut, width: int) -> list[tuple[str, dict]]:
     return [(full, children) for full, _, children in find_r2r_handles(dut, width)]
 
 
+def _resolve_candidate_path(raw: Path | str) -> Path:
+    """Expand `~` and resolve existing CWD- or `REPO_ROOT`-relative paths to absolute `Path`."""
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p.resolve() if p.exists() else p
+    if p.exists():
+        return p.resolve()
+    repo_cand = REPO_ROOT / p
+    if repo_cand.exists():
+        return repo_cand.resolve()
+    return p
+
+
 def _check_ams_prereqs(dut, label: str) -> Path | None:
     """Return GF180MCU `PDK_ROOT` if `cocotbext-ams` + `libngspice0` + PDK are available."""
     mode = os.environ.get("AMS_NGSPICE", "auto").strip().lower()
@@ -96,7 +109,7 @@ def _check_ams_prereqs(dut, label: str) -> Path | None:
     if not pdk_root_env:
         _missing("PDK_ROOT is not set")
         return None
-    pdk_root = Path(pdk_root_env)
+    pdk_root = _resolve_candidate_path(pdk_root_env)
     missing_pdk = [str(p) for p in gf180.ngspice_pdk_files(pdk_root) if not p.is_file()]
     if missing_pdk:
         _missing(f"GF180MCU PDK SPICE files missing: {missing_pdk}")
@@ -110,15 +123,22 @@ _SPEF_DISABLE_VALUES = frozenset({"0", "none", "off", "false"})
 def _resolve_spef_path(spef_path: Path | None, *, auto_spef: bool) -> Path | None:
     """Resolve optional post-PnR SPEF file with explicit disable and variant-safe fallback."""
     if spef_path is not None:
-        return dac.find_spef(spef_path)
+        cand = Path(spef_path).expanduser()
+        found = dac.find_spef(cand)
+        if found is None and not cand.is_absolute():
+            found = dac.find_spef(REPO_ROOT / cand)
+        return found.resolve() if found is not None else None
     env_spef = os.environ.get("SPEF_FILE", "").strip()
     if env_spef:
         if env_spef.lower() in _SPEF_DISABLE_VALUES:
             return None
-        found = dac.find_spef(Path(env_spef))
+        cand = Path(env_spef).expanduser()
+        found = dac.find_spef(cand)
+        if found is None and not cand.is_absolute():
+            found = dac.find_spef(REPO_ROOT / cand)
         if found is None:
             raise FileNotFoundError(f"SPEF_FILE requested but not found: {env_spef}")
-        return found
+        return found.resolve()
     if auto_spef and os.environ.get("GATES") == "yes":
         return dac.find_spef(None)
     return None
@@ -216,7 +236,10 @@ class DacAmsBridge:
         mode = os.environ.get("AMS_NGSPICE", "auto").strip().lower()
         require = mode in ("1", "true", "yes", "on", "require")
 
-        spice_path = dac.find_spice(r2r_spice)
+        explicit_spice = _resolve_candidate_path(r2r_spice) if r2r_spice is not None else None
+        if explicit_spice is None and (env_r2r := os.environ.get("R2R_SPICE", "").strip()):
+            explicit_spice = _resolve_candidate_path(env_r2r)
+        spice_path = dac.find_spice(explicit_spice)
         if spice_path is None and r2r_spice is None and not os.environ.get("R2R_SPICE"):
             if analog.kf is not None:
                 s, cell, pins = dac.build_dac()
@@ -546,7 +569,10 @@ class AdcAmsBridge:
         mode = os.environ.get("AMS_NGSPICE", "auto").strip().lower()
         require = mode in ("1", "true", "yes", "on", "require")
 
-        spice_path = adc.find_spice(r2r_spice)
+        explicit_spice = _resolve_candidate_path(r2r_spice) if r2r_spice is not None else None
+        if explicit_spice is None and (env_adc := os.environ.get("ADC_R2R_SPICE", "").strip()):
+            explicit_spice = _resolve_candidate_path(env_adc)
+        spice_path = adc.find_spice(explicit_spice)
         if spice_path is None and r2r_spice is None and not os.environ.get("ADC_R2R_SPICE"):
             if analog.kf is not None:
                 s, cell, pins = adc.build_adc()
