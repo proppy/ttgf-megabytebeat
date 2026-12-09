@@ -13,6 +13,7 @@ from cocotb.triggers import FallingEdge, RisingEdge, Timer
 from cocotb_tools.runner import get_runner
 
 from analog_model import R2RAdcModel, R2RDacModel
+from formulas import eval_tracks
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -51,19 +52,6 @@ endmodule
 """
 
 _DEFAULT_PARAMS = (10, 2, 10, 0)
-
-
-def _bytebeat_5tracks(t: int, a: int, b: int, c: int, d: int) -> list[int]:
-    ab = (b << 4) | a
-    ab_nz = 1 if ab == 0 else ab
-    cd = (d << 4) | c
-    t0 = (t * (ab & (t >> cd))) & 0xFF
-    t1 = (t | (t % ab_nz) | (t % (cd + 2))) & 0xFF
-    cond = (t >> a) & b
-    t2 = ((t >> c) if cond != 0 else (((~t + 1) & 0xFFFFFFFF) >> d)) & 0xFF
-    t3 = (t * ((t >> a) | (t >> b)) & cd) & 0xFF
-    t4 = (((t * a) & (t >> b)) | ((t * c) & (t >> d))) & 0xFF
-    return [t0, t1, t2, t3, t4]
 
 
 def _unpack_pcm(pcm_bus: int) -> list[int]:
@@ -155,7 +143,7 @@ class _MacroHarness:
                 self._active_params = _DEFAULT_PARAMS
             sample_tick = (self.tick % 4) == 3
             if sample_tick:
-                self._held_pcm = _bytebeat_5tracks(self.t, *self._active_params)
+                self._held_pcm = eval_tracks(self.t, *self._active_params, raw_mode=False)
 
             if t_rst_now:
                 self.t = 0
