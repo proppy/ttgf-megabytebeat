@@ -75,18 +75,27 @@ jobs:
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat
 
-      - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x)
+      - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x, ishikai_megabytebeat.x)
         run: |
           XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
-          for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x; do
+          for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x ishikai/ishikai_megabytebeat.x; do
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
+
+      - name: Run Python formula & LUT unit tests (pytest)
+        run: uv run pytest test/test_formulas.py -v
 
       - name: Run input_sync unit tests (cocotb + pytest)
         run: uv run pytest test/test_input_sync.py -v
 
       - name: Run LEF antenna unit tests (pytest)
         run: uv run pytest test/test_lef_antenna.py -v
+
+      - name: Run parametric WAV + 3.3V cocotbext-ams verification for TT (all 5 tracks)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          AMS_NGSPICE: "1"
+        run: uv run pytest test/test_wav.py -k "tt" -v
 
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
@@ -114,4 +123,4 @@ jobs:
             test/tb.fst
             test/tb.vcd
             test/results.xml
-            test/output/*
+            test/output/**

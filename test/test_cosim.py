@@ -32,10 +32,10 @@ import adc  # noqa: E402
 import analog  # noqa: E402
 import chip  # noqa: E402
 import dac  # noqa: E402
-from formulas import eval_tracks as _eval_tracks_py  # noqa: E402
+from formulas import eval_tracks_24 as _eval_tracks_py  # noqa: E402
 import gf180  # noqa: E402
 
-TRACKS = 5
+TRACKS = 8
 # Expected Eurorack divider gain: R_load / (R_dac_out + R_prot + R_load) = 100k / (20.70k + 1k + 100k)
 EURO_GAIN = 100_000.0 / (20_700.0 + 1_000.0 + 100_000.0)
 EURO_LSB_V = (4.9803 * EURO_GAIN) / 255.0
@@ -311,10 +311,10 @@ def cosim_run() -> CosimRun:
 
 
 def test_reset_standby_power_gating(cosim_run: CosimRun):
-    """Verify reset clamps all 5 DAC outputs to ~0 V with < 5 uA total core standby current."""
+    """Verify reset clamps all 8 DAC outputs to ~0 V with < 5 uA total core standby current."""
     r_rst = cosim_run.row_at(45.0)
     reset_v = max(abs(cosim_run.sig(r_rst, 22 + k)) for k in range(TRACKS))
-    reset_idd_ua = abs(cosim_run.sig(r_rst, 27)) * 1e6
+    reset_idd_ua = abs(cosim_run.sig(r_rst, 22 + TRACKS)) * 1e6
     assert reset_v < 0.005, f"Reset standby DAC voltage {reset_v:.4f} V >= 5 mV"
     assert reset_idd_ua < 5.0, f"Reset standby supply current {reset_idd_ua:.2f} uA >= 5 uA"
 
@@ -348,7 +348,7 @@ def test_eurorack_esd_clamp_and_schmitt_hysteresis(cosim_run: CosimRun):
 
 
 def test_end_to_end_bytebeat_analog_waveform(cosim_run: CosimRun):
-    """Verify all 5 analog Eurorack DAC outputs match Python reference within < 1.0 LSB."""
+    """Verify all 8 simultaneous Side A Eurorack DAC outputs match Python reference within < 1.0 LSB."""
     tick_times_us = cosim_run.sample_tick_times_us()
     assert len(tick_times_us) >= 12, f"Expected >=12 sample_tick pulses, got {len(tick_times_us)}"
 

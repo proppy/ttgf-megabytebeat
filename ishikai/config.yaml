@@ -1,6 +1,10 @@
 meta:
   version: 3
   flow: Classic
+  substituting_steps:
+    # Run a 2nd post-GRT slew/cap repair pass after post-GRT hold repair so residual and
+    # hold-buffer-induced slew violations are cleared to 0 before DetailedRouting.
+    +OpenROAD.ResizerTimingPostGRT: OpenROAD.RepairDesignPostGRT
 
 DESIGN_NAME: megabytebeat_macro
 VERILOG_FILES:
@@ -110,6 +114,11 @@ EXTRA_EXCLUDED_CELLS:
 # Placement / routing tuning
 # Repair design slew/cap against slow corner with realistic OpenRCX wire cap (0.22 fF/um)
 # Units match GF180MCU Liberty: Ohm/um and pF/um (fixed in open-pdks#582 / PDK 2fdf40d5)
+# GF180MCU PDK default MAX_CAPACITANCE_CONSTRAINT (0.2 pF) is smaller than buf_1 (0.246 pF)
+# and contradicts its own CTS_MAX_CAP (0.5 pF), causing cross-macro clkbuf_8 repeaters
+# (Liberty max_cap = 1.974 pF) to fail at 0.21-0.26 pF; 0.5 pF matches CTS_MAX_CAP while
+# OpenSTA still enforces every weaker cell's Liberty max_capacitance and 3.0 ns max_transition.
+MAX_CAPACITANCE_CONSTRAINT: 0.5
 DEFAULT_CORNER: nom_ss_125C_4v50
 DESIGN_REPAIR_MAX_SLEW_PCT: 40
 RUN_POST_GRT_DESIGN_REPAIR: True
@@ -117,6 +126,8 @@ RUN_POST_GRT_RESIZER_TIMING: True
 GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 20
 GRT_DESIGN_REPAIR_MAX_CAP_PCT: 20
 CTS_DISTANCE_BETWEEN_BUFFERS: 80
+CTS_SINK_CLUSTERING_SIZE: 8
+CTS_SINK_CLUSTERING_MAX_DIAMETER: 100
 LAYERS_RC:
   "*":
     Metal2: {res: 0.225636, cap: 0.00022}

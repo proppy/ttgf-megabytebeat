@@ -27,13 +27,16 @@ module test_cosim_tb (
     output wire [7:0] dac_d_1,
     output wire [7:0] dac_d_2,
     output wire [7:0] dac_d_3,
-    output wire [7:0] dac_d_4
+    output wire [7:0] dac_d_4,
+    output wire [7:0] dac_d_5,
+    output wire [7:0] dac_d_6,
+    output wire [7:0] dac_d_7
 );
-    // Instantiate the real 5-DAC ISHI-KAI macro (`ishikai/megabytebeat_macro.sv`), driving SPICE
+    // Instantiate the real 8-DAC ISHI-KAI macro (`ishikai/megabytebeat_macro.sv`), driving SPICE
     // comparator outputs onto `ua[3:0]` (`r2r_ladder_4bit_sum` forwards `sum_in` under -DSIM)
-    // and feeding the Eurorack Schmitt-trigger pad (`bpm_in`) into `step_in` (free-run mode).
-    wire [8:0] ua;
-    wire       vdd_bb_hi_s, vss_lo_s;
+    // and feeding the Eurorack Schmitt-trigger pad (`bpm_in`) into `step_in` (free-run Side A).
+    wire [11:0] ua;
+    wire        vdd_bb_hi_s, vss_lo_s;
     assign ua[3:0] = {cmp_3, cmp_2, cmp_1, cmp_0};
     megabytebeat_macro u_dut (
         .clk        (clk),
@@ -42,20 +45,24 @@ module test_cosim_tb (
         .step_in    (bpm_in),
         .step_mode  (1'b0),
         .t_reset    (1'b0),
+        .side       (2'b00),
         .ua         (ua),
         .vdd_bb_hi_s(vdd_bb_hi_s),
         .vss_lo_s   (vss_lo_s)
     );
-    wire _unused_macro = &{ua[8:4], vdd_bb_hi_s, vss_lo_s, 1'b0};
+    wire _unused_macro = &{ua[11:4], vdd_bb_hi_s, vss_lo_s, 1'b0};
 
     // Tap the real XLS ramp-ADC step (path auto-discovered by test_cosim.py via chip.py)
-    // and registered 5-track DAC codes straight from `u_dut`.
+    // and registered 8-track Side A DAC codes straight from `u_dut`.
     assign adc_step = `COSIM_ADC0_INST.step;
     assign dac_d_0  = u_dut.analog_en ? u_dut.pcm_bus[7:0]   : 8'h00;
     assign dac_d_1  = u_dut.analog_en ? u_dut.pcm_bus[15:8]  : 8'h00;
     assign dac_d_2  = u_dut.analog_en ? u_dut.pcm_bus[23:16] : 8'h00;
     assign dac_d_3  = u_dut.analog_en ? u_dut.pcm_bus[31:24] : 8'h00;
     assign dac_d_4  = u_dut.analog_en ? u_dut.pcm_bus[39:32] : 8'h00;
+    assign dac_d_5  = u_dut.analog_en ? u_dut.pcm_bus[47:40] : 8'h00;
+    assign dac_d_6  = u_dut.analog_en ? u_dut.pcm_bus[55:48] : 8'h00;
+    assign dac_d_7  = u_dut.analog_en ? u_dut.pcm_bus[63:56] : 8'h00;
 
     // Passive debug monitor mirroring 1-tick pipelined `AdcState` (`cmp_q` + `primed`) on `u_dut.gclk`.
     reg [3:0]  adc_cmp_q   = 4'd0;
