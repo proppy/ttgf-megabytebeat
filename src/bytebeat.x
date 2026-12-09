@@ -149,12 +149,13 @@ fn lut_zero_dead_zones_test() {
     }(());
 }
 
-pub const N_TRACKS_16: u32 = u32:16;
+pub const N_TRACKS_24: u32 = u32:24;
 
-// Canonical default parameter presets packed LSB-first as `{d, c, b, a}` (`u16`) for Tracks 0..15.
-// Tracks 0, 1, and 3 use the LUT indices from `THE42_MASK_LUT`, `FRACTAL_M0_LUT`/`FRACTAL_M1_LUT`,
-// and `ATUNE_MASK_LUT`.
-pub const DEFAULT_PARAMS_16: u16[N_TRACKS_16] = u16[N_TRACKS_16]:[
+// Canonical default parameter presets packed LSB-first as `{d, c, b, a}` (`u16`) for Tracks 0..23:
+//   - Side A (0..7):  5 TT hits (LUTs on 0/1/3) + 3 canonical 2011 tracks
+//   - Side B (8..15): 5 canonical 2011 + 3 Dollchan R=2 tracks
+//   - Bonus (16..23): 4 vetted bonus tracks + 2 1st-video classics + 2 DMM ramp/staircase tracks
+pub const DEFAULT_PARAMS_24: u16[N_TRACKS_24] = u16[N_TRACKS_24]:[
     u16:0x0a2a,  // 0:  the42melody            (a=10->42, b=2,  c=10, d=0)
     u16:0x0a0f,  // 1:  fractaltrees           (a=15->255, b=0, c=10->257, d=0)
     u16:0x4516,  // 2:  untitleddroid          (a=6,  b=1,  c=5,  d=4)
@@ -171,6 +172,14 @@ pub const DEFAULT_PARAMS_16: u16[N_TRACKS_16] = u16[N_TRACKS_16]:[
     u16:0x3af6,  // 13: neurofunk              (a=6,  b=15, c=10, d=3)
     u16:0x9845,  // 14: aliens_encounter_drums (a=5,  b=4,  c=8,  d=9)
     u16:0x5599,  // 15: child_swings           (a=9,  b=9,  c=5,  d=5)
+    u16:0xa248,  // 16: stephth_drums          (a=8,  b=4,  c=2,  d=10)
+    u16:0xf38b,  // 17: tejeez_123             (a=11, b=8,  c=3,  d=15)
+    u16:0x0c84,  // 18: eight_bit_echo         (a=4,  b=8,  c=12, d=0)
+    u16:0x8846,  // 19: hard_level             (a=6,  b=4,  c=8,  d=8)
+    u16:0x4785,  // 20: tejeez_1st             (a=5,  b=8,  c=7,  d=4)
+    u16:0x66d9,  // 21: visy_1st               (a=9,  b=13, c=6,  d=6)
+    u16:0x0000,  // 22: dmm_ramp               (a=0 -> t as u8; a=1..15 -> t >> a)
+    u16:0x0000,  // 23: dmm_staircase          (t[8+:u8] grain-stepped DMM DC staircase)
 ];
 
 // Zero-divider exact `x % 255` for `u32` via base-256 byte-sum folding (2^8 == 1 mod 255).
@@ -328,26 +337,137 @@ pub fn child_swings(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
     s as u8
 }
 
-// Dispatch a single track by compile-time index so `samples<N_TRACKS>` can use `unroll_for!`
+// Track 16 (Bonus 0): Sierpinski Drums — `(t*9&t>>4|t*5&t>>7|t*3&t/1024)-1` (stephth, 2011)
+pub fn stephth_drums(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    let t0 = t as u8;
+    let v0 = (t0 * ((a as u8) + u8:1)) & ((t >> u32:4) as u8);
+    let v1 = (t0 * ((b as u8) + u8:1)) & ((t >> u32:7) as u8);
+    let v2 = (t0 * ((c as u8) + u8:1)) & ((t >> (d as u32)) as u8);
+    let s = (v0 | v1 | v2) - u8:1;
+    s as u8
+}
+
+// Track 17 (Bonus 1): Tejeez 123 — `t*(((t>>11)&(t>>8))&(123&(t>>3)))` (tejeez, 2011, 1st Video #4)
+pub fn tejeez_123(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    let m = ((d as u8) << u8:3) | u8:3;
+    let ta = (t >> (a as u32)) as u8;
+    let tb = (t >> (b as u32)) as u8;
+    let tc = (t >> (c as u32)) as u8;
+    let s = (t as u8) * ((ta & tb) & (m & tc));
+    s as u8
+}
+
+// Track 18 (Bonus 2): The 8-Bit Echo — `(t-(t>>4&t>>8)&t>>12)-1` (r/bytebeat, 2014, 0-mul)
+pub fn eight_bit_echo(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    let ta = (t >> (a as u32)) as u8;
+    let tb = (t >> (b as u32)) as u8;
+    let tc = (t >> (c as u32)) as u8;
+    let s = (((t as u8) - (ta & tb)) & tc) - ((d as u8) + u8:1);
+    s as u8
+}
+
+// Track 19 (Bonus 3): Hard Level — `t*(t&16384?7:5)*(5-(3&t>>8))>>(3&-t>>(t&4096?2:16))|t>>(t&16384?t&4096?3:4:3)` (SthephanShi, 2017)
+pub fn hard_level(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    // p in [1..16], e in [2..5] -> pe <= 80 (u7). Shift in [0..3] -> exact u11 narrow multiply.
+    let neg_t = (!t) + u32:1;
+    let p = if t[14+:u1] != u1:0 { (a as u5) + u5:1 } else { (b as u5) + u5:1 };
+    let e = u5:5 - (((t >> (c as u32)) as u5) & u5:3);
+    let pe = (p as u8) * (e as u8);
+    let sh_src = if t[12+:u1] != u1:0 { u32:2 } else { (d as u32) + u32:8 };
+    let sh = ((neg_t >> sh_src) & u32:3) as u11;
+    let dr = if t[14+:u1] != u1:0 && t[12+:u1] == u1:0 { t[4+:u8] } else { t[3+:u8] };
+    let s = (((t[0+:u11] * (pe as u11)) >> sh) as u8) | dr;
+    s as u8
+}
+
+// Track 20 (Bonus 4): 1st Video #2 — `(t*(t>>5|t>>8))>>(t>>16)` (tejeez, 2011; shift masked by c&7)
+pub fn tejeez_1st(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    // Shift in [0..7] observes bits [14:0] of `t * (ta | tb)` -> exact u15 narrow multiply.
+    let ta = (t >> (a as u32))[0+:u15];
+    let tb = (t >> (b as u32))[0+:u15];
+    let sh_mask = (c & u4:7) as u32;
+    let sh = ((t >> ((d as u32) + u32:12)) & sh_mask) as u15;
+    let s = (t[0+:u15] * (ta | tb)) >> sh;
+    s as u8
+}
+
+// Track 21 (Bonus 5): 1st Video #3 — `t*((t>>9|t>>13)&25&t>>6)` (visy, 2011)
+pub fn visy_1st(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+    let m = ((d as u8) << u8:2) | u8:1;
+    let ta = (t >> (a as u32)) as u8;
+    let tb = (t >> (b as u32)) as u8;
+    let tc = (t >> (c as u32)) as u8;
+    let s = (t as u8) * ((ta | tb) & m & tc);
+    s as u8
+}
+
+// Track 22 (Bonus 6): DMM / scope sawtooth ramp — `(t >> a) as u8` (`a=0` -> 31.25 Hz full-speed sweep)
+pub fn dmm_ramp(t: u32, a: u4) -> u8 {
+    let s = t >> (a as u32);
+    s as u8
+}
+
+// Track 23 (Bonus 7): DMM grain-stepped DC staircase — `t[8+:u8]` (holds DC in step_mode=1, +1 LSB per step_in)
+pub fn dmm_staircase(t: u32) -> u8 {
+    t[8+:u8]
+}
+
+// Exhaustive 24-track catalog across Side A (0..7), Side B (8..15), and Bonus + DMM (16..23).
+pub enum Track : u5 {
+    THE42_MELODY = 0,
+    FRACTAL_TREES = 1,
+    UNTITLED_DROID = 2,
+    A_TUNE_TO_SHARE = 3,
+    SIERPINSKI_HARMONY = 4,
+    VIZNUT_ORIG = 5,
+    LOST_IN_SPACE = 6,
+    VIZNUT_MELODY = 7,
+    RRROLA_CA98 = 8,
+    STREET_SURFER = 9,
+    VIZNUT_XPANSIVE_VARJO = 10,
+    STIMMER_MELODY = 11,
+    CROWD = 12,
+    NEUROFUNK = 13,
+    ALIENS_ENCOUNTER_DRUMS = 14,
+    CHILD_SWINGS = 15,
+    STEPHTH_DRUMS = 16,
+    TEJEEZ_123 = 17,
+    EIGHT_BIT_ECHO = 18,
+    HARD_LEVEL = 19,
+    TEJEEZ_1ST = 20,
+    VISY_1ST = 21,
+    DMM_RAMP = 22,
+    DMM_STAIRCASE = 23,
+}
+
+// Dispatch a single track by compile-time `Track` enum so `samples<N_TRACKS>` can use `unroll_for!`
 // and let XLS instantiate only tracks `0..N_TRACKS-1` for each target specialization.
-pub fn track_sample(track: u32, t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+pub fn track_sample(track: Track, t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
     match track {
-        u32:0 => the42melody(t, THE42_MASK_LUT[a], c as u8),
-        u32:1 => fractaltrees(t, FRACTAL_M0_LUT[a], FRACTAL_M1_LUT[c]),
-        u32:2 => untitleddroid(t, a, b, c, d),
-        u32:3 => atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
-        u32:4 => sierpinskiharmony(t, a, b, c, d),
-        u32:5 => viznut_orig(t, a, b, c, d),
-        u32:6 => lost_in_space(t, a, b, c, d),
-        u32:7 => viznut_melody(t, a, b, c, d),
-        u32:8 => rrrola_ca98(t, a, b, c, d),
-        u32:9 => street_surfer(t, a, b, c, d),
-        u32:10 => viznut_xpansive_varjo(t, a, b, c, d),
-        u32:11 => stimmer_melody(t, a, b, c, d),
-        u32:12 => crowd(t, a, b, c, d),
-        u32:13 => neurofunk(t, a, b, c, d),
-        u32:14 => aliens_encounter_drums(t, a, b, c, d),
-        _ => child_swings(t, a, b, c, d),
+        Track::THE42_MELODY => the42melody(t, THE42_MASK_LUT[a], c as u8),
+        Track::FRACTAL_TREES => fractaltrees(t, FRACTAL_M0_LUT[a], FRACTAL_M1_LUT[c]),
+        Track::UNTITLED_DROID => untitleddroid(t, a, b, c, d),
+        Track::A_TUNE_TO_SHARE => atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
+        Track::SIERPINSKI_HARMONY => sierpinskiharmony(t, a, b, c, d),
+        Track::VIZNUT_ORIG => viznut_orig(t, a, b, c, d),
+        Track::LOST_IN_SPACE => lost_in_space(t, a, b, c, d),
+        Track::VIZNUT_MELODY => viznut_melody(t, a, b, c, d),
+        Track::RRROLA_CA98 => rrrola_ca98(t, a, b, c, d),
+        Track::STREET_SURFER => street_surfer(t, a, b, c, d),
+        Track::VIZNUT_XPANSIVE_VARJO => viznut_xpansive_varjo(t, a, b, c, d),
+        Track::STIMMER_MELODY => stimmer_melody(t, a, b, c, d),
+        Track::CROWD => crowd(t, a, b, c, d),
+        Track::NEUROFUNK => neurofunk(t, a, b, c, d),
+        Track::ALIENS_ENCOUNTER_DRUMS => aliens_encounter_drums(t, a, b, c, d),
+        Track::CHILD_SWINGS => child_swings(t, a, b, c, d),
+        Track::STEPHTH_DRUMS => stephth_drums(t, a, b, c, d),
+        Track::TEJEEZ_123 => tejeez_123(t, a, b, c, d),
+        Track::EIGHT_BIT_ECHO => eight_bit_echo(t, a, b, c, d),
+        Track::HARD_LEVEL => hard_level(t, a, b, c, d),
+        Track::TEJEEZ_1ST => tejeez_1st(t, a, b, c, d),
+        Track::VISY_1ST => visy_1st(t, a, b, c, d),
+        Track::DMM_RAMP => dmm_ramp(t, a),
+        Track::DMM_STAIRCASE => dmm_staircase(t),
     }
 }
 
@@ -358,7 +478,7 @@ pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
     let c = packed_params[8+:u4];
     let d = packed_params[12+:u4];
     unroll_for! (i, acc): (u32, u8[N_TRACKS]) in u32:0..N_TRACKS {
-        update(acc, i, track_sample(i, t, a, b, c, d))
+        update(acc, i, track_sample((i as u5) as Track, t, a, b, c, d))
     }(u8[N_TRACKS]:[0, ...])
 }
 
@@ -378,8 +498,8 @@ fn mod255_u32_test() {
 }
 
 #[test]
-fn canonical_16_tracks_bit_exact_test() {
-    // Verify all 16 tracks match canonical 32-bit C/JS expressions at DEFAULT_PARAMS_16
+fn canonical_24_tracks_bit_exact_test() {
+    // Verify all 24 tracks match canonical 32-bit C/JS expressions at DEFAULT_PARAMS_24
     // across low, mid, phrase-boundary, and u32::MAX timestamps.
     let ts = u32[10]:[
         u32:0, u32:1, u32:255, u32:1024, u32:4096, u32:16384, u32:65535,
@@ -390,31 +510,31 @@ fn canonical_16_tracks_bit_exact_test() {
         let nt = !t;
         let neg_t = nt + u32:1;
 
-        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[0])[0], (t * (u32:42 & (t >> u32:10))) as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[0])[0], (t * (u32:42 & (t >> u32:10))) as u8);
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[1])[1],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[1])[1],
             (t | (t % u32:255) | (t % u32:257)) as u8,
         );
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[3])[3],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[3])[3],
             ((t * ((t >> u32:9) | (t >> u32:13))) & u32:16) as u8,
         );
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[5])[5],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[5])[5],
             (t * (((t >> u32:12) | (t >> u32:8)) & (u32:63 & (t >> u32:4)))) as u8,
         );
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[6])[6],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[6])[6],
             (((t * ((t >> u32:8) | (t >> u32:9))) & u32:46 & (t >> u32:8)) ^
              ((t & (t >> u32:13)) | (t >> u32:6))) as u8,
         );
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[7])[7],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[7])[7],
             ((t * ((u32:3 + (u32:1 ^ ((t >> u32:10) & u32:5))) *
                    (u32:5 + (u32:3 & (t >> u32:14))))) >> ((t >> u32:8) & u32:3)) as u8,
         );
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[8])[8],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[8])[8],
             ((t * ((u32:0xca98ca98 >> ((t >> u32:9) & u32:30)) & u32:15)) | (t >> u32:8)) as u8,
         );
         let exp9 = if (t & u32:4096) != u32:0 {
@@ -422,19 +542,19 @@ fn canonical_16_tracks_bit_exact_test() {
         } else {
             (t >> u32:3) | (if (t & u32:8192) != u32:0 { t << u32:2 } else { t })
         };
-        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[9])[9], exp9 as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[9])[9], exp9 as u8);
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[10])[10],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[10])[10],
             ((((t >> u32:7) | t | (t >> u32:6)) * u32:10) +
              (u32:4 * ((t & (t >> u32:13)) | (t >> u32:6)))) as u8,
         );
         let exp11 = (((t * (u32:4 | (u32:7 & (t >> u32:13)))) >> ((nt >> u32:11) & u32:1)) & u32:128) +
                     ((t * ((t >> u32:11) & (t >> u32:13)) * ((nt >> u32:9) & u32:3)) & u32:127);
-        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[11])[11], exp11 as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[11])[11], exp11 as u8);
         let sh12 = (u32:4 - (u32:1 ^ (u32:7 & (t >> u32:19)))) & u32:31;
         let exp12 = ((t << u32:1) ^ (((t << u32:1) + (t >> u32:7)) & (t >> u32:12))) |
                     (t >> sh12) | (t >> u32:7);
-        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[12])[12], exp12 as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[12])[12], exp12 as u8);
         let m13 = (if (t & u32:4096) != u32:0 {
             if (t & u32:65535) < u32:59392 { u32:7 } else { t & u32:7 }
         } else { u32:16 }) + (u32:1 & (t >> u32:14));
@@ -442,22 +562,50 @@ fn canonical_16_tracks_bit_exact_test() {
         let sh13_1 = if (t & u32:16384) != u32:0 {
             if (t & u32:4096) != u32:0 { u32:10 } else { u32:3 }
         } else { u32:2 };
-        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[13])[13], (((t * m13) >> sh13_0) | (t >> sh13_1)) as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[13])[13], (((t * m13) >> sh13_0) | (t >> sh13_1)) as u8);
         let p14 = if (t & u32:16384) != u32:0 { u32:6 } else { u32:5 };
         let e14 = u32:4 - (u32:1 & (t >> u32:8));
         let sh14 = u32:3 & (t >> (if (t & u32:4096) != u32:0 { u32:2 } else { u32:9 }));
         let dr14 = t >> (if (t & u32:4096) != u32:0 { u32:3 } else { u32:4 });
-        assert_eq(samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[14])[14], (((t * p14 * e14) >> sh14) | dr14) as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[14])[14], (((t * p14 * e14) >> sh14) | dr14) as u8);
         assert_eq(
-            samples<N_TRACKS_16>(t, DEFAULT_PARAMS_16[15])[15],
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[15])[15],
             (((t >> u32:9) & (u32:2 * t) & (u32:10 * t)) | ((t >> u32:5) & (u32:6 * t))) as u8,
         );
+        assert_eq(
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[16])[16],
+            ((((t * u32:9) & (t >> u32:4)) | ((t * u32:5) & (t >> u32:7)) |
+              ((t * u32:3) & (t >> u32:10))) - u32:1) as u8,
+        );
+        assert_eq(
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[17])[17],
+            (t * (((t >> u32:11) & (t >> u32:8)) & (u32:123 & (t >> u32:3)))) as u8,
+        );
+        assert_eq(
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[18])[18],
+            (((t - ((t >> u32:4) & (t >> u32:8))) & (t >> u32:12)) - u32:1) as u8,
+        );
+        let p19 = if (t & u32:16384) != u32:0 { u32:7 } else { u32:5 };
+        let e19 = u32:5 - (u32:3 & (t >> u32:8));
+        let sh19 = u32:3 & (neg_t >> (if (t & u32:4096) != u32:0 { u32:2 } else { u32:16 }));
+        let dr19 = t >> (if (t & u32:16384) != u32:0 && (t & u32:4096) == u32:0 { u32:4 } else { u32:3 });
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[19])[19], (((t * p19 * e19) >> sh19) | dr19) as u8);
+        assert_eq(
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[20])[20],
+            ((t * ((t >> u32:5) | (t >> u32:8))) >> ((t >> u32:16) & u32:7)) as u8,
+        );
+        assert_eq(
+            samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[21])[21],
+            (t * (((t >> u32:9) | (t >> u32:13)) & u32:25 & (t >> u32:6))) as u8,
+        );
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[22])[22], t as u8);
+        assert_eq(samples<N_TRACKS_24>(t, DEFAULT_PARAMS_24[23])[23], (t >> u32:8) as u8);
     }(());
 }
 
 #[test]
-fn narrowed_16_tracks_boundary_params_test() {
-    // Verify narrowed Tracks 7, 9, 11, 12, 13, 14 match 32-bit parameterized references at extreme params.
+fn narrowed_24_tracks_boundary_params_test() {
+    // Verify narrowed tracks match 32-bit parameterized references at extreme params.
     let ts = u32[6]:[u32:0, u32:1024, u32:65535, u32:524288, u32:2100000, u32:0xffffffff];
     let ps = u16[3]:[u16:0x0000, u16:0xffff, u16:0x73c9];
     for (ti, _): (u32, ()) in u32:0..u32:6 {
@@ -470,7 +618,7 @@ fn narrowed_16_tracks_boundary_params_test() {
             let b = p[4+:u4];
             let c = p[8+:u4];
             let d = p[12+:u4];
-            let got = samples<N_TRACKS_16>(t, p);
+            let got = samples<N_TRACKS_24>(t, p);
 
             let m7_0 = ((a as u32) + u32:1) + (u32:1 ^ ((t >> (b as u32)) & u32:5));
             let m7_1 = ((c as u32) + u32:1) + (u32:3 & (t >> (d as u32)));
@@ -510,6 +658,17 @@ fn narrowed_16_tracks_boundary_params_test() {
             let sh14 = u32:3 & (t >> (if (t & u32:4096) != u32:0 { u32:2 } else { d as u32 }));
             let dr14 = t >> (if (t & u32:4096) != u32:0 { u32:3 } else { u32:4 });
             assert_eq(got[14], (((t * p14 * e14) >> sh14) | dr14) as u8);
+
+            let p19 = if (t & u32:16384) != u32:0 { (a as u32) + u32:1 } else { (b as u32) + u32:1 };
+            let e19 = u32:5 - (u32:3 & (t >> (c as u32)));
+            let sh19 = u32:3 & (neg_t >> (if (t & u32:4096) != u32:0 { u32:2 } else { (d as u32) + u32:8 }));
+            let dr19 = t >> (if (t & u32:16384) != u32:0 && (t & u32:4096) == u32:0 { u32:4 } else { u32:3 });
+            assert_eq(got[19], (((t * p19 * e19) >> sh19) | dr19) as u8);
+
+            let ref20 = (t * (ta | tb)) >> ((t >> ((d as u32) + u32:12)) & ((c & u4:7) as u32));
+            assert_eq(got[20], ref20 as u8);
+            assert_eq(got[22], (t >> (a as u32)) as u8);
+            assert_eq(got[23], (t >> u32:8) as u8);
         }(());
     }(());
 }

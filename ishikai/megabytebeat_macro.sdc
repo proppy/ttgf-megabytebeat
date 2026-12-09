@@ -3,8 +3,8 @@
 #
 # Timing constraints for ISHI-KAI 5.0 V VDD_BB `megabytebeat_macro`
 # (8.000 MHz external clk, /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz ADC refresh,
-#  /4 = 8000.000 Hz exact DAC audio, 4x ADC + 5x simultaneous DAC).
-# Excludes passive analog inout ports `ua[8:0]` from digital delay/load/driving-cell checks.
+#  /4 = 8000.000 Hz exact DAC audio, 4x ADC + 8x simultaneous DAC + 2-bit side selector).
+# Excludes passive analog inout ports `ua[11:0]` from digital delay/load/driving-cell checks.
 # Keeps u_clk_div, ena_q, and u_icg/E strictly at 1-cycle (125 ns) while constraining u_megabytebeat
 # registers on u_icg/Q as an exact generated clock `gclk` (-edges {1 2 501} -> 31.25 us).
 
@@ -23,7 +23,7 @@ if { [info exists ::env(MAX_CAPACITANCE_CONSTRAINT)] } {
 }
 
 set clocks [get_clocks clk]
-set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset}]
+set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset side[*]}]
 set dig_outputs [get_ports {vdd_bb_hi_s vss_lo_s}]
 set ana_ports [get_ports {ua[*]}]
 
@@ -47,7 +47,7 @@ set cap_load [expr $::env(OUTPUT_CAP_LOAD) / 1000.0]
 puts "\[INFO\] Setting digital output load to: $cap_load"
 set_load $cap_load $dig_outputs
 
-# Analog pins ua[8:0] (4x passive ramp ADC sum_in + 5x passive R-2R DAC out) are non-timed.
+# Analog pins ua[11:0] (4x passive ramp ADC sum_in + 8x passive R-2R DAC out) are non-timed.
 set_false_path -from $ana_ports
 set_false_path -to $ana_ports
 

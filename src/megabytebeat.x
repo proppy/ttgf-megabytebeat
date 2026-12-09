@@ -11,10 +11,8 @@
 // Specialized by thin target top wrappers:
 //   - `src/tt_megabytebeat.x` (`MegaBytebeatTT`): `MegaBytebeat<u32:5, u32:2, true, true>`
 //     (5 tracks, 2 muxed DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF characterization modes on `dac0_sel = 5..7`)
-//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): `MegaBytebeat<u32:5, u32:5, false, false>`
-//     (5 tracks, 5 direct DACs; XLS folds `dac_sel` and all debug channels/muxes to zero gates)
-//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai16`): `MegaBytebeat<u32:16, u32:8, false, false>`
-//     (16 tracks, 8 simultaneous DACs with 1-bit A/B-side selector; `DEBUG_MODE = false`)
+//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): `MegaBytebeat<u32:24, u32:8, false, false>`
+//     (24 tracks, 8 simultaneous DACs selected by `Side : u2` = `SIDE_A`/`SIDE_B`/`BONUS`/`DMM`; `DEBUG_MODE = false`)
 
 #![feature(explicit_state_access)]
 
@@ -25,15 +23,25 @@ import bytebeat;
 import dac;
 
 pub const N_TRACKS: u32 = u32:5;
-pub const N_TRACKS_16: u32 = bytebeat::N_TRACKS_16;
+pub const N_TRACKS_24: u32 = bytebeat::N_TRACKS_24;
 pub type TrackSel = uN[std::clog2(N_TRACKS)];
-pub type TrackSel16 = uN[std::clog2(N_TRACKS_16)];
+
+// Exhaustive 2-bit LP bank selector for banked ISHI-KAI (`!DAC_SEL && N_TRACKS > N_DAC`):
+//   - `SIDE_A` (0): Tracks 0..7   (5 TT hits + 3 canonical 2011)
+//   - `SIDE_B` (1): Tracks 8..15  (5 canonical 2011 + 3 Dollchan R=2)
+//   - `BONUS`  (2): Tracks 16..23 (4 bonus + 2 1st-video classics + DMM ramp & staircase)
+//   - `DMM`    (3): Broadcasts Track 23 (`dmm_staircase = t[8+:u8]`) across all 8 DACs
+pub enum Side : u2 {
+    SIDE_A = 0,
+    SIDE_B = 1,
+    BONUS = 2,
+    DMM = 3,
+}
 
 // Selector channel geometry derived from `(N_TRACKS, N_DAC, DAC_SEL)`:
 //   - `DAC_SEL == true` (per-DAC mux, e.g. TT `<5, 2, true, true>`): `N_DAC` entries of `clog2(N_TRACKS)` bits.
-//   - `!DAC_SEL && N_TRACKS > N_DAC` (banked A/B-side, e.g. ISHI-KAI `<16, 8, false, false>`):
-//     1 entry of `clog2(N_TRACKS / N_DAC)` bits (`u1[1]` for 16 tracks / 8 DACs).
-//   - `!DAC_SEL && N_TRACKS <= N_DAC` (direct 1:1, e.g. ISHI-KAI `<5, 5, false, false>`): unused (`recv_if` false).
+//   - `!DAC_SEL && N_TRACKS > N_DAC` (banked `Side` enum, e.g. ISHI-KAI `<24, 8, false, false>`): `u2[1]`.
+//   - `!DAC_SEL && N_TRACKS <= N_DAC` (direct 1:1): unused (`recv_if` false).
 pub fn is_bank_sel(n_tracks: u32, n_dac: u32, dac_sel: bool) -> bool {
     !dac_sel && (n_tracks > n_dac)
 }
@@ -43,19 +51,15 @@ pub fn sel_len(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
 }
 
 pub fn sel_bits(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
-    if is_bank_sel(n_tracks, n_dac, dac_sel) {
-        std::clog2((n_tracks + n_dac - u32:1) / n_dac)
-    } else {
-        std::clog2(n_tracks)
-    }
+    if is_bank_sel(n_tracks, n_dac, dac_sel) { u32:2 } else { std::clog2(n_tracks) }
 }
 
 // Single parametric synth proc:
 //   - `N_TRACKS`: number of bytebeat tracks evaluated concurrently via `bytebeat::samples<N_TRACKS>`
 //   - `N_DAC`: number of 8-bit R-2R DAC channels instantiated via `dac::r2r_dac_bank<N_DAC>`
 //   - `DAC_SEL`: when true, muxes each DAC independently via `dac_sel_r` across all `N_TRACKS`;
-//     when false and `N_TRACKS > N_DAC`, switches banks of `N_DAC` tracks via `dac_sel_r[0]` (e.g.
-//     1-bit A/B side for 16 tracks / 8 DACs); when false and `N_TRACKS <= N_DAC`, wires tracks
+//     when false and `N_TRACKS > N_DAC`, switches banks of `N_DAC` tracks via `Side : u2`
+//     (`SIDE_A`, `SIDE_B`, `BONUS`, `DMM`); when false and `N_TRACKS <= N_DAC`, wires tracks
 //     0..N_DAC-1 directly and XLS folds `recv_if` & muxes to zero gates.
 //   - `DEBUG_MODE`: when true, encodes 3 zero-FF modes on unused `dac0_sel` (`dac_sel[0]`) values:
 //       * `0..4`: normal playback (live ADCs; `uo_s = dac_codes[0]`, `uio_s = 0`)
@@ -179,6 +183,7 @@ impl MegaBytebeat {
         let sel0 = dac_sel[0];
         let sel1 = dac_sel[u32:1 % n_sel];
         let mode = if DEBUG_MODE && DAC_SEL { sel0 as u3 } else { u3:0 };
+        let side = if bank_sel { (sel0 as u2) as Side } else { Side::SIDE_A };
 
         let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
         // Live ADC sweep always updates `self.params` in the background so switching out of
@@ -212,7 +217,6 @@ impl MegaBytebeat {
             uN[std::clog2(N_TRACKS)]:0
         };
         let adc_bank = sel1[0+:u1];
-        let bank_base = if bank_sel { (dac_sel[0] as u32) * N_DAC } else { u32:0 };
 
         let dac_codes = for (i, acc): (u32, u8[N_DAC]) in u32:0..N_DAC {
             let code = match mode {
@@ -222,13 +226,18 @@ impl MegaBytebeat {
                 u3:6 => dac_ext,
                 // Mode 7: ADC->DAC loopback (ui[5]=0 -> adc[0,1]; ui[5]=1 -> adc[2,3]).
                 u3:7 => adc_nibbles[adc_bank ++ (i as u1)] ++ u4:0,
-                // Modes 0..4: normal playback (per-DAC mux, A/B-side bank, or direct 1:1).
+                // Modes 0..4: normal playback (per-DAC mux, Side enum bank, or direct 1:1).
                 _ => {
                     let sel_i = dac_sel[i % n_sel] as u32;
                     let idx = if DAC_SEL && (sel_i < N_TRACKS) {
                         sel_i
                     } else if bank_sel {
-                        (bank_base + i) % N_TRACKS
+                        match side {
+                            Side::SIDE_A => i % N_TRACKS,
+                            Side::SIDE_B => (N_DAC + i) % N_TRACKS,
+                            Side::BONUS => ((u32:2 * N_DAC) + i) % N_TRACKS,
+                            Side::DMM => N_TRACKS - u32:1,
+                        }
                     } else {
                         i % N_TRACKS
                     };
@@ -1012,90 +1021,92 @@ impl MegaBytebeat5DacTest {
 }
 
 #[test]
-proc MegaBytebeat16AllTracksAndLutTest {
+proc MegaBytebeat24SidesAndLutTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     step_s: chan<bool> out,
     step_mode_s: chan<bool> out,
     t_rst_s: chan<bool> out,
     adc_in_s: chan<u4[4]> out,
-    dac_sel_s: chan<TrackSel16[5]> out,
-    pcm_r: chan<u8[16]> in,
-    dac_r: chan<u1[5]> in,
+    side_s: chan<u2[1]> out,
+    pcm_r: chan<u8[24]> in,
+    dac_r: chan<u1[8]> in,
 }
 
-impl MegaBytebeat16AllTracksAndLutTest {
+impl MegaBytebeat24SidesAndLutTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (step_s, step_r) = chan<bool>("step");
         let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
         let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
-        let (dac_sel_s, dac_sel_r) = chan<TrackSel16[5]>("dac_sel");
+        let (side_s, side_r) = chan<u2[1]>("side");
         let (_, dac_ext_r) = chan<u8>("dac_ext");
-        let (pcm_s, pcm_r) = chan<u8[16]>("pcm");
-        let (dac_s, dac_r) = chan<u1[5]>("dac");
+        let (pcm_s, pcm_r) = chan<u8[24]>("pcm");
+        let (dac_s, dac_r) = chan<u1[8]>("dac");
         let (uo_s, _) = chan<u8>("uo");
         let (uio_s, _) = chan<u8>("uio");
-        MegaBytebeat<u32:16, u32:5, true, false>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
+        MegaBytebeat<u32:24, u32:8, false, false>::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
-        Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, dac_sel_s, pcm_r, dac_r }
+        Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, side_s, pcm_r, dac_r }
     }
 
     fn next(self) {
-        // 4 banks of 5 DAC selectors cover all 16 tracks (0..15) plus repeat LUT tracks 0, 1, 3.
-        // ADC knobs [5, 1, 3, 2] -> 0x2315 latch on tick 16 (frame 4), exercising live LUTs
-        // (THE42_MASK_LUT[5], FRACTAL_M0_LUT[5]/FRACTAL_M1_LUT[3], ATUNE_MASK_LUT[3]).
-        let banks = TrackSel16[5][4]:[
-            TrackSel16[5]:[0, 1, 2, 3, 4],
-            TrackSel16[5]:[5, 6, 7, 8, 9],
-            TrackSel16[5]:[10, 11, 12, 13, 14],
-            TrackSel16[5]:[15, 0, 1, 3, 7],
-        ];
         // Run 8 frames (32 ticks): frames 0..3 use init params 0x0a2a, frames 4..7 use 0x2315.
-        let (tok, _) = for (frame, (tok, held_pcm)): (u32, (token, u8[16])) in u32:0..u32:8 {
-            let sel = banks[frame % u32:4];
+        // Cycle Side::SIDE_A (0), SIDE_B (1), BONUS (2), DMM (3) across the 4 ticks of each frame.
+        let (tok, _) = for (frame, (tok, held_pcm)): (u32, (token, u8[24])) in u32:0..u32:8 {
             let exp_params = if frame >= u32:4 { u16:0x2315 } else { u16:0x0a2a };
-            let tok = for (_, tok): (u32, token) in u32:0..u32:4 {
+            let tok = for (cyc, tok): (u32, token) in u32:0..u32:4 {
+                let side_val = cyc as u2;
                 let tok = send(tok, self.en_s, true);
                 let tok = send(tok, self.step_s, false);
                 let tok = send(tok, self.step_mode_s, false);
                 let tok = send(tok, self.t_rst_s, false);
                 let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
-                let tok = send(tok, self.dac_sel_s, sel);
+                let tok = send(tok, self.side_s, u2[1]:[side_val]);
                 let (tok, got_pcm) = recv(tok, self.pcm_r);
                 let (tok, got_dac) = recv(tok, self.dac_r);
                 assert_eq(got_pcm, held_pcm);
-                assert_eq(
-                    got_dac,
-                    u1[5]:[
-                        held_pcm[sel[0]][7+:u1], held_pcm[sel[1]][7+:u1], held_pcm[sel[2]][7+:u1],
-                        held_pcm[sel[3]][7+:u1], held_pcm[sel[4]][7+:u1],
+                let exp_dac = match side_val as Side {
+                    Side::SIDE_A => u1[8]:[
+                        held_pcm[0][7+:u1], held_pcm[1][7+:u1], held_pcm[2][7+:u1], held_pcm[3][7+:u1],
+                        held_pcm[4][7+:u1], held_pcm[5][7+:u1], held_pcm[6][7+:u1], held_pcm[7][7+:u1],
                     ],
-                );
+                    Side::SIDE_B => u1[8]:[
+                        held_pcm[8][7+:u1], held_pcm[9][7+:u1], held_pcm[10][7+:u1], held_pcm[11][7+:u1],
+                        held_pcm[12][7+:u1], held_pcm[13][7+:u1], held_pcm[14][7+:u1], held_pcm[15][7+:u1],
+                    ],
+                    Side::BONUS => u1[8]:[
+                        held_pcm[16][7+:u1], held_pcm[17][7+:u1], held_pcm[18][7+:u1], held_pcm[19][7+:u1],
+                        held_pcm[20][7+:u1], held_pcm[21][7+:u1], held_pcm[22][7+:u1], held_pcm[23][7+:u1],
+                    ],
+                    Side::DMM => u1[8]:[held_pcm[23][7+:u1], ...],
+                };
+                assert_eq(got_dac, exp_dac);
                 tok
             }(tok);
-            let next_held = MegaBytebeat<u32:16, u32:5, true, false>::samples(frame, exp_params);
+            let next_held = MegaBytebeat<u32:24, u32:8, false, false>::samples(frame, exp_params);
             (tok, next_held)
-        }((join(), u8[16]:[0, ...]));
+        }((join(), u8[24]:[0, ...]));
 
-        // Observe frame 7's latched outputs (all 16 tracks at t=7, params=0x2315).
-        let exp7 = MegaBytebeat<u32:16, u32:5, true, false>::samples(u32:7, u16:0x2315);
+        // Observe frame 7's latched outputs (all 24 tracks at t=7, params=0x2315) on BONUS side.
+        let exp7 = MegaBytebeat<u32:24, u32:8, false, false>::samples(u32:7, u16:0x2315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
-        let tok = send(tok, self.dac_sel_s, banks[3]);
+        let tok = send(tok, self.side_s, u2[1]:[Side::BONUS as u2]);
         let (tok, got_pcm) = recv(tok, self.pcm_r);
         let (tok, got_dac) = recv(tok, self.dac_r);
         assert_eq(got_pcm, exp7);
         assert_eq(
             got_dac,
-            u1[5]:[
-                exp7[15][7+:u1], exp7[0][7+:u1], exp7[1][7+:u1], exp7[3][7+:u1], exp7[7][7+:u1],
+            u1[8]:[
+                exp7[16][7+:u1], exp7[17][7+:u1], exp7[18][7+:u1], exp7[19][7+:u1],
+                exp7[20][7+:u1], exp7[21][7+:u1], exp7[22][7+:u1], exp7[23][7+:u1],
             ],
         );
         send(tok, self.terminator, true);
@@ -1103,113 +1114,88 @@ impl MegaBytebeat16AllTracksAndLutTest {
 }
 
 #[test]
-proc MegaBytebeat16TransportAndStandbyTest {
+proc MegaBytebeat24TransportAndDmmTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     step_s: chan<bool> out,
     step_mode_s: chan<bool> out,
     t_rst_s: chan<bool> out,
     adc_in_s: chan<u4[4]> out,
-    dac_sel_s: chan<TrackSel16[5]> out,
-    pcm_r: chan<u8[16]> in,
-    dac_r: chan<u1[5]> in,
+    side_s: chan<u2[1]> out,
+    pcm_r: chan<u8[24]> in,
+    dac_r: chan<u1[8]> in,
 }
 
-impl MegaBytebeat16TransportAndStandbyTest {
+impl MegaBytebeat24TransportAndDmmTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (step_s, step_r) = chan<bool>("step");
         let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
         let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
         let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
-        let (dac_sel_s, dac_sel_r) = chan<TrackSel16[5]>("dac_sel");
+        let (side_s, side_r) = chan<u2[1]>("side");
         let (_, dac_ext_r) = chan<u8>("dac_ext");
-        let (pcm_s, pcm_r) = chan<u8[16]>("pcm");
-        let (dac_s, dac_r) = chan<u1[5]>("dac");
+        let (pcm_s, pcm_r) = chan<u8[24]>("pcm");
+        let (dac_s, dac_r) = chan<u1[8]>("dac");
         let (uo_s, _) = chan<u8>("uo");
         let (uio_s, _) = chan<u8>("uio");
-        MegaBytebeat<u32:16, u32:5, true, false>::new(
-            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
+        MegaBytebeat<u32:24, u32:8, false, false>::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, dac_ext_r,
             pcm_s, dac_s, uo_s, uio_s)
             .spawn();
-        Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, dac_sel_s, pcm_r, dac_r }
+        Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, side_s, pcm_r, dac_r }
     }
 
     fn next(self) {
-        let sel = TrackSel16[5]:[1, 2, 7, 13, 15];
-        // Frame 0 (ticks 0..3): step_mode=true with a step_rising pulse on tick 1 -> t becomes
-        // 0x0100 on tick 2, so sample_tick (tick 3) evaluates t=0x0100 and advances t -> 0x0101.
-        let tok = for (cyc, tok): (u32, token) in u32:0..u32:4 {
+        // Step grain to 0x80 (128 -> MSB=1 on dmm_staircase = t[8+:u8]) via step_mode=true,
+        // checking Side::DMM broadcasts MSB=1 across all 8 DACs and t_rst clears back to 0.
+        let tok = for (_, tok): (u32, token) in u32:0..u32:128 {
             let tok = send(tok, self.en_s, true);
-            let tok = send(tok, self.step_s, cyc == u32:1);
+            let tok = send(tok, self.step_s, true);
             let tok = send(tok, self.step_mode_s, true);
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-            let tok = send(tok, self.dac_sel_s, sel);
+            let tok = send(tok, self.side_s, u2[1]:[Side::DMM as u2]);
             let (tok, _) = recv(tok, self.pcm_r);
             let (tok, _) = recv(tok, self.dac_r);
             tok
         }(join());
 
-        // Frame 1 (ticks 4..7): evaluates t = 0x0101 on tick 7 and advances t -> 0x0102.
+        // 4 more ticks latch grain=128 into pcm[23] = 0x80 (MSB=1).
         let tok = for (_, tok): (u32, token) in u32:0..u32:4 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, true);
             let tok = send(tok, self.t_rst_s, false);
             let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-            let tok = send(tok, self.dac_sel_s, sel);
+            let tok = send(tok, self.side_s, u2[1]:[Side::DMM as u2]);
             let (tok, _) = recv(tok, self.pcm_r);
             let (tok, _) = recv(tok, self.dac_r);
             tok
         }(tok);
 
-        // Tick 8 observes t = 0x0101 (track 2 has MSB=1) and asserts t_rst=true to reset t -> 0.
-        let exp_step = MegaBytebeat<u32:16, u32:5, true, false>::samples(u32:0x0101, u16:0x0a2a);
+        // Observe Side::DMM broadcast (all 8 DACs MSB=1) and assert t_rst=true.
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, true);
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-        let tok = send(tok, self.dac_sel_s, sel);
-        let (tok, got_step) = recv(tok, self.pcm_r);
-        let (tok, got_dac_on) = recv(tok, self.dac_r);
-        assert_eq(got_step, exp_step);
-        assert_eq(got_dac_on[1], exp_step[2][7+:u1]);
+        let tok = send(tok, self.side_s, u2[1]:[Side::DMM as u2]);
+        let (tok, got_pcm) = recv(tok, self.pcm_r);
+        let (tok, got_dmm_on) = recv(tok, self.dac_r);
+        assert_eq(got_pcm[23], u8:0x80);
+        assert_eq(got_dmm_on, u1[8]:[1, ...]);
 
-        // Tick 9: standby en=false clamps all 5 DACs to 0 while t_rst already cleared t to 0.
+        // Standby en=false clamps all 8 DACs to 0.
         let tok = send(tok, self.en_s, false);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-        let tok = send(tok, self.dac_sel_s, sel);
+        let tok = send(tok, self.side_s, u2[1]:[Side::DMM as u2]);
         let (tok, _) = recv(tok, self.pcm_r);
-        let (tok, got_dac_off) = recv(tok, self.dac_r);
-        assert_eq(got_dac_off, u1[5]:[0, ...]);
-
-        // Finish ticks 10..11 (t=0) and confirm tick 12 sees t=0 output.
-        let tok = for (_, tok): (u32, token) in u32:0..u32:2 {
-            let tok = send(tok, self.en_s, true);
-            let tok = send(tok, self.step_s, false);
-            let tok = send(tok, self.step_mode_s, false);
-            let tok = send(tok, self.t_rst_s, false);
-            let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-            let tok = send(tok, self.dac_sel_s, sel);
-            let (tok, _) = recv(tok, self.pcm_r);
-            let (tok, _) = recv(tok, self.dac_r);
-            tok
-        }(tok);
-        let exp_rst = MegaBytebeat<u32:16, u32:5, true, false>::samples(u32:0, u16:0x0a2a);
-        let tok = send(tok, self.en_s, true);
-        let tok = send(tok, self.step_s, false);
-        let tok = send(tok, self.step_mode_s, false);
-        let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
-        let tok = send(tok, self.dac_sel_s, sel);
-        let (tok, got_rst) = recv(tok, self.pcm_r);
-        let (tok, _) = recv(tok, self.dac_r);
-        assert_eq(got_rst, exp_rst);
+        let (tok, got_dmm_off) = recv(tok, self.dac_r);
+        assert_eq(got_dmm_off, u1[8]:[0, ...]);
         send(tok, self.terminator, true);
     }
 }

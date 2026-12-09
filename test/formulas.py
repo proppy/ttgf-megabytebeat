@@ -215,7 +215,56 @@ def child_swings(t: int, a: int, b: int, c: int, d: int) -> int:
     return (v0 | v1) & 0xFF
 
 
-TRACK_NAMES_16: tuple[str, ...] = (
+def stephth_drums(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    v0 = ((t * (a + 1)) & (t >> 4)) & 0xFF
+    v1 = ((t * (b + 1)) & (t >> 7)) & 0xFF
+    v2 = ((t * (c + 1)) & (t >> d)) & 0xFF
+    return ((v0 | v1 | v2) - 1) & 0xFF
+
+
+def tejeez_123(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    m = (d << 3) | 3
+    return (t * (((t >> a) & (t >> b)) & (m & (t >> c)))) & 0xFF
+
+
+def eight_bit_echo(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    return (((t - ((t >> a) & (t >> b))) & (t >> c)) - (d + 1)) & 0xFF
+
+
+def hard_level(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    neg_t = (-t) & 0xFFFFFFFF
+    p = (a + 1) if (t & 16384) != 0 else (b + 1)
+    env = 5 - (3 & (t >> c))
+    sh = 3 & (neg_t >> (2 if (t & 4096) != 0 else (d + 8)))
+    dr = t >> (4 if ((t & 16384) != 0 and (t & 4096) == 0) else 3)
+    return ((((t * p * env) & 0xFFFFFFFF) >> sh) | dr) & 0xFF
+
+
+def tejeez_1st(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    sh = (t >> (d + 12)) & (c & 7)
+    return (((t * ((t >> a) | (t >> b))) & 0xFFFFFFFF) >> sh) & 0xFF
+
+
+def visy_1st(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    m = (d << 2) | 1
+    return (t * (((t >> a) | (t >> b)) & m & (t >> c))) & 0xFF
+
+
+def dmm_ramp(t: int, a: int) -> int:
+    return ((t & 0xFFFFFFFF) >> a) & 0xFF
+
+
+def dmm_staircase(t: int) -> int:
+    return ((t & 0xFFFFFFFF) >> 8) & 0xFF
+
+
+TRACK_NAMES_24: tuple[str, ...] = (
     "the42melody",
     "fractaltrees",
     "untitleddroid",
@@ -232,10 +281,18 @@ TRACK_NAMES_16: tuple[str, ...] = (
     "neurofunk",
     "aliens_encounter_drums",
     "child_swings",
+    "stephth_drums",
+    "tejeez_123",
+    "eight_bit_echo",
+    "hard_level",
+    "tejeez_1st",
+    "visy_1st",
+    "dmm_ramp",
+    "dmm_staircase",
 )
 
 # Canonical default parameter presets packed LSB-first as `{d, c, b, a}` (`u16`) matching `src/bytebeat.x`.
-DEFAULT_PARAMS_16: tuple[int, ...] = (
+DEFAULT_PARAMS_24: tuple[int, ...] = (
     0x0A2A,  # 0:  the42melody            (a=10->42, b=2,  c=10, d=0)
     0x0A0F,  # 1:  fractaltrees           (a=15->255, b=0, c=10->257, d=0)
     0x4516,  # 2:  untitleddroid          (a=6,  b=1,  c=5,  d=4)
@@ -252,6 +309,14 @@ DEFAULT_PARAMS_16: tuple[int, ...] = (
     0x3AF6,  # 13: neurofunk              (a=6,  b=15, c=10, d=3)
     0x9845,  # 14: aliens_encounter_drums (a=5,  b=4,  c=8,  d=9)
     0x5599,  # 15: child_swings           (a=9,  b=9,  c=5,  d=5)
+    0xA248,  # 16: stephth_drums          (a=8,  b=4,  c=2,  d=10)
+    0xF38B,  # 17: tejeez_123             (a=11, b=8,  c=3,  d=15)
+    0x0C84,  # 18: eight_bit_echo         (a=4,  b=8,  c=12, d=0)
+    0x8846,  # 19: hard_level             (a=6,  b=4,  c=8,  d=8)
+    0x4785,  # 20: tejeez_1st             (a=5,  b=8,  c=7,  d=4)
+    0x66D9,  # 21: visy_1st               (a=9,  b=13, c=6,  d=6)
+    0x0000,  # 22: dmm_ramp               (a=0 -> t as u8; a=1..15 -> t >> a)
+    0x0000,  # 23: dmm_staircase          (t[8+:u8] grain-stepped DMM DC staircase)
 )
 
 
@@ -259,7 +324,7 @@ def unpack_params(packed: int) -> tuple[int, int, int, int]:
     return (packed & 0xF, (packed >> 4) & 0xF, (packed >> 8) & 0xF, (packed >> 12) & 0xF)
 
 
-def eval_tracks_16(t: int, a: int, b: int, c: int, d: int) -> list[int]:
+def eval_tracks_24(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     return [
         *eval_tracks(t, a, b, c, d),
         viznut_orig(t, a, b, c, d),
@@ -273,4 +338,12 @@ def eval_tracks_16(t: int, a: int, b: int, c: int, d: int) -> list[int]:
         neurofunk(t, a, b, c, d),
         aliens_encounter_drums(t, a, b, c, d),
         child_swings(t, a, b, c, d),
+        stephth_drums(t, a, b, c, d),
+        tejeez_123(t, a, b, c, d),
+        eight_bit_echo(t, a, b, c, d),
+        hard_level(t, a, b, c, d),
+        tejeez_1st(t, a, b, c, d),
+        visy_1st(t, a, b, c, d),
+        dmm_ramp(t, a),
+        dmm_staircase(t),
     ]

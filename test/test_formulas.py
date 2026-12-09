@@ -13,14 +13,14 @@ if str(TEST_DIR) not in sys.path:
 
 from formulas import (  # noqa: E402
     ATUNE_MASK_LUT,
-    DEFAULT_PARAMS_16,
+    DEFAULT_PARAMS_24,
     FRACTAL_M0_LUT,
     FRACTAL_M1_LUT,
     THE42_MASK_LUT,
-    TRACK_NAMES_16,
+    TRACK_NAMES_24,
     atunetoshare,
     eval_tracks,
-    eval_tracks_16,
+    eval_tracks_24,
     fractaltrees,
     sierpinskiharmony,
     the42melody,
@@ -147,20 +147,20 @@ def test_ci_ams_and_cosim_invariants():
     )
 
 
-def test_eval_tracks_16_prefix_parity():
-    """Tracks 0..4 of `eval_tracks_16` match 5-track `eval_tracks` bit-exact."""
-    assert len(TRACK_NAMES_16) == 16
-    assert len(DEFAULT_PARAMS_16) == 16
+def test_eval_tracks_24_prefix_parity():
+    """Tracks 0..4 of `eval_tracks_24` match 5-track `eval_tracks` bit-exact."""
+    assert len(TRACK_NAMES_24) == 24
+    assert len(DEFAULT_PARAMS_24) == 24
     for t in (0, 1, 255, 2048, 16384, 65535, 0x12345678, 0xFFFFFFFF):
         for packed in (0x0A2A, 0x0A0F, 0x0000, 0xFFFF, 0x73C9):
             params = unpack_params(packed)
-            s16 = eval_tracks_16(t, *params)
-            assert len(s16) == 16
-            assert s16[:5] == eval_tracks(t, *params)
+            s24 = eval_tracks_24(t, *params)
+            assert len(s24) == 24
+            assert s24[:5] == eval_tracks(t, *params)
 
 
-def test_all_16_tracks_canonical_values():
-    """Verify all 16 tracks match canonical 32-bit C/JS formulas at `DEFAULT_PARAMS_16`."""
+def test_all_24_tracks_canonical_values():
+    """Verify all 24 tracks match canonical 32-bit C/JS formulas at `DEFAULT_PARAMS_24`."""
     for t in (0, 1, 255, 1024, 4096, 16384, 65535, 524288, 2100000, 0xFFFFFFFF):
         nt = (~t) & 0xFFFFFFFF
         neg_t = (-t) & 0xFFFFFFFF
@@ -223,31 +223,55 @@ def test_all_16_tracks_canonical_values():
             & 0xFF,
             (((t >> 9) & ((2 * t) & 0xFFFFFFFF) & ((10 * t) & 0xFFFFFFFF)) | ((t >> 5) & (6 * t)))
             & 0xFF,
+            # Bonus + DMM (Tracks 16..23)
+            ((((t * 9) & (t >> 4)) | ((t * 5) & (t >> 7)) | ((t * 3) & (t >> 10))) - 1) & 0xFF,
+            (t * (((t >> 11) & (t >> 8)) & (123 & (t >> 3)))) & 0xFF,
+            (((t - ((t >> 4) & (t >> 8))) & (t >> 12)) - 1) & 0xFF,
+            (
+                (
+                    ((t * (7 if (t & 16384) else 5) * (5 - (3 & (t >> 8)))) & 0xFFFFFFFF)
+                    >> (3 & (neg_t >> (2 if (t & 4096) else 16)))
+                )
+                | (t >> (4 if ((t & 16384) and not (t & 4096)) else 3))
+            )
+            & 0xFF,
+            (((t * ((t >> 5) | (t >> 8))) & 0xFFFFFFFF) >> ((t >> 16) & 7)) & 0xFF,
+            (t * (((t >> 9) | (t >> 13)) & 25 & (t >> 6))) & 0xFF,
+            t & 0xFF,
+            (t >> 8) & 0xFF,
         ]
-        for idx in range(16):
-            got = eval_tracks_16(t, *unpack_params(DEFAULT_PARAMS_16[idx]))[idx]
+        for idx in range(24):
+            got = eval_tracks_24(t, *unpack_params(DEFAULT_PARAMS_24[idx]))[idx]
             assert got == expected[idx], (
-                f"Track {idx} ({TRACK_NAMES_16[idx]}) mismatch at t={t}: "
+                f"Track {idx} ({TRACK_NAMES_24[idx]}) mismatch at t={t}: "
                 f"got 0x{got:02x}, expected 0x{expected[idx]:02x}"
             )
 
 
-def test_all_16_tracks_nontrivial_dynamics_and_knob_sensitivity():
-    """All 16 tracks produce non-trivial dynamics; Tracks 5..15 respond to all 4 knobs."""
-    # Include both Phrase A/B (t < 32768) and long-phrase samples (t >= 2^19) for `crowd` knob d.
-    window = list(range(0, 32768, 17)) + list(range(524288, 540672, 37))
-    for idx in range(16):
-        base_params = unpack_params(DEFAULT_PARAMS_16[idx])
-        base_wave = [eval_tracks_16(t, *base_params)[idx] for t in window]
-        assert len(set(base_wave)) >= 2, f"Track {idx} ({TRACK_NAMES_16[idx]}) is constant"
+def test_all_24_tracks_nontrivial_dynamics_and_knob_sensitivity():
+    """All 24 tracks produce non-trivial dynamics; musical Tracks 5..21 respond to all 4 knobs."""
+    # Include Phrase A/B (t < 32768), mid-phrase (3*2^16 for `tejeez_1st`), and long-phrase (2^19 for `crowd`).
+    window = (
+        list(range(0, 32768, 17))
+        + list(range(196608, 262144, 257))
+        + list(range(524288, 540672, 37))
+    )
+    for idx in range(24):
+        base_params = unpack_params(DEFAULT_PARAMS_24[idx])
+        base_wave = [eval_tracks_24(t, *base_params)[idx] for t in window]
+        assert len(set(base_wave)) >= 2, f"Track {idx} ({TRACK_NAMES_24[idx]}) is constant"
         assert max(base_wave) - min(base_wave) >= 16, (
-            f"Track {idx} ({TRACK_NAMES_16[idx]}) dynamic range too small"
+            f"Track {idx} ({TRACK_NAMES_24[idx]}) dynamic range too small"
         )
-        if idx >= 5:
+        if 5 <= idx <= 21:
             for knob in range(4):
                 alt = list(base_params)
                 alt[knob] = (alt[knob] ^ 3) & 0xF
-                alt_wave = [eval_tracks_16(t, *alt)[idx] for t in window]
+                alt_wave = [eval_tracks_24(t, *alt)[idx] for t in window]
                 assert alt_wave != base_wave, (
-                    f"Track {idx} ({TRACK_NAMES_16[idx]}) insensitive to knob {knob}"
+                    f"Track {idx} ({TRACK_NAMES_24[idx]}) insensitive to knob {knob}"
                 )
+        elif idx == 22:
+            # dmm_ramp responds to knob a (bit shift selector).
+            alt_wave = [eval_tracks_24(t, 4, 0, 0, 0)[idx] for t in window]
+            assert alt_wave != base_wave, "Track 22 (dmm_ramp) insensitive to knob a"

@@ -1,15 +1,16 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Single parametric cocotb + pytest WAV verification suite spanning all MegaBytebeat variants.
+"""Single parametric cocotb + pytest WAV verification suite spanning all top-level variants.
 
 Variants:
-  - `tt`:        Tiny Tapeout `tt_um_proppy_megabytebeat` (5 tracks, 2 muxed 3.3 V DACs, direct 32 kHz)
-  - `ishikai`:   ISHI-KAI `megabytebeat_macro` (5 tracks, 5 simultaneous 5.0 V DACs, 8 MHz /250)
-  - `ishikai16`: ISHI-KAI `megabytebeat16` (16 tracks, 8 simultaneous 5.0 V DACs + A/B side, 32 kHz)
+  - `tt`:      Tiny Tapeout `tt_um_proppy_megabytebeat` (5 tracks, 2 muxed 3.3 V DACs, direct 32 kHz)
+  - `ishikai`: ISHI-KAI `megabytebeat_macro` (24 tracks across Side A/B/Bonus + DMM, 8 simultaneous
+               5.0 V DACs, 8 MHz /250)
 
-Renders 8 kHz 8-bit unsigned WAVs for every track of each variant into `test/output/<variant>/`
-and verifies bit-for-bit parity (`filecmp.cmp`) against the shared Python reference in
-`test/formulas.py`.
+Renders 8 kHz 8-bit unsigned WAVs for every track of each variant into `test/output/<variant>/`,
+asserts bit-for-bit parity (`filecmp.cmp`) against `test/formulas.py`, and when `AMS_NGSPICE=1`
+is set also verifies live `libngspice0` `DacAmsBridge` (`cocotbext-ams`) DC-LUT WAVs at the
+variant's native VDD (3.3 V TT / 5.0 V ISHI-KAI, with optional post-PnR `SPEF_FILE`).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import array
 from dataclasses import dataclass
 import filecmp
+import math
 import os
 from pathlib import Path
 import sys
@@ -32,8 +34,8 @@ TEST_DIR = Path(__file__).resolve().parent
 if str(TEST_DIR) not in sys.path:
     sys.path.insert(0, str(TEST_DIR))
 
-from analog_model import R2RAdcModel, R2RDacModel  # noqa: E402
-from formulas import TRACK_NAMES_16, eval_tracks_16  # noqa: E402
+from analog_model import DacAmsBridge, R2RAdcModel, R2RDacModel  # noqa: E402
+from formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
 
 REPO_ROOT = TEST_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -79,10 +81,9 @@ class _WavVariant:
     vdd: float
     n_tracks: int
     n_dacs: int
+    out_nets: tuple[str, ...]
     verilator_samples: int
     icarus_samples: int
-    needs_clk_div: bool = False
-    is_tt: bool = False
 
 
 VARIANTS: tuple[_WavVariant, ...] = (
@@ -94,9 +95,9 @@ VARIANTS: tuple[_WavVariant, ...] = (
         vdd=3.3,
         n_tracks=5,
         n_dacs=2,
+        out_nets=("ua[4]", "ua[5]"),
         verilator_samples=8 * SAMPLE_RATE,
         icarus_samples=128,
-        is_tt=True,
     ),
     _WavVariant(
         name="ishikai",
@@ -104,22 +105,11 @@ VARIANTS: tuple[_WavVariant, ...] = (
         rtl_default=SRC_DIR / "megabytebeat.v",
         hdl_toplevel="ishikai_macro_tb",
         vdd=5.0,
-        n_tracks=5,
-        n_dacs=5,
+        n_tracks=24,
+        n_dacs=8,
+        out_nets=tuple(f"ua[{k}]" for k in range(4, 12)),
         verilator_samples=256,
         icarus_samples=32,
-        needs_clk_div=True,
-    ),
-    _WavVariant(
-        name="ishikai16",
-        rtl_env="ISHIKAI16_CORE_RTL",
-        rtl_default=SRC_DIR / "megabytebeat16.v",
-        hdl_toplevel="ishikai16_tb",
-        vdd=5.0,
-        n_tracks=16,
-        n_dacs=8,
-        verilator_samples=8 * SAMPLE_RATE,
-        icarus_samples=128,
     ),
 )
 VARIANTS_BY_NAME = {v.name: v for v in VARIANTS}
@@ -153,6 +143,7 @@ async def _init_variant(dut, variant: _WavVariant):
         dut.step_in.value = 0
         dut.step_mode.value = 0
         dut.t_reset.value = 0
+        dut.side.value = 0
         dut.ua_in.value = 0
         for _ in range(4):
             await RisingEdge(dut.clk)
@@ -163,22 +154,6 @@ async def _init_variant(dut, variant: _WavVariant):
         dut.ena.value = 1
         return adc, dac, dut.u_dut.gclk
 
-    if variant.name == "ishikai16":
-        cocotb.start_soon(Clock(dut.clk, 100, unit="ns").start())
-        dut.rst.value = 1
-        dut.en.value = 1
-        dut.step_in.value = 0
-        dut.step_mode.value = 0
-        dut.t_rst.value = 0
-        dut.ua_in.value = 0
-        dut.side.value = 0
-        for _ in range(4):
-            await RisingEdge(dut.clk)
-        await FallingEdge(dut.clk)
-        dut.rst.value = 0
-        adc.start()
-        return adc, dac, dut.clk
-
     raise ValueError(f"Unknown WAV variant: {variant.name}")
 
 
@@ -187,7 +162,6 @@ async def _capture_frame(
 ) -> tuple[list[int], int | None]:
     """Capture all `variant.n_tracks` DAC codes across the 4 core-clock ticks of 1 audio sample."""
     core_clk = dut.u_dut.gclk if variant.name == "ishikai" else dut.clk
-    uo_byte: int | None = None
 
     if variant.name == "tt":
         # Cycle the 2 muxed DACs across phases 0..2 of the held 4-tick PCM frame to capture all 5 tracks.
@@ -214,27 +188,36 @@ async def _capture_frame(
         return tracks, uo_byte
 
     if variant.name == "ishikai":
+        # `side` passes through a 2-FF `input_sync` on `gclk`. Drive the next side ahead of the
+        # pipeline: with `side=1` driven during Frame 0's last 2 ticks, phases 0..3 observe
+        # Side A (0), Side B (1), Bonus (2), and DMM (3) in a single 4-tick audio frame!
+        # Simpler & 2-FF-safe: pipeline side 2 ticks ahead across phases 0..3:
+        #   Before phase 0: side_sync == 0 (SIDE_A), ff0 == 1 (SIDE_B), input == 2 (BONUS)
+        #   After phase 0 edge: side_sync == 1 (SIDE_B), ff0 == 2 (BONUS), input == 3 (DMM)
+        #   After phase 1 edge: side_sync == 2 (BONUS),  ff0 == 3 (DMM),   input == 0 (SIDE_A)
+        #   After phase 2 edge: side_sync == 3 (DMM),    ff0 == 0 (SIDE_A), input == 1 (SIDE_B)
+        #   After phase 3 edge: side_sync == 0 (SIDE_A), ff0 == 1 (SIDE_B) -> ready for next frame!
+        dut.side.value = 2
         await Timer(20, unit="ns")
-        tracks = dac.codes()
-        for _ in range(4):
-            await RisingEdge(core_clk)
-        return tracks, None
-
-    if variant.name == "ishikai16":
-        # Toggle 1-bit A/B side across phases 0..1 of the held 4-tick PCM frame to capture all 16 tracks.
-        dut.side.value = 0
-        await Timer(10, unit="ns")
         side_a = dac.codes()
         await RisingEdge(core_clk)
 
-        dut.side.value = 1
-        await Timer(10, unit="ns")
+        dut.side.value = 3
+        await Timer(20, unit="ns")
         side_b = dac.codes()
         await RisingEdge(core_clk)
 
+        dut.side.value = 0
+        await Timer(20, unit="ns")
+        bonus = dac.codes()
         await RisingEdge(core_clk)
+
+        dut.side.value = 1
+        await Timer(20, unit="ns")
+        dmm = dac.codes()
+        assert dmm == [bonus[7]] * 8, f"Side::DMM expected {[bonus[7]] * 8}, got {dmm}"
         await RisingEdge(core_clk)
-        return side_a + side_b, None
+        return side_a + side_b + bonus, None
 
     raise ValueError(f"Unknown WAV variant: {variant.name}")
 
@@ -246,12 +229,26 @@ async def cocotb_render_and_verify_wav(dut):
     num_samples = int(os.environ["WAV_NUM_SAMPLES"])
 
     adc, dac, core_clk = await _init_variant(dut, variant)
+    ams = DacAmsBridge.create(
+        dut, expected_channels=variant.n_dacs, vdd=variant.vdd, out_nets=variant.out_nets
+    )
+    dac_luts = ams.measure_dc_luts() if ams is not None else None
+    if dac_luts is not None:
+        for ch, lut in enumerate(dac_luts):
+            assert all(lut[k + 1] > lut[k] for k in range(255)), (
+                f"[{variant.name}] libngspice0 256-code DC LUT non-monotonic on ch{ch}"
+            )
+
     captured = [bytearray() for _ in range(variant.n_tracks)]
     uo_frames = bytearray()
 
     try:
         # Skip Frame 0 (4 core ticks: tick 3 latches State.pcm = f(t=0)).
-        for _ in range(4):
+        # For `ishikai`, prime the 2-FF `side` synchronizer during ticks 2..3 so phase 0 of
+        # sample 0 observes side_sync=0 (SIDE_A) with ff0=1 (SIDE_B) queued next.
+        for tick in range(4):
+            if variant.name == "ishikai":
+                dut.side.value = 1 if tick == 3 else 0
             await RisingEdge(core_clk)
 
         for _ in range(num_samples):
@@ -265,13 +262,16 @@ async def cocotb_render_and_verify_wav(dut):
 
     golden = [bytearray() for _ in range(variant.n_tracks)]
     for t in range(num_samples):
-        vals = eval_tracks_16(t, *_INIT_PARAMS)
+        vals = eval_tracks_24(t, *_INIT_PARAMS)
         for idx in range(variant.n_tracks):
             golden[idx].append(vals[idx])
 
     out_dir = TEST_DIR / "output" / variant.name
+    max_ams_err_lsb = 0.0
+    sum_sq_err_lsb = 0.0
+    total_ams_pts = 0
     for idx in range(variant.n_tracks):
-        stem = f"{idx:02d}_{TRACK_NAMES_16[idx]}"
+        stem = f"{idx:02d}_{TRACK_NAMES_24[idx]}"
         golden_wav = out_dir / f"{stem}_golden.wav"
         dac_wav = out_dir / f"{stem}_sim_dac.wav"
         write_wav(golden_wav, bytes(golden[idx]))
@@ -279,18 +279,39 @@ async def cocotb_render_and_verify_wav(dut):
         assert filecmp.cmp(dac_wav, golden_wav, shallow=False), (
             f"[{variant.name}] {dac_wav.name} differs from {golden_wav.name} ({num_samples} samples)"
         )
+        if ams is not None and dac_luts is not None:
+            dac_ch = idx % variant.n_dacs
+            lsb = ams.vdd / 256.0
+            v_track: list[float] = []
+            for code in captured[idx]:
+                v_val = dac_luts[dac_ch][code]
+                v_track.append(v_val)
+                err = abs(v_val - code * lsb) / lsb
+                max_ams_err_lsb = max(max_ams_err_lsb, err)
+                sum_sq_err_lsb += err * err
+                total_ams_pts += 1
+            ams_wav = out_dir / f"{stem}_sim_ams.wav"
+            write_wav(ams_wav, bytes([max(0, min(255, round(v / lsb))) for v in v_track]))
+            write_wav_16bit(out_dir / f"{stem}_sim_ams_16bit.wav", v_track, vdd=ams.vdd)
+            assert filecmp.cmp(ams_wav, golden_wav, shallow=False), (
+                f"[{variant.name}] {ams_wav.name} differs from {golden_wav.name}"
+            )
 
     if variant.name == "tt":
-        stem0 = f"00_{TRACK_NAMES_16[0]}"
+        stem0 = f"00_{TRACK_NAMES_24[0]}"
         uo_wav = out_dir / f"{stem0}_sim.wav"
         write_wav(uo_wav, bytes(uo_frames))
         assert filecmp.cmp(uo_wav, out_dir / f"{stem0}_golden.wav", shallow=False), (
             f"[tt] {uo_wav.name} differs from {stem0}_golden.wav"
         )
 
+    ams_msg = ""
+    if ams is not None and total_ams_pts > 0:
+        rms_err_lsb = math.sqrt(sum_sq_err_lsb / total_ams_pts)
+        ams_msg = f" [AMS {ams.vdd:.1f}V: max={max_ams_err_lsb:.4f} LSB, rms={rms_err_lsb:.4f} LSB]"
     dut._log.info(
         f"[{variant.name}] Verified {variant.n_tracks} track WAVs x {num_samples} samples "
-        f"({num_samples / SAMPLE_RATE:.3f}s @ {SAMPLE_RATE} Hz) -> {out_dir}"
+        f"({num_samples / SAMPLE_RATE:.3f}s @ {SAMPLE_RATE} Hz){ams_msg} -> {out_dir}"
     )
 
 
@@ -333,15 +354,6 @@ def _variant_sources(variant: _WavVariant, sim: str) -> tuple[list[Path], list[s
             ISHIKAI_DIR / "megabytebeat_macro.sv",
             SRC_DIR / "input_sync.v",
             clk_div_v,
-            core_rtl,
-            *common,
-        ]
-        build_args = ["--comp-limit-syms", "256"] if sim == "verilator" else []
-        return sources, build_args
-
-    if variant.name == "ishikai16":
-        sources = [
-            TEST_DIR / "tb_ishikai_16tracks.v",
             core_rtl,
             *common,
         ]

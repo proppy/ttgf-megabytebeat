@@ -32,25 +32,6 @@ jobs:
           ffi-fallback-delay-ps: 500
           artifact-name: xls-generated-megabytebeat-ishikai
 
-      - name: Generate Verilog for megabytebeat16
-        uses: ./.github/actions/xls-action
-        with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
-          dslx-path: ishikai/ishikai_megabytebeat.x
-          dslx-top: MegaBytebeatIshikai16
-          ir-path: src/megabytebeat16.ir
-          opt-ir-path: src/megabytebeat16.opt.ir
-          verilog-path: src/megabytebeat16.v
-          verilog-module-name: megabytebeat16
-          verilog-reset-signal-name: reset
-          use-system-verilog: false
-          clock-period-ps: 31250000
-          delay-model: gf180mcu_5v0
-          area-model: gf180mcu_5v0
-          ffi-fallback-delay-ps: 500
-          artifact-name: xls-generated-megabytebeat16-ishikai
-
       - name: Generate Verilog for clk_div
         uses: ./.github/actions/xls-action
         with:
@@ -92,10 +73,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice
+      - name: Install ngspice and libngspice0
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice
+          sudo apt-get install -y ngspice libngspice0
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -105,17 +86,8 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI macro, 16-track RTL, and parametric WAV tests
-        run: |
-          uv run pytest test/test_ishikai_macro.py test/test_ishikai_16tracks.py -v
-          uv run pytest test/test_wav.py -k "ishikai" -v
-
-      - name: Upload ISHI-KAI WAV verification outputs
-        if: success() || failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ishikai-wav-outputs
-          path: test/output/ishikai*
+      - name: Run ISHI-KAI macro wrapper RTL tests (24 tracks, 8 DACs, Side A/B/Bonus/DMM)
+        run: uv run pytest test/test_ishikai_macro.py -v
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
@@ -134,7 +106,7 @@ jobs:
       - name: Install LibreLane
         run: pip install --pre "librelane==3.1.0.dev6"
 
-      - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x ADC + 5x DAC, 8.000 MHz /250)
+      - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x ADC + 8x DAC, 8.000 MHz /250)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
@@ -150,19 +122,33 @@ jobs:
             --save-views-to ishikai/final \
             gen/ishikai_config.yaml
 
-      - name: Verify post-PnR 4x ADC + 5x DAC routing parasitics in SPEF
+      - name: Verify post-PnR 4x ADC + 8x DAC routing parasitics in SPEF
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
           uv run python src/adc.py --check-spef ishikai/final/spef
-          uv run python src/dac.py --check-spef ishikai/final/spef --channels 5 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8]
+          uv run python src/dac.py --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
-      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX
+      - name: Run parametric WAV + 5V cocotbext-ams verification for ISHI-KAI (all 24 tracks + DMM, post-PnR SPEF)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk_analog
+          AMS_NGSPICE: "1"
+          SPEF_FILE: ishikai/final/spef
+        run: uv run pytest test/test_wav.py -k "ishikai" -v
+
+      - name: Upload ISHI-KAI WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-wav-outputs
+          path: test/output/ishikai
+
+      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x ADC + 8x DAC)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
           COSIM_CORE_RTL: src/megabytebeat.v
           SPEF_FILE: ishikai/final/spef
-          COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8]
+          COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
         run: uv run pytest test/test_cosim.py -v
 
       - name: Stage and validate drop-in bundle

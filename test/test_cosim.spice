@@ -55,18 +55,24 @@ XADC1 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_
 XADC2 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_adc_2 cmp_a_2 sc_adc_ramp_1ch_4b_ch2
 XADC3 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_adc_3 cmp_a_3 sc_adc_ramp_1ch_4b_ch3
 
-* 5x Foundry asig_5p0 pads + 5x sc_r2r_dac_8bit_ch0..4 (VDD VSS d[7..0] out) + Doepfer A-100 loads (1k -> 220pF || 100k)
+* 8x Foundry asig_5p0 pads + 8x sc_r2r_dac_8bit_ch0..7 (VDD VSS d[7..0] out) + Doepfer A-100 loads (1k -> 220pF || 100k)
 XPAD_DAC0 pad_dac_0 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
 XPAD_DAC1 pad_dac_1 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
 XPAD_DAC2 pad_dac_2 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
 XPAD_DAC3 pad_dac_3 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
 XPAD_DAC4 pad_dac_4 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+XPAD_DAC5 pad_dac_5 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+XPAD_DAC6 pad_dac_6 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+XPAD_DAC7 pad_dac_7 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
 
 XDAC0 vdd_core vss_core a_dac_d_0_7 a_dac_d_0_6 a_dac_d_0_5 a_dac_d_0_4 a_dac_d_0_3 a_dac_d_0_2 a_dac_d_0_1 a_dac_d_0_0 pad_dac_0 sc_r2r_dac_8bit_ch0
 XDAC1 vdd_core vss_core a_dac_d_1_7 a_dac_d_1_6 a_dac_d_1_5 a_dac_d_1_4 a_dac_d_1_3 a_dac_d_1_2 a_dac_d_1_1 a_dac_d_1_0 pad_dac_1 sc_r2r_dac_8bit_ch1
 XDAC2 vdd_core vss_core a_dac_d_2_7 a_dac_d_2_6 a_dac_d_2_5 a_dac_d_2_4 a_dac_d_2_3 a_dac_d_2_2 a_dac_d_2_1 a_dac_d_2_0 pad_dac_2 sc_r2r_dac_8bit_ch2
 XDAC3 vdd_core vss_core a_dac_d_3_7 a_dac_d_3_6 a_dac_d_3_5 a_dac_d_3_4 a_dac_d_3_3 a_dac_d_3_2 a_dac_d_3_1 a_dac_d_3_0 pad_dac_3 sc_r2r_dac_8bit_ch3
 XDAC4 vdd_core vss_core a_dac_d_4_7 a_dac_d_4_6 a_dac_d_4_5 a_dac_d_4_4 a_dac_d_4_3 a_dac_d_4_2 a_dac_d_4_1 a_dac_d_4_0 pad_dac_4 sc_r2r_dac_8bit_ch4
+XDAC5 vdd_core vss_core a_dac_d_5_7 a_dac_d_5_6 a_dac_d_5_5 a_dac_d_5_4 a_dac_d_5_3 a_dac_d_5_2 a_dac_d_5_1 a_dac_d_5_0 pad_dac_5 sc_r2r_dac_8bit_ch5
+XDAC6 vdd_core vss_core a_dac_d_6_7 a_dac_d_6_6 a_dac_d_6_5 a_dac_d_6_4 a_dac_d_6_3 a_dac_d_6_2 a_dac_d_6_1 a_dac_d_6_0 pad_dac_6 sc_r2r_dac_8bit_ch6
+XDAC7 vdd_core vss_core a_dac_d_7_7 a_dac_d_7_6 a_dac_d_7_5 a_dac_d_7_4 a_dac_d_7_3 a_dac_d_7_2 a_dac_d_7_1 a_dac_d_7_0 pad_dac_7 sc_r2r_dac_8bit_ch7
 
 R_EURO_PROT0 pad_dac_0 euro_out_0 1k
 C_CABLE0 euro_out_0 0 220p
@@ -88,9 +94,21 @@ R_EURO_PROT4 pad_dac_4 euro_out_4 1k
 C_CABLE4 euro_out_4 0 220p
 R_EURO_LOAD4 euro_out_4 0 100k
 
+R_EURO_PROT5 pad_dac_5 euro_out_5 1k
+C_CABLE5 euro_out_5 0 220p
+R_EURO_LOAD5 euro_out_5 0 100k
+
+R_EURO_PROT6 pad_dac_6 euro_out_6 1k
+C_CABLE6 euro_out_6 0 220p
+R_EURO_LOAD6 euro_out_6 0 100k
+
+R_EURO_PROT7 pad_dac_7 euro_out_7 1k
+C_CABLE7 euro_out_7 0 220p
+R_EURO_LOAD7 euro_out_7 0 100k
+
 .control
 tran 1u 2120u
-wrdata test_cosim.dat v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(vdd_core) v(vss_core) v(a_dbg_sample_tick) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(euro_out_0) v(euro_out_1) v(euro_out_2) v(euro_out_3) v(euro_out_4) i(VSUP)
+wrdata test_cosim.dat v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(vdd_core) v(vss_core) v(a_dbg_sample_tick) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(euro_out_0) v(euro_out_1) v(euro_out_2) v(euro_out_3) v(euro_out_4) v(euro_out_5) v(euro_out_6) v(euro_out_7) i(VSUP)
 quit
 .endc
 .end
