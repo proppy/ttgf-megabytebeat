@@ -34,3 +34,28 @@ impl MegaBytebeatIshikai {
 
     fn next(self) {}
 }
+
+// 16-track ISHI-KAI 5.0 V VDD_BB top-level specialization:
+// 5 simultaneous 8-bit poly R-2R DACs muxable across all 16 tracks via 4-bit `dac_sel_r[5]`.
+pub proc MegaBytebeatIshikai16 {}
+
+impl MegaBytebeatIshikai16 {
+    pub fn new(
+        en_r: chan<bool> in,
+        step_r: chan<bool> in,
+        step_mode_r: chan<bool> in,
+        t_rst_r: chan<bool> in,
+        adc_in_r: chan<u4[4]> in,
+        dac_sel_r: chan<megabytebeat::TrackSel16[5]> in,
+        pcm_s: chan<u8[5]> out,
+        dac_s: chan<u1[5]> out,
+    ) -> Self {
+        megabytebeat::MegaBytebeat16<u32:5, true>::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, pcm_s, dac_s)
+            .spawn();
+        Self {}
+    }
+
+    fn next(self) {}
+}
+

@@ -13,14 +13,18 @@ if str(TEST_DIR) not in sys.path:
 
 from formulas import (  # noqa: E402
     ATUNE_MASK_LUT,
+    DEFAULT_PARAMS_16,
     FRACTAL_M0_LUT,
     FRACTAL_M1_LUT,
     THE42_MASK_LUT,
+    TRACK_NAMES_16,
     atunetoshare,
     eval_tracks,
+    eval_tracks_16,
     fractaltrees,
     sierpinskiharmony,
     the42melody,
+    unpack_params,
     untitleddroid,
 )
 
@@ -141,3 +145,109 @@ def test_ci_ams_and_cosim_invariants():
     assert best_step_v > 3.5, (
         f"Expected Eurorack step > 3.5 V in first 14 samples, got {best_step_v:.2f} V"
     )
+
+
+def test_eval_tracks_16_prefix_parity():
+    """Tracks 0..4 of `eval_tracks_16` match 5-track `eval_tracks` bit-exact."""
+    assert len(TRACK_NAMES_16) == 16
+    assert len(DEFAULT_PARAMS_16) == 16
+    for t in (0, 1, 255, 2048, 16384, 65535, 0x12345678, 0xFFFFFFFF):
+        for packed in (0x0A2A, 0x0A0F, 0x0000, 0xFFFF, 0x73C9):
+            params = unpack_params(packed)
+            s16 = eval_tracks_16(t, *params)
+            assert len(s16) == 16
+            assert s16[:5] == eval_tracks(t, *params)
+
+
+def test_all_16_tracks_canonical_values():
+    """Verify all 16 tracks match canonical 32-bit C/JS formulas at `DEFAULT_PARAMS_16`."""
+    for t in (0, 1, 255, 1024, 4096, 16384, 65535, 524288, 2100000, 0xFFFFFFFF):
+        nt = (~t) & 0xFFFFFFFF
+        neg_t = (-t) & 0xFFFFFFFF
+        expected = [
+            (t * (42 & (t >> 10))) & 0xFF,
+            (t | (t % 255) | (t % 257)) & 0xFF,
+            ((t >> 5) if ((t >> 6) & 1) else (neg_t >> 4)) & 0xFF,
+            (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF,
+            (((t * 5) & (t >> 7)) | ((t * 3) & (t >> 10))) & 0xFF,
+            (t * (((t >> 12) | (t >> 8)) & (63 & (t >> 4)))) & 0xFF,
+            (((t * ((t >> 8) | (t >> 9))) & 46 & (t >> 8)) ^ ((t & (t >> 13)) | (t >> 6))) & 0xFF,
+            (
+                ((t * ((3 + (1 ^ ((t >> 10) & 5))) * (5 + (3 & (t >> 14))))) & 0xFFFFFFFF)
+                >> ((t >> 8) & 3)
+            )
+            & 0xFF,
+            ((t * ((0xCA98CA98 >> ((t >> 9) & 30)) & 15)) | (t >> 8)) & 0xFF,
+            (
+                ((((t * (t ^ (t % 255))) & 0xFFFFFFFF) | (t >> 4)) >> 1)
+                if (t & 4096)
+                else ((t >> 3) | (((t << 2) & 0xFFFFFFFF) if (t & 8192) else t))
+            )
+            & 0xFF,
+            ((((t >> 7) | t | (t >> 6)) * 10) + (4 * ((t & (t >> 13)) | (t >> 6)))) & 0xFF,
+            (
+                ((((t * (4 | (7 & (t >> 13)))) & 0xFFFFFFFF) >> ((nt >> 11) & 1)) & 128)
+                + ((t * ((t >> 11) & (t >> 13)) * ((nt >> 9) & 3)) & 127)
+            )
+            & 0xFF,
+            (
+                (((t << 1) & 0xFFFFFFFF) ^ ((((t << 1) + (t >> 7)) & 0xFFFFFFFF) & (t >> 12)))
+                | (t >> ((4 - (1 ^ (7 & (t >> 19)))) & 31))
+                | (t >> 7)
+            )
+            & 0xFF,
+            (
+                (
+                    (
+                        (
+                            t
+                            * (
+                                ((7 if (t & 65535) < 59392 else (t & 7)) if (t & 4096) else 16)
+                                + (1 & (t >> 14))
+                            )
+                        )
+                        & 0xFFFFFFFF
+                    )
+                    >> (3 & (neg_t >> (2 if (t & 2048) else 10)))
+                )
+                | (t >> ((10 if (t & 4096) else 3) if (t & 16384) else 2))
+            )
+            & 0xFF,
+            (
+                (
+                    ((t * (6 if (t & 16384) else 5) * (4 - (1 & (t >> 8)))) & 0xFFFFFFFF)
+                    >> (3 & (t >> (2 if (t & 4096) else 9)))
+                )
+                | (t >> (3 if (t & 4096) else 4))
+            )
+            & 0xFF,
+            (((t >> 9) & ((2 * t) & 0xFFFFFFFF) & ((10 * t) & 0xFFFFFFFF)) | ((t >> 5) & (6 * t)))
+            & 0xFF,
+        ]
+        for idx in range(16):
+            got = eval_tracks_16(t, *unpack_params(DEFAULT_PARAMS_16[idx]))[idx]
+            assert got == expected[idx], (
+                f"Track {idx} ({TRACK_NAMES_16[idx]}) mismatch at t={t}: "
+                f"got 0x{got:02x}, expected 0x{expected[idx]:02x}"
+            )
+
+
+def test_all_16_tracks_nontrivial_dynamics_and_knob_sensitivity():
+    """All 16 tracks produce non-trivial dynamics; Tracks 5..15 respond to all 4 knobs."""
+    # Include both Phrase A/B (t < 32768) and long-phrase samples (t >= 2^19) for `crowd` knob d.
+    window = list(range(0, 32768, 17)) + list(range(524288, 540672, 37))
+    for idx in range(16):
+        base_params = unpack_params(DEFAULT_PARAMS_16[idx])
+        base_wave = [eval_tracks_16(t, *base_params)[idx] for t in window]
+        assert len(set(base_wave)) >= 2, f"Track {idx} ({TRACK_NAMES_16[idx]}) is constant"
+        assert max(base_wave) - min(base_wave) >= 16, (
+            f"Track {idx} ({TRACK_NAMES_16[idx]}) dynamic range too small"
+        )
+        if idx >= 5:
+            for knob in range(4):
+                alt = list(base_params)
+                alt[knob] = (alt[knob] ^ 3) & 0xF
+                alt_wave = [eval_tracks_16(t, *alt)[idx] for t in window]
+                assert alt_wave != base_wave, (
+                    f"Track {idx} ({TRACK_NAMES_16[idx]}) insensitive to knob {knob}"
+                )

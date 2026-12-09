@@ -120,3 +120,157 @@ def eval_tracks(t: int, a: int, b: int, c: int, d: int) -> list[int]:
         atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
         sierpinskiharmony(t, a, b, c, d),
     ]
+
+
+def viznut_orig(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    m = (d << 2) | 3
+    return (t * (((t >> a) | (t >> b)) & (m & (t >> c)))) & 0xFF
+
+
+def lost_in_space(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    m = (d << 2) | 2
+    return (((t * ((t >> a) | (t >> b))) & m & (t >> a)) ^ ((t & (t >> c)) | (t >> 6))) & 0xFF
+
+
+def viznut_melody(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    m0 = (a + 1) + (1 ^ ((t >> b) & 5))
+    m1 = (c + 1) + (3 & (t >> d))
+    return (((t * (m0 * m1)) & 0xFFFFFFFF) >> ((t >> 8) & 3)) & 0xFF
+
+
+def rrrola_ca98(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    pat16 = (d << 12) | (c << 8) | (b << 4) | a
+    pat32 = (pat16 << 16) | pat16
+    sh = (t >> 9) & 30
+    return ((t * ((pat32 >> sh) & 15)) | (t >> 8)) & 0xFF
+
+
+def street_surfer(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    gate0 = ((t >> (b + 4)) & 1) != 0
+    gate1 = ((t >> (b + 5)) & 1) != 0
+    if gate0:
+        return ((((t * (t ^ (t % 255))) & 0xFFFFFFFF) | (t >> a)) >> 1) & 0xFF
+    lo = ((t << (d & 3)) & 0xFFFFFFFF) if gate1 else t
+    return ((t >> c) | lo) & 0xFF
+
+
+def viznut_xpansive_varjo(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    return ((((t >> a) | t | (t >> b)) * (d + 1)) + (((t & (t >> c)) | (t >> b)) << 2)) & 0xFF
+
+
+def stimmer_melody(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    ta = t >> a
+    tb = t >> b
+    nt = (~t) & 0xFFFFFFFF
+    dm = 1 if d == 0 else d
+    v0 = (((t * (4 | (7 & ta))) & 0xFFFFFFFF) >> ((nt >> b) & 1)) & 128
+    v1 = (t * (tb & ta) * ((nt >> c) & dm)) & 127
+    return (v0 + v1) & 0xFF
+
+
+def crowd(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    ta = t >> a
+    t1 = (t << 1) & 0xFFFFFFFF
+    sh = (c - (1 ^ (7 & (t >> (d + 8))))) & 31
+    return ((t1 ^ (((t1 + ta) & 0xFFFFFFFF) & (t >> b))) | (t >> sh) | ta) & 0xFF
+
+
+def neurofunk(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    neg_t = (-t) & 0xFFFFFFFF
+    if (t & 4096) != 0:
+        base = (a + 1) if (t & 65535) < 59392 else (t & 7)
+    else:
+        base = b + 1
+    mult = base + (1 & (t >> 14))
+    sh0 = 3 & (neg_t >> (2 if (t & 2048) != 0 else c))
+    if (t & 16384) != 0:
+        sh1 = c if (t & 4096) != 0 else (d & 7)
+    else:
+        sh1 = 2
+    return ((((t * mult) & 0xFFFFFFFF) >> sh0) | (t >> sh1)) & 0xFF
+
+
+def aliens_encounter_drums(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    p = (a + 1) if (t & 16384) != 0 else (b + 1)
+    env = 4 - (1 & (t >> c))
+    sh = 3 & (t >> (2 if (t & 4096) != 0 else d))
+    dr = t >> (3 if (t & 4096) != 0 else 4)
+    return ((((t * p * env) & 0xFFFFFFFF) >> sh) | dr) & 0xFF
+
+
+def child_swings(t: int, a: int, b: int, c: int, d: int) -> int:
+    t &= 0xFFFFFFFF
+    v0 = (t >> a) & ((t << 1) & 0xFFFFFFFF) & ((t * (b + 1)) & 0xFFFFFFFF)
+    v1 = (t >> c) & ((t * (d + 1)) & 0xFFFFFFFF)
+    return (v0 | v1) & 0xFF
+
+
+TRACK_NAMES_16: tuple[str, ...] = (
+    "the42melody",
+    "fractaltrees",
+    "untitleddroid",
+    "atunetoshare",
+    "sierpinskiharmony",
+    "viznut_orig",
+    "lost_in_space",
+    "viznut_melody",
+    "rrrola_ca98",
+    "street_surfer",
+    "viznut_xpansive_varjo",
+    "stimmer_melody",
+    "crowd",
+    "neurofunk",
+    "aliens_encounter_drums",
+    "child_swings",
+)
+
+# Canonical default parameter presets packed LSB-first as `{d, c, b, a}` (`u16`) matching `src/bytebeat.x`.
+DEFAULT_PARAMS_16: tuple[int, ...] = (
+    0x0A2A,  # 0:  the42melody            (a=10->42, b=2,  c=10, d=0)
+    0x0A0F,  # 1:  fractaltrees           (a=15->255, b=0, c=10->257, d=0)
+    0x4516,  # 2:  untitleddroid          (a=6,  b=1,  c=5,  d=4)
+    0x00D9,  # 3:  atunetoshare           (a=9,  b=13, c=0->16, d=0)
+    0xA375,  # 4:  sierpinskiharmony      (a=5,  b=7,  c=3,  d=10)
+    0xF48C,  # 5:  viznut_orig            (a=12, b=8,  c=4,  d=15)
+    0xBD98,  # 6:  lost_in_space          (a=8,  b=9,  c=13, d=11)
+    0xE4A2,  # 7:  viznut_melody          (a=2,  b=10, c=4,  d=14)
+    0xCA98,  # 8:  rrrola_ca98            (a=8,  b=9,  c=10, d=12)
+    0x2384,  # 9:  street_surfer          (a=4,  b=8,  c=3,  d=2)
+    0x9D67,  # 10: viznut_xpansive_varjo  (a=7,  b=6,  c=13, d=9)
+    0x39BD,  # 11: stimmer_melody         (a=13, b=11, c=9,  d=3)
+    0xB4C7,  # 12: crowd                  (a=7,  b=12, c=4,  d=11)
+    0x3AF6,  # 13: neurofunk              (a=6,  b=15, c=10, d=3)
+    0x9845,  # 14: aliens_encounter_drums (a=5,  b=4,  c=8,  d=9)
+    0x5599,  # 15: child_swings           (a=9,  b=9,  c=5,  d=5)
+)
+
+
+def unpack_params(packed: int) -> tuple[int, int, int, int]:
+    return (packed & 0xF, (packed >> 4) & 0xF, (packed >> 8) & 0xF, (packed >> 12) & 0xF)
+
+
+def eval_tracks_16(t: int, a: int, b: int, c: int, d: int) -> list[int]:
+    return [
+        *eval_tracks(t, a, b, c, d),
+        viznut_orig(t, a, b, c, d),
+        lost_in_space(t, a, b, c, d),
+        viznut_melody(t, a, b, c, d),
+        rrrola_ca98(t, a, b, c, d),
+        street_surfer(t, a, b, c, d),
+        viznut_xpansive_varjo(t, a, b, c, d),
+        stimmer_melody(t, a, b, c, d),
+        crowd(t, a, b, c, d),
+        neurofunk(t, a, b, c, d),
+        aliens_encounter_drums(t, a, b, c, d),
+        child_swings(t, a, b, c, d),
+    ]
