@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Cocotb + pytest RTL tests for `ishikai/megabytebeat_macro.sv` (transport & clock-gating)."""
+"""Cocotb + pytest RTL tests for `ishikai/megabytebeat_macro.sv` (transport & `/250` clock gate)."""
 
 from __future__ import annotations
 
@@ -50,27 +50,6 @@ endmodule
 `default_nettype wire
 """
 
-# 1-cycle behavioral pass-through for `clk_div` so transport tests run 1:1 per clk tick.
-_CLK_DIV_BYPASS_V = """\
-`default_nettype none
-module clk_div (
-    input  wire clk,
-    input  wire reset,
-    input  wire _en_r,
-    input  wire _en_r_vld,
-    output wire _en_r_rdy,
-    output wire _tick_s,
-    output wire _tick_s_vld,
-    input  wire _tick_s_rdy
-);
-    assign _en_r_rdy   = 1'b1;
-    assign _tick_s     = _en_r & ~reset;
-    assign _tick_s_vld = 1'b1;
-    wire _unused = &{_en_r_vld, _tick_s_rdy, 1'b0};
-endmodule
-`default_nettype wire
-"""
-
 _DEFAULT_PARAMS = (10, 2, 10, 0)
 
 
@@ -92,7 +71,7 @@ def _unpack_pcm(pcm_bus: int) -> list[int]:
 
 
 class _MacroHarness:
-    """Reusable golden-checked harness for 1:1 `megabytebeat_macro` transport scenarios."""
+    """Reusable golden-checked harness for `megabytebeat_macro` with the real `/250` `clk_div`."""
 
     def __init__(self, dut, *, enable: bool = True) -> None:
         self.dut = dut
@@ -113,7 +92,7 @@ class _MacroHarness:
         self.seen_grains: set[int] = set()
 
     async def __aenter__(self) -> _MacroHarness:
-        cocotb.start_soon(Clock(self.dut.clk, 100, unit="ns").start())
+        cocotb.start_soon(Clock(self.dut.clk, 125, unit="ns").start())
         assert self.dac.channels == 5
 
         self.dut.rst_n.value = 0
@@ -129,10 +108,10 @@ class _MacroHarness:
 
         await FallingEdge(self.dut.clk)
         self.dut.rst_n.value = 1
+        await FallingEdge(self.dut.clk)
 
         if self._enable:
             self.adc.start()
-            await FallingEdge(self.dut.clk)
             self.dut.ena.value = 1
         return self
 
@@ -147,13 +126,13 @@ class _MacroHarness:
         step_mode: bool = False,
         t_reset: bool = False,
     ) -> None:
-        """Advance `count` `gclk` ticks while checking all 5 DACs bit-exact against golden."""
+        """Advance `count` real `/250` `gclk` ticks while checking all 5 DACs bit-exact."""
         self.dut.step_in.value = 1 if step_in else 0
         self.dut.step_mode.value = 1 if step_mode else 0
         self.dut.t_reset.value = 1 if t_reset else 0
 
         for _ in range(count):
-            await Timer(25, unit="ns")
+            await Timer(20, unit="ns")
             got_pcm = _unpack_pcm(int(self.dut.u_dut.pcm_bus.value))
             got_dacs = self.dac.codes()
             assert got_pcm == self._held_pcm, (
@@ -166,7 +145,7 @@ class _MacroHarness:
             )
             self.seen_grains.add((self.t >> 8) & 0xFFFFFF)
 
-            await RisingEdge(self.dut.clk)
+            await RisingEdge(self.dut.u_dut.gclk)
 
             step_rising = self._step_ff1 and not self._step_prev
             step_mode_now = self._mode_ff1
@@ -197,24 +176,6 @@ class _MacroHarness:
             self.tick += 1
 
 
-async def _init_div250_dut(dut):
-    """Reset real `/250` `megabytebeat_macro` and release `rst_n` cleanly on falling edge."""
-    cocotb.start_soon(Clock(dut.clk, 125, unit="ns").start())
-    dut.rst_n.value = 0
-    dut.ena.value = 0
-    dut.step_in.value = 0
-    dut.step_mode.value = 0
-    dut.t_reset.value = 0
-    dut.ua_in.value = 0
-
-    for _ in range(4):
-        await RisingEdge(dut.clk)
-
-    await FallingEdge(dut.clk)
-    dut.rst_n.value = 1
-    await FallingEdge(dut.clk)
-
-
 @cocotb.test()
 async def cocotb_standby_ties_and_clamp(dut):
     """Verify tie outputs and quiet clamping of all 5 DACs while `ena == 0`."""
@@ -226,6 +187,55 @@ async def cocotb_standby_ties_and_clamp(dut):
             await Timer(10, unit="ns")
             assert int(dut.u_dut.analog_en.value) == 0
             assert h.dac.codes() == [0, 0, 0, 0, 0]
+
+
+@cocotb.test()
+async def cocotb_div250_quiet_when_disabled(dut):
+    """Verify real `/250` `clk_div` + `u_icg` emits zero `gclk` pulses while `ena == 0`."""
+    async with _MacroHarness(dut, enable=False):
+        gclk_edges = 0
+
+        async def count_gclk() -> None:
+            nonlocal gclk_edges
+            while True:
+                await RisingEdge(dut.u_dut.gclk)
+                gclk_edges += 1
+
+        watcher = cocotb.start_soon(count_gclk())
+        for _ in range(500):
+            await RisingEdge(dut.clk)
+        assert gclk_edges == 0, f"Expected 0 gclk edges with ena=0, got {gclk_edges}"
+        watcher.cancel()
+
+
+@cocotb.test()
+async def cocotb_div250_active_and_flush(dut):
+    """Verify real `/250` `clk_div` + `u_icg` divides by 250 when enabled and flushes on `1->0`."""
+    async with _MacroHarness(dut, enable=False):
+        gclk_edges = 0
+
+        async def count_gclk() -> None:
+            nonlocal gclk_edges
+            while True:
+                await RisingEdge(dut.u_dut.gclk)
+                gclk_edges += 1
+
+        watcher = cocotb.start_soon(count_gclk())
+
+        dut.ena.value = 1
+        for _ in range(500):
+            await RisingEdge(dut.clk)
+        await Timer(10, unit="ns")
+        assert gclk_edges == 2, f"Expected 2 gclk edges in 500 clks (/250), got {gclk_edges}"
+
+        await FallingEdge(dut.clk)
+        gclk_edges = 0
+        dut.ena.value = 0
+        for _ in range(300):
+            await RisingEdge(dut.clk)
+        await Timer(10, unit="ns")
+        assert gclk_edges == 1, f"Expected 1 flush gclk edge on ena 1->0, got {gclk_edges}"
+        watcher.cancel()
 
 
 @cocotb.test()
@@ -290,63 +300,14 @@ async def cocotb_ena_flush_clears_syncs(dut):
 
         await FallingEdge(dut.clk)
         dut.ena.value = 0
-        await RisingEdge(dut.clk)
-        await Timer(10, unit="ns")
+        await RisingEdge(dut.u_dut.gclk)
+        await Timer(20, unit="ns")
         assert int(dut.u_dut.analog_en.value) == 0
         assert int(dut.u_dut.u_sync_step.ff0.value) == 0
         assert int(dut.u_dut.u_sync_step.ff1.value) == 0
         assert int(dut.u_dut.u_sync_mode.ff1.value) == 0
         assert int(dut.u_dut.u_sync_trst.ff1.value) == 0
         assert h.dac.codes() == [0, 0, 0, 0, 0]
-
-
-@cocotb.test()
-async def cocotb_div250_quiet_when_disabled(dut):
-    """Verify real `/250` `clk_div` + `u_icg` emits zero `gclk` pulses while `ena == 0`."""
-    await _init_div250_dut(dut)
-    gclk_edges = 0
-
-    async def count_gclk() -> None:
-        nonlocal gclk_edges
-        while True:
-            await RisingEdge(dut.u_dut.gclk)
-            gclk_edges += 1
-
-    watcher = cocotb.start_soon(count_gclk())
-    for _ in range(500):
-        await RisingEdge(dut.clk)
-    assert gclk_edges == 0, f"Expected 0 gclk edges with ena=0, got {gclk_edges}"
-    watcher.cancel()
-
-
-@cocotb.test()
-async def cocotb_div250_active_and_flush(dut):
-    """Verify real `/250` `clk_div` + `u_icg` divides by 250 when enabled and flushes on `1->0`."""
-    await _init_div250_dut(dut)
-    gclk_edges = 0
-
-    async def count_gclk() -> None:
-        nonlocal gclk_edges
-        while True:
-            await RisingEdge(dut.u_dut.gclk)
-            gclk_edges += 1
-
-    watcher = cocotb.start_soon(count_gclk())
-
-    dut.ena.value = 1
-    for _ in range(500):
-        await RisingEdge(dut.clk)
-    await Timer(10, unit="ns")
-    assert gclk_edges == 2, f"Expected 2 gclk edges in 500 clks (/250), got {gclk_edges}"
-
-    await FallingEdge(dut.clk)
-    gclk_edges = 0
-    dut.ena.value = 0
-    for _ in range(300):
-        await RisingEdge(dut.clk)
-    await Timer(10, unit="ns")
-    assert gclk_edges == 1, f"Expected 1 flush gclk edge on ena 1->0, got {gclk_edges}"
-    watcher.cancel()
 
 
 def _resolve_rtl(env_var: str, default_path: Path) -> Path:
@@ -356,13 +317,15 @@ def _resolve_rtl(env_var: str, default_path: Path) -> Path:
     return path
 
 
-def _run_macro_tests(tmp_path: Path, *, name: str, clk_div_v: Path, test_filter: str) -> None:
+def test_ishikai_macro(tmp_path: Path) -> None:
+    """Run all `megabytebeat_macro` transport & `/250` clock-gate tests with real `clk_div.v`."""
     sim = os.environ.get("SIM", "verilator")
     core_v = _resolve_rtl("ISHIKAI_CORE_RTL", SRC_DIR / "megabytebeat.v")
-    tb_v = tmp_path / f"tb_{name}.v"
+    clk_div_v = _resolve_rtl("ISHIKAI_CLK_DIV_RTL", SRC_DIR / "clk_div.v")
+    tb_v = tmp_path / "tb_ishikai_macro.v"
     tb_v.write_text(_TB_WRAPPER_V, encoding="utf-8")
     runner = get_runner(sim)
-    build_dir = tmp_path / f"build_{name}"
+    build_dir = tmp_path / "build"
     runner.build(
         sources=[
             tb_v,
@@ -385,33 +348,6 @@ def _run_macro_tests(tmp_path: Path, *, name: str, clk_div_v: Path, test_filter:
     runner.test(
         hdl_toplevel="ishikai_macro_tb",
         test_module="test_ishikai_macro",
-        test_filter=test_filter,
         build_dir=build_dir,
         extra_env={"PYTHONPATH": str(Path(__file__).resolve().parent)},
-    )
-
-
-def test_ishikai_macro_transport(tmp_path: Path) -> None:
-    """Run all `megabytebeat_macro` transport `@cocotb.test()` scenarios."""
-    bypass_v = tmp_path / "clk_div_bypass.v"
-    bypass_v.write_text(_CLK_DIV_BYPASS_V, encoding="utf-8")
-    _run_macro_tests(
-        tmp_path,
-        name="transport",
-        clk_div_v=bypass_v,
-        test_filter=(
-            "cocotb_(standby_ties_and_clamp|free_run|step_mode_freeze_and_wrap|"
-            "step_in_rising_edge_and_hold|t_reset_soft_reset|ena_flush_clears_syncs)"
-        ),
-    )
-
-
-def test_ishikai_macro_div250(tmp_path: Path) -> None:
-    """Run all `/250` `clk_div` + `u_icg` clock-gating `@cocotb.test()` scenarios."""
-    clk_div_v = _resolve_rtl("ISHIKAI_CLK_DIV_RTL", SRC_DIR / "clk_div.v")
-    _run_macro_tests(
-        tmp_path,
-        name="div250",
-        clk_div_v=clk_div_v,
-        test_filter="cocotb_div250_(quiet_when_disabled|active_and_flush)",
     )
