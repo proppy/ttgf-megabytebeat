@@ -26,11 +26,14 @@ pub fn the42melody(t: u32, mask: u8, shift: u8) -> u8 {
 }
 
 pub fn fractaltrees(t: u32, m0: u8, m1: u9) -> u8 {
+    // Guard against divide-by-zero when callers pass raw 0 (maps to mod 1 -> remainder 0;
+    // XLS constant-folds this away when callers pass strictly non-zero LUT entries).
     let m0_nz = if m0 == u8:0 { u8:1 } else { m0 };
     let m1_nz = if m1 == u9:0 { u9:1 } else { m1 };
     let (_, r0) = std::iterative_div_mod(t, m0_nz);
     let (_, r1) = std::iterative_div_mod(t, m1_nz);
-    (t as u8) | r0 | (r1 as u8)
+    let s = t | (r0 as u32) | (r1 as u32);
+    s as u8
 }
 
 pub fn untitleddroid(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {

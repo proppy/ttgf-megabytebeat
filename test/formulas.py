@@ -8,8 +8,6 @@ tests (`test/test_cosim.py`) so RTL, GL, AMS, and Eurorack co-sim never drift.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 THE42_MASK_LUT: tuple[int, ...] = (
     14,
     18,
@@ -84,35 +82,6 @@ ATUNE_MASK_LUT: tuple[int, ...] = (
 )
 
 
-@dataclass(frozen=True)
-class TrackParams:
-    a: int
-    b: int
-    c: int
-    d: int
-    the42_mask: int
-    the42_shift: int
-    fractal_m0: int
-    fractal_m1: int
-    atune_mask: int
-
-
-def decode_params(a: int, b: int, c: int, d: int, *, raw_mode: bool = False) -> TrackParams:
-    ab = (b << 4) | a
-    cd = (d << 4) | c
-    return TrackParams(
-        a=a,
-        b=b,
-        c=c,
-        d=d,
-        the42_mask=ab if raw_mode else THE42_MASK_LUT[a],
-        the42_shift=cd if raw_mode else c,
-        fractal_m0=ab if raw_mode else FRACTAL_M0_LUT[a],
-        fractal_m1=(cd + 2) if raw_mode else FRACTAL_M1_LUT[c],
-        atune_mask=cd if raw_mode else ATUNE_MASK_LUT[c],
-    )
-
-
 def the42melody(t: int, mask: int, shift: int) -> int:
     t &= 0xFFFFFFFF
     return (t * (mask & (t >> shift))) & 0xFF
@@ -120,6 +89,7 @@ def the42melody(t: int, mask: int, shift: int) -> int:
 
 def fractaltrees(t: int, m0: int, m1: int) -> int:
     t &= 0xFFFFFFFF
+    # Guard against modulo-by-zero when callers pass raw 0 (maps to mod 1 -> remainder 0).
     m0_nz = 1 if m0 == 0 else m0
     m1_nz = 1 if m1 == 0 else m1
     return (t | (t % m0_nz) | (t % m1_nz)) & 0xFF
@@ -142,24 +112,15 @@ def sierpinskiharmony(t: int, a: int, b: int, c: int, d: int) -> int:
     return (((t * a) & (t >> b)) | ((t * c) & (t >> d))) & 0xFF
 
 
-TRACK_NAMES: tuple[str, ...] = (
-    "the42melody",
-    "fractaltrees",
-    "untitleddroid",
-    "atunetoshare",
-    "sierpinskiharmony",
-)
-
-
-def eval_tracks_params(t: int, p: TrackParams) -> list[int]:
-    return [
-        the42melody(t, p.the42_mask, p.the42_shift),
-        fractaltrees(t, p.fractal_m0, p.fractal_m1),
-        untitleddroid(t, p.a, p.b, p.c, p.d),
-        atunetoshare(t, p.a, p.b, p.atune_mask),
-        sierpinskiharmony(t, p.a, p.b, p.c, p.d),
-    ]
-
-
 def eval_tracks(t: int, a: int, b: int, c: int, d: int, raw_mode: bool = False) -> list[int]:
-    return eval_tracks_params(t, decode_params(a, b, c, d, raw_mode=raw_mode))
+    ab = (b << 4) | a
+    cd = (d << 4) | c
+    return [
+        the42melody(t, ab if raw_mode else THE42_MASK_LUT[a], cd if raw_mode else c),
+        fractaltrees(
+            t, ab if raw_mode else FRACTAL_M0_LUT[a], (cd + 2) if raw_mode else FRACTAL_M1_LUT[c]
+        ),
+        untitleddroid(t, a, b, c, d),
+        atunetoshare(t, a, b, cd if raw_mode else ATUNE_MASK_LUT[c]),
+        sierpinskiharmony(t, a, b, c, d),
+    ]

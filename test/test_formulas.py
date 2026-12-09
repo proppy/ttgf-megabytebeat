@@ -17,7 +17,6 @@ from formulas import (  # noqa: E402
     FRACTAL_M1_LUT,
     THE42_MASK_LUT,
     atunetoshare,
-    decode_params,
     eval_tracks,
     fractaltrees,
     sierpinskiharmony,
@@ -118,16 +117,21 @@ def test_canonical_lut_and_raw_mode_parity():
             == (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF
         )
 
-        # Pure formulas match decode_params + eval_tracks in both modes:
-        for raw in (False, True):
-            p = decode_params(5, 1, 3, 2, raw_mode=raw)
-            assert eval_tracks(t, 5, 1, 3, 2, raw_mode=raw) == [
-                the42melody(t, p.the42_mask, p.the42_shift),
-                fractaltrees(t, p.fractal_m0, p.fractal_m1),
-                untitleddroid(t, p.a, p.b, p.c, p.d),
-                atunetoshare(t, p.a, p.b, p.atune_mask),
-                sierpinskiharmony(t, p.a, p.b, p.c, p.d),
-            ]
+        # Pure formulas match eval_tracks in both modes:
+        assert eval_tracks(t, 5, 1, 3, 2, raw_mode=False) == [
+            the42melody(t, THE42_MASK_LUT[5], 3),
+            fractaltrees(t, FRACTAL_M0_LUT[5], FRACTAL_M1_LUT[3]),
+            untitleddroid(t, 5, 1, 3, 2),
+            atunetoshare(t, 5, 1, ATUNE_MASK_LUT[3]),
+            sierpinskiharmony(t, 5, 1, 3, 2),
+        ]
+        assert eval_tracks(t, 5, 1, 3, 2, raw_mode=True) == [
+            the42melody(t, 0x15, 0x23),
+            fractaltrees(t, 0x15, 0x25),
+            untitleddroid(t, 5, 1, 3, 2),
+            atunetoshare(t, 5, 1, 0x23),
+            sierpinskiharmony(t, 5, 1, 3, 2),
+        ]
 
 
 def test_ci_ams_and_cosim_invariants():
