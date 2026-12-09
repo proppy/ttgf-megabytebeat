@@ -21,6 +21,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.ngspice
+
 TEST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TEST_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -131,7 +133,9 @@ def _resolve_cosim_spef(gen_dir: Path) -> Path | None:
         return dac.find_spef(Path(env_spef))
     for cand in (REPO_ROOT / "ishikai/final/spef", gen_dir / "final/spef"):
         if cand.is_dir():
-            return dac.find_spef(cand)
+            found = dac.find_spef(cand)
+            if found is not None:
+                return found
     return None
 
 
@@ -268,7 +272,7 @@ def cosim_run() -> CosimRun:
         )
         assert dac_spef_res.ok, "; ".join(dac_spef_res.violations)
         dac_route_rc = dac_spef_res.channels
-    elif os.environ.get("SPEF_FILE", "").strip() not in ("", "0", "none", "off", "false"):
+    elif os.environ.get("SPEF_FILE", "").strip().lower() not in ("", "0", "none", "off", "false"):
         raise FileNotFoundError(f"SPEF_FILE requested but not found: {os.environ['SPEF_FILE']}")
 
     adc_wrappers = cosim_dir / "adc_ch_wrappers.spice"

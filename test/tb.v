@@ -2,7 +2,8 @@
 `timescale 1ns / 1ps
 
 /* This testbench instantiates the module and exposes digital + analog DAC wires
-   that can be driven / tested by the cocotb test.py.
+   that can be driven / tested by `test_top_cocotb.py`, `test_tt_cocotb.py`, and
+   `test_top_cocotb_extams.py`.
 */
 module tb ();
 

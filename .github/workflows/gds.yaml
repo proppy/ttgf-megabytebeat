@@ -172,31 +172,38 @@ jobs:
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           AMS_NGSPICE: "1"
+          WAVES: "0"
         run: |
           cp tt_submission/*.v test/gate_level_netlist.v
-          cd test
-          rm -f tb.vcd tb.fst results.xml
-          make clean
-          GATES=yes SIM=icarus COCOTB_TEST_FILTER="'test_reset_and_standby_power_gating|test_end_to_end_mixed_signal|test_mode5_preset_adc_bypass|test_mode6_dac_characterization|test_mode7_adc_and_loopback_characterization'" make
-          python -m cocotb_tools.check_results results.xml
-          rm -f tb.vcd tb.fst results.xml
+          rm -f test/tb.vcd test/tb.fst test/results*.xml
+          GATES=yes SIM=icarus pytest \
+            test/test_top_cocotb.py \
+            test/test_tt_cocotb.py \
+            test/test_top_cocotb_extams.py \
+            -k "tt and (reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux)" \
+            --junitxml=test/results_gl_icarus.xml \
+            -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
-            SDF_FILE="$PWD/../gen/final/sdf/max_ss_125C_3v00/tt_um_proppy_megabytebeat__max_ss_125C_3v00.sdf" \
+            SDF_FILE="$PWD/gen/final/sdf/max_ss_125C_3v00/tt_um_proppy_megabytebeat__max_ss_125C_3v00.sdf" \
             SDF_TIMING=max \
-            COCOTB_TEST_FILTER="'test_reset_and_standby_power_gating|test_end_to_end_mixed_signal'" \
-            make
-          python -m cocotb_tools.check_results results.xml
-          rm -f tb.vcd tb.fst results.xml
+            pytest test/test_top_cocotb.py \
+            -k "tt and (reset or mixed_signal)" \
+            --junitxml=test/results_gl_sdf_max.xml \
+            -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
-            SDF_FILE="$PWD/../gen/final/sdf/min_ff_n40C_3v60/tt_um_proppy_megabytebeat__min_ff_n40C_3v60.sdf" \
+            SDF_FILE="$PWD/gen/final/sdf/min_ff_n40C_3v60/tt_um_proppy_megabytebeat__min_ff_n40C_3v60.sdf" \
             SDF_TIMING=min \
-            COCOTB_TEST_FILTER="'test_reset_and_standby_power_gating|test_end_to_end_mixed_signal'" \
-            make
-          python -m cocotb_tools.check_results results.xml
-          rm -f tb.vcd tb.fst results.xml
-          make clean
-          GATES=yes SIM=verilator make
-          python -m cocotb_tools.check_results results.xml
+            pytest test/test_top_cocotb.py \
+            -k "tt and (reset or mixed_signal)" \
+            --junitxml=test/results_gl_sdf_min.xml \
+            -v
+          GATES=yes SIM=verilator pytest \
+            test/test_top_cocotb.py \
+            test/test_tt_cocotb.py \
+            test/test_top_cocotb_extams.py \
+            -k "tt" \
+            --junitxml=test/results.xml \
+            -v
 
       - name: Upload Waveform and Test Results
         if: always()
@@ -206,14 +213,14 @@ jobs:
           path: |
             test/tb.vcd
             test/tb.fst
-            test/results.xml
-            test/output/*
+            test/results*.xml
+            test/output/**
 
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
         with:
-          paths: test/results.xml
+          paths: test/results*.xml
 
   viewer:
     needs: gds

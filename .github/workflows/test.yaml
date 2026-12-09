@@ -82,36 +82,27 @@ jobs:
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
 
-      - name: Run Python formula & LUT unit tests (pytest)
-        run: uv run pytest test/test_formulas.py -v
-
-      - name: Run input_sync unit tests (cocotb + pytest)
-        run: uv run pytest test/test_input_sync.py -v
-
-      - name: Run LEF antenna unit tests (pytest)
-        run: uv run pytest test/test_lef_antenna.py -v
-
-      - name: Run parametric WAV + 3.3V cocotbext-ams verification for TT (all 5 tracks)
+      - name: Run converged pure-Python, input_sync, and TT RTL + 3.3V AMS pytest suite
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           AMS_NGSPICE: "1"
-        run: uv run pytest test/test_wav.py -k "tt" -v
-
-      - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
-        env:
-          PDK_ROOT: ${{ runner.temp }}/pdk
-          AMS_NGSPICE: "1"
+          WAVES: "0"
         run: |
-          cd test
-          make clean
-          WAVES=0 uv run make
-          # make will return success even if the tests fail, so check results.xml for failed tests
-          uv run python -m cocotb_tools.check_results results.xml
+          uv run pytest \
+            test/test_formulas.py \
+            test/test_lef_antenna.py \
+            test/test_input_sync_cocotb.py \
+            test/test_top_cocotb.py \
+            test/test_tt_cocotb.py \
+            test/test_top_cocotb_extams.py \
+            -k "not ishikai" \
+            --junitxml=test/results.xml \
+            -v
 
       - name: Test Summary
-        uses: test-summary/action@v2.4
+        uses: test-summary/action@v2.6
         with:
-          paths: "test/results.xml"
+          paths: "test/results*.xml"
         if: always()
 
       - name: upload waveform and test results
@@ -122,5 +113,5 @@ jobs:
           path: |
             test/tb.fst
             test/tb.vcd
-            test/results.xml
+            test/results*.xml
             test/output/**

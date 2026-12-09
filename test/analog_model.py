@@ -104,6 +104,26 @@ def _check_ams_prereqs(dut, label: str) -> Path | None:
     return pdk_root
 
 
+_SPEF_DISABLE_VALUES = frozenset({"0", "none", "off", "false"})
+
+
+def _resolve_spef_path(spef_path: Path | None, *, auto_spef: bool) -> Path | None:
+    """Resolve optional post-PnR SPEF file with explicit disable and variant-safe fallback."""
+    if spef_path is not None:
+        return dac.find_spef(spef_path)
+    env_spef = os.environ.get("SPEF_FILE", "").strip()
+    if env_spef:
+        if env_spef.lower() in _SPEF_DISABLE_VALUES:
+            return None
+        found = dac.find_spef(Path(env_spef))
+        if found is None:
+            raise FileNotFoundError(f"SPEF_FILE requested but not found: {env_spef}")
+        return found
+    if auto_spef and os.environ.get("GATES") == "yes":
+        return dac.find_spef(None)
+    return None
+
+
 class R2RDacModel:
     """Python analog model for passive 8-bit `r2r_ladder_8bit` DAC instances."""
 
@@ -181,6 +201,7 @@ class DacAmsBridge:
         temp: float | None = None,
         r2r_spice: Path | None = None,
         spef_path: Path | None = None,
+        auto_spef: bool = True,
         route_rc: dict[int, tuple[float, float] | dac.ChannelParasitics] | None = None,
         out_nets: tuple[str, ...] | None = None,
         edge_time_ns: float = 5.0,
@@ -215,10 +236,8 @@ class DacAmsBridge:
                 f"found {len(insts)}: {[p for p, _, _ in insts]}"
             )
 
-        if route_rc is None and (
-            spef_path is not None or os.environ.get("SPEF_FILE") or os.environ.get("GATES") == "yes"
-        ):
-            found_spef = dac.find_spef(spef_path)
+        if route_rc is None:
+            found_spef = _resolve_spef_path(spef_path, auto_spef=auto_spef)
             if found_spef is not None:
                 spef_res = dac.check_dac_parasitics(
                     found_spef, channels=len(insts), out_nets=out_nets
@@ -512,6 +531,7 @@ class AdcAmsBridge:
         temp: float | None = None,
         r2r_spice: Path | None = None,
         spef_path: Path | None = None,
+        auto_spef: bool = True,
         route_rc: dict[int, adc.AdcChannelParasitics] | None = None,
         in_nets: tuple[str, ...] | None = None,
         edge_time_ns: float = 5.0,
@@ -545,10 +565,8 @@ class AdcAmsBridge:
             f"found {len(insts)}: {[p for p, _, _ in insts]}"
         )
 
-        if route_rc is None and (
-            spef_path is not None or os.environ.get("SPEF_FILE") or os.environ.get("GATES") == "yes"
-        ):
-            found_spef = dac.find_spef(spef_path)
+        if route_rc is None:
+            found_spef = _resolve_spef_path(spef_path, auto_spef=auto_spef)
             if found_spef is not None:
                 spef_res = adc.check_adc_parasitics(
                     found_spef, channels=len(insts), in_nets=in_nets
@@ -703,7 +721,7 @@ class AdcAmsBridge:
 
 
 class MixedSignalAmsBridge:
-    """Single-`libngspice0` co-simulation bridge combining `AdcAmsBridge` (4ch) + `DacAmsBridge` (2ch)."""
+    """Single-`libngspice0` co-simulation bridge combining `AdcAmsBridge` (4ch) + `DacAmsBridge` (Nch)."""
 
     def __init__(
         self,

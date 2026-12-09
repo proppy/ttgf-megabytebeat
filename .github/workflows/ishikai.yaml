@@ -73,10 +73,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice and libngspice0
+      - name: Install Icarus Verilog, ngspice, and libngspice0
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice libngspice0
+          sudo apt-get install -y iverilog ngspice libngspice0
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -86,8 +86,16 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI macro wrapper RTL tests (24 tracks, 8 DACs, Side A/B/Bonus/DMM)
-        run: uv run pytest test/test_ishikai_macro.py -v
+      - name: Run ISHI-KAI pre-PnR RTL tests (24 tracks, 8 DACs, /250 clock gate, Side A/B/Bonus/DMM)
+        env:
+          WAVES: "0"
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_ishikai_cocotb.py \
+            -k "ishikai and not wav" \
+            --junitxml=test/results_ishikai_rtl.xml \
+            -v
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
@@ -121,12 +129,63 @@ jobs:
           uv run python src/adc.py --check-spef ishikai/final/spef
           uv run python src/dac.py --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
-      - name: Run parametric WAV + 5V cocotbext-ams verification for ISHI-KAI (all 24 tracks + DMM, post-PnR SPEF)
+      - name: Run ISHI-KAI post-PnR Verilator GL tests (megabytebeat_macro.pnl.v)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: verilator
+          AMS_NGSPICE: "0"
+          WAVES: "0"
+          GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_ishikai_cocotb.py \
+            -k "ishikai" \
+            --junitxml=test/results_ishikai_gl_verilator.xml \
+            -v
+
+      - name: Run ISHI-KAI post-PnR 4-state Icarus GL & SDF GL (max_ss_125C_4v50 & min_ff_n40C_5v50)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: icarus
+          AMS_NGSPICE: "0"
+          WAVES: "0"
+          GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_ishikai_cocotb.py \
+            -k "ishikai and (reset or mixed_signal or ties_and_div250)" \
+            --junitxml=test/results_ishikai_gl_icarus.xml \
+            -v
+          SDF_FILE="$PWD/ishikai/final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf" \
+            SDF_TIMING=max \
+            uv run pytest test/test_top_cocotb.py \
+            -k "ishikai and (reset or mixed_signal)" \
+            --junitxml=test/results_ishikai_sdf_max.xml \
+            -v
+          SDF_FILE="$PWD/ishikai/final/sdf/min_ff_n40C_5v50/megabytebeat_macro__min_ff_n40C_5v50.sdf" \
+            SDF_TIMING=min \
+            uv run pytest test/test_top_cocotb.py \
+            -k "ishikai and (reset or mixed_signal)" \
+            --junitxml=test/results_ishikai_sdf_min.xml \
+            -v
+
+      - name: Run parametric 5V cocotbext-ams + 24-track WAV verification for ISHI-KAI (post-PnR SPEF)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
           AMS_NGSPICE: "1"
           SPEF_FILE: ishikai/final/spef
-        run: uv run pytest test/test_wav.py -k "ishikai" -v
+          WAVES: "0"
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_top_cocotb_extams.py \
+            -k "ishikai and (wav or ams)" \
+            --junitxml=test/results_ishikai_ams.xml \
+            -v
 
       - name: Upload ISHI-KAI WAV verification outputs
         if: success() || failure()
@@ -141,7 +200,16 @@ jobs:
           COSIM_CORE_RTL: src/megabytebeat.v
           SPEF_FILE: ishikai/final/spef
           COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
-        run: uv run pytest test/test_cosim.py -v
+        run: |
+          uv run pytest test/test_ishikai_ngspice.py \
+            --junitxml=test/results_ishikai_ngspice.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "test/results*.xml"
 
       - name: Stage and validate drop-in bundle
         run: |
