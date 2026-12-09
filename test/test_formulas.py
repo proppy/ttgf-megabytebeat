@@ -92,8 +92,8 @@ def test_lut_zero_dead_zones():
         assert eval_tracks(2048, 9, 13, c, 0)[3] == eval_tracks(2048, 9, 13, c, 15)[3]
 
 
-def test_canonical_lut_and_raw_mode_parity():
-    """Verify exact 2011 canonical formulas in LUT mode and legacy {b,a}/{d,c} parity in raw mode."""
+def test_canonical_lut_parity():
+    """Verify exact 2011 canonical formulas and pure-formula parity in LUT-quantized mode."""
     for t in (0, 1, 7, 42, 255, 256, 513, 2048, 12345, 0x12345678):
         # Canonical 2011 formulas in LUT mode:
         assert eval_tracks(t, 0xA, 0x2, 0xA, 0x0)[0] == (t * (42 & (t >> 10))) & 0xFF
@@ -101,35 +101,16 @@ def test_canonical_lut_and_raw_mode_parity():
         assert eval_tracks(t, 9, 13, 0x0, 0x0)[3] == (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF
         assert eval_tracks(t, 9, 13, 0xA, 0x0)[3] == (t * ((t >> 9) | (t >> 13)) & 123) & 0xFF
 
-        # Legacy raw mode parity:
-        assert eval_tracks(t, 0xA, 0x2, 0xA, 0x0, raw_mode=True)[0] == (t * (42 & (t >> 10))) & 0xFF
-        assert eval_tracks(t, 0xA, 0x2, 0x4, 0x2, raw_mode=True)[0] == 0  # d >= 2 -> shift >= 32
-        assert (
-            eval_tracks(t, 0x0, 0x0, 0x5, 0x1, raw_mode=True)[1] == (t | (t % 1) | (t % 23)) & 0xFF
-        )
-        assert (
-            eval_tracks(t, 0xF, 0xF, 0xF, 0xF, raw_mode=True)[1]
-            == (t | (t % 255) | (t % 257)) & 0xFF
-        )
-        assert eval_tracks(t, 9, 13, 0x0, 0x0, raw_mode=True)[3] == 0
-        assert (
-            eval_tracks(t, 9, 13, 0x0, 0x1, raw_mode=True)[3]
-            == (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF
-        )
+        # Zero-divisor guard in pure fractaltrees:
+        assert fractaltrees(t, 0, 257) == (t | (t % 257)) & 0xFF
+        assert fractaltrees(t, 255, 0) == (t | (t % 255)) & 0xFF
 
-        # Pure formulas match eval_tracks in both modes:
-        assert eval_tracks(t, 5, 1, 3, 2, raw_mode=False) == [
+        # Pure formulas match eval_tracks:
+        assert eval_tracks(t, 5, 1, 3, 2) == [
             the42melody(t, THE42_MASK_LUT[5], 3),
             fractaltrees(t, FRACTAL_M0_LUT[5], FRACTAL_M1_LUT[3]),
             untitleddroid(t, 5, 1, 3, 2),
             atunetoshare(t, 5, 1, ATUNE_MASK_LUT[3]),
-            sierpinskiharmony(t, 5, 1, 3, 2),
-        ]
-        assert eval_tracks(t, 5, 1, 3, 2, raw_mode=True) == [
-            the42melody(t, 0x15, 0x23),
-            fractaltrees(t, 0x15, 0x25),
-            untitleddroid(t, 5, 1, 3, 2),
-            atunetoshare(t, 5, 1, 0x23),
             sierpinskiharmony(t, 5, 1, 3, 2),
         ]
 
@@ -153,7 +134,7 @@ def test_ci_ams_and_cosim_invariants():
     best_step_v = 0.0
     for t in range(14):
         params = (10, 2, 10, 0) if t < 4 else (5, 1, 2, 0)
-        cur = eval_tracks(t, *params, raw_mode=False)
+        cur = eval_tracks(t, *params)
         for c0, c1 in zip(prev, cur, strict=True):
             best_step_v = max(best_step_v, abs(c1 - c0) / 255.0 * full_scale_v)
         prev = cur

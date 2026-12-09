@@ -112,15 +112,11 @@ def sierpinskiharmony(t: int, a: int, b: int, c: int, d: int) -> int:
     return (((t * a) & (t >> b)) | ((t * c) & (t >> d))) & 0xFF
 
 
-def eval_tracks(t: int, a: int, b: int, c: int, d: int, raw_mode: bool = False) -> list[int]:
-    ab = (b << 4) | a
-    cd = (d << 4) | c
+def eval_tracks(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     return [
-        the42melody(t, ab if raw_mode else THE42_MASK_LUT[a], cd if raw_mode else c),
-        fractaltrees(
-            t, ab if raw_mode else FRACTAL_M0_LUT[a], (cd + 2) if raw_mode else FRACTAL_M1_LUT[c]
-        ),
+        the42melody(t, THE42_MASK_LUT[a], c),
+        fractaltrees(t, FRACTAL_M0_LUT[a], FRACTAL_M1_LUT[c]),
         untitleddroid(t, a, b, c, d),
-        atunetoshare(t, a, b, cd if raw_mode else ATUNE_MASK_LUT[c]),
+        atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
         sierpinskiharmony(t, a, b, c, d),
     ]

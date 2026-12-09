@@ -50,8 +50,8 @@ SIM_NAME = os.environ.get("SIM", "verilator")
 
 
 def _track_fn(track_idx: int, name: str):
-    def _fn(t: int, a: int, b: int, c: int, d: int, raw_mode: bool = False) -> int:
-        return eval_tracks(t, a, b, c, d, raw_mode=raw_mode)[track_idx]
+    def _fn(t: int, a: int, b: int, c: int, d: int) -> int:
+        return eval_tracks(t, a, b, c, d)[track_idx]
 
     _fn.__name__ = name
     return _fn
@@ -64,8 +64,8 @@ atunetoshare = _track_fn(3, "atunetoshare")
 sierpinskiharmony = _track_fn(4, "sierpinskiharmony")
 
 
-def silence(t: int, a: int, b: int, c: int, d: int, raw_mode: bool = False) -> int:
-    del t, a, b, c, d, raw_mode
+def silence(t: int, a: int, b: int, c: int, d: int) -> int:
+    del t, a, b, c, d
     return 0
 
 
@@ -1125,16 +1125,6 @@ async def test_mode7_adc_and_loopback_characterization(dut):
         # ui[5]=0 (dac1_sel=0) -> DAC0=a(5), DAC1=b(1)
         assert dac.codes() == [5 << 4, 1 << 4]
 
-        # Toggling uio_in[1] (raw_mode) in Mode 7 must not perturb readout or loopback.
-        dut.uio_in.value = 0x02
-        await ClockCycles(dut.clk, 3)
-        await Timer(PERIOD_PS // 2, unit="ps")
-        assert int(dut.uio_oe.value) == 0xFF
-        assert int(dut.uo_out.value) == 0x15
-        assert int(dut.uio_out.value) == 0x3C
-        assert dac.codes() == [5 << 4, 1 << 4]
-        dut.uio_in.value = 0x00
-
         # ui[5]=1 (dac1_sel=1) -> DAC0=c(12), DAC1=d(3)
         dut.ui_in.value = pack_ui(7, 1)
         await Timer(100, unit="ns")
@@ -1148,115 +1138,5 @@ async def test_mode7_adc_and_loopback_characterization(dut):
         assert int(dut.uo_out.value) == 0x00
         assert dac.codes() == [0, 0]
         dut.ena.value = 1
-    finally:
-        adc.stop()
-
-
-@cocotb.test()
-async def test_lut_mode_and_raw_mode_toggle(dut):
-    """Verify LUT default (uio_in[1]=0) & runtime raw_mode toggle (uio_in[1]=1) via u_sync_raw."""
-    adc, dac = await init_dut(dut, dac0_sel=0, dac1_sel=3)  # the42melody, atunetoshare
-    knobs1 = [10, 2, 1, 2]  # d=2 silences the42melody in raw mode, active in LUT mode
-    knobs2 = [15, 0, 10, 0]  # LUT fractaltrees (255, 257) & atunetoshare (123) vs raw (15, 12, 10)
-
-    async def _step_frame(
-        *,
-        uio_val: int | None = None,
-        ui_val: int | None = None,
-        cv: list[int] | None = None,
-    ) -> tuple[int, list[int]]:
-        uo_mid = 0
-        dac_mid: list[int] = []
-        for cyc in range(SAMPLE_CLKS):
-            if cyc == 0 and (uio_val is not None or ui_val is not None or cv is not None):
-                await FallingEdge(dut.clk)
-                if uio_val is not None:
-                    dut.uio_in.value = uio_val
-                if ui_val is not None:
-                    dut.ui_in.value = ui_val
-                if cv is not None:
-                    adc.set_codes(cv)
-            await RisingEdge(dut.clk)
-            if cyc == SAMPLE_CLKS // 2:
-                assert dut.uo_out.value.is_resolvable
-                assert int(dut.uio_oe.value) == 0x00
-                uo_mid = int(dut.uo_out.value)
-                dac_mid = dac.codes()
-        return uo_mid, dac_mid
-
-    adc.set_codes(knobs1)
-    adc.start()
-    try:
-        await FallingEdge(dut.clk)
-        dut.rst_n.value = 1
-
-        # Frames 0..4: Sweep 1 latches knobs1 at tick 16; tick 19 computes t=4 in LUT mode.
-        for _ in range(5):
-            await _step_frame()
-
-        # Frame 5 (t=4, LUT): the42melody is active (8 != 0) despite d=2; assert uio_in[1]=1 for t=5.
-        uo5, dac5 = await _step_frame(uio_val=0x02)
-        exp_t4_42 = the42melody(4, *knobs1, raw_mode=False)
-        exp_t4_at = atunetoshare(4, *knobs1, raw_mode=False)
-        assert exp_t4_42 == 8 and exp_t4_42 != the42melody(4, *knobs1, raw_mode=True)
-        assert uo5 == exp_t4_42 and dac5 == [exp_t4_42, exp_t4_at]
-
-        # Frame 6 (t=5, RAW via 2-FF u_sync_raw): d=2 silences the42melody (0), atunetoshare=1.
-        uo6, dac6 = await _step_frame(uio_val=0x00)
-        exp_t5_42_raw = the42melody(5, *knobs1, raw_mode=True)
-        exp_t5_at_raw = atunetoshare(5, *knobs1, raw_mode=True)
-        assert exp_t5_42_raw == 0 and exp_t5_at_raw == 1
-        assert exp_t5_42_raw != the42melody(5, *knobs1, raw_mode=False)
-        assert exp_t5_at_raw != atunetoshare(5, *knobs1, raw_mode=False)
-        assert uo6 == exp_t5_42_raw and dac6 == [exp_t5_42_raw, exp_t5_at_raw]
-
-        # Frame 7 (t=6, back to LUT): the42melody resumes (12 != 0).
-        uo7, dac7 = await _step_frame()
-        exp_t6_42_lut = the42melody(6, *knobs1, raw_mode=False)
-        exp_t6_at_lut = atunetoshare(6, *knobs1, raw_mode=False)
-        assert exp_t6_42_lut == 12
-        assert uo7 == exp_t6_42_lut and dac7 == [exp_t6_42_lut, exp_t6_at_lut]
-
-        # Frame 8 (start of Sweep 3, tick 32): switch to knobs2 and tracks (1=fractaltrees, 3=atune).
-        # Run Frames 8..15 (knobs2 latches at tick 48 = Frame 12; stay in raw_mode=1 for t=16 at Frame 16).
-        for f_idx in range(8, 17):
-            cv_arg = knobs2 if f_idx == 8 else None
-            ui_arg = pack_ui(1, 3) if f_idx == 8 else None
-            uio_arg = 0x02 if f_idx == 16 else None
-            await _step_frame(cv=cv_arg, ui_val=ui_arg, uio_val=uio_arg)
-
-        # Frame 17 (t=16, RAW): fractaltrees(16, 15,0,10,0, raw=True) == 21 vs LUT == 16.
-        uo17, dac17 = await _step_frame(uio_val=0x00)
-        exp_t16_ft_raw = fractaltrees(16, *knobs2, raw_mode=True)
-        exp_t16_at_raw = atunetoshare(16, *knobs2, raw_mode=True)
-        assert exp_t16_ft_raw == 21 and exp_t16_ft_raw != fractaltrees(16, *knobs2, raw_mode=False)
-        assert uo17 == exp_t16_ft_raw and dac17 == [exp_t16_ft_raw, exp_t16_at_raw]
-
-        # Frame 18 (t=17, LUT): canonical fractaltrees(255,257)=17 & atunetoshare(123)=33 vs raw (23, 0).
-        uo18, dac18 = await _step_frame()
-        exp_t17_ft_lut = fractaltrees(17, *knobs2, raw_mode=False)
-        exp_t17_at_lut = atunetoshare(17, *knobs2, raw_mode=False)
-        assert exp_t17_ft_lut == 17 and exp_t17_ft_lut != fractaltrees(17, *knobs2, raw_mode=True)
-        assert exp_t17_at_lut == 33 and exp_t17_at_lut != atunetoshare(17, *knobs2, raw_mode=True)
-        assert uo18 == exp_t17_ft_lut and dac18 == [exp_t17_ft_lut, exp_t17_at_lut]
-
-        # Frame 19: switch to Mode 5 preset (0x0a2a, track 3) in LUT mode; cycle 3 computes t=19.
-        await _step_frame(ui_val=pack_ui(5, 3), uio_val=0x00)
-
-        # Frame 20 (t=19, Mode 5 preset 0x0a2a track 3 in LUT mode -> 72); assert raw_mode=1 for t=20.
-        uo20, dac20 = await _step_frame(uio_val=0x02)
-        exp_p19_lut = atunetoshare(19, 0xA, 0x2, 0xA, 0x0, raw_mode=False)
-        assert exp_p19_lut == 72 and exp_p19_lut != atunetoshare(
-            19, 0xA, 0x2, 0xA, 0x0, raw_mode=True
-        )
-        assert uo20 == exp_p19_lut and dac20 == [exp_p19_lut, exp_p19_lut]
-
-        # Frame 21 (t=20, Mode 5 preset 0x0a2a track 3 in RAW mode -> 0 vs 96 in LUT).
-        uo21, dac21 = await _step_frame(uio_val=0x00)
-        exp_p20_raw = atunetoshare(20, 0xA, 0x2, 0xA, 0x0, raw_mode=True)
-        assert exp_p20_raw == 0 and exp_p20_raw != atunetoshare(
-            20, 0xA, 0x2, 0xA, 0x0, raw_mode=False
-        )
-        assert uo21 == exp_p20_raw and dac21 == [exp_p20_raw, exp_p20_raw]
     finally:
         adc.stop()

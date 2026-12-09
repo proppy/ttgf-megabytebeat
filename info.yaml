@@ -40,7 +40,7 @@ pinout:
 
   # Bidirectional pins (uio_oe = 0x00 in modes 0..6, 0xFF in mode 7)
   uio[0]: "t_reset (0..5) / dac_ext[0] (6) / adc_c[0] out (7)"
-  uio[1]: "raw_mode (0=LUT, 1=raw in 0..5) / dac_ext[1] (6) / adc_c[1] out (7)"
+  uio[1]: "dac_ext[1] (6) / adc_c[1] out (7)"
   uio[2]: "dac_ext[2] (6) / adc_c[2] out (7)"
   uio[3]: "dac_ext[3] (6) / adc_c[3] out (7)"
   uio[4]: "dac_ext[4] (6) / adc_d[0] out (7)"

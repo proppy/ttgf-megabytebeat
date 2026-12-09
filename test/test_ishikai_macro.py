@@ -143,7 +143,7 @@ class _MacroHarness:
                 self._active_params = _DEFAULT_PARAMS
             sample_tick = (self.tick % 4) == 3
             if sample_tick:
-                self._held_pcm = eval_tracks(self.t, *self._active_params, raw_mode=False)
+                self._held_pcm = eval_tracks(self.t, *self._active_params)
 
             if t_rst_now:
                 self.t = 0
