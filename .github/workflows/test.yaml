@@ -82,11 +82,17 @@ jobs:
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
           done
 
+      - name: Run Python formula & LUT unit tests (pytest)
+        run: uv run pytest test/test_formulas.py -v
+
       - name: Run input_sync unit tests (cocotb + pytest)
         run: uv run pytest test/test_input_sync.py -v
 
       - name: Run LEF antenna unit tests (pytest)
         run: uv run pytest test/test_lef_antenna.py -v
+
+      - name: Run parametric WAV verification for TT (all 5 tracks)
+        run: uv run pytest test/test_wav.py -k "tt" -v
 
       - name: Run mixed-signal RTL tests (Verilator + libngspice0 cocotbext-ams)
         env:
@@ -114,4 +120,4 @@ jobs:
             test/tb.fst
             test/tb.vcd
             test/results.xml
-            test/output/*
+            test/output/**

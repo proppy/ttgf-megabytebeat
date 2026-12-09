@@ -15,41 +15,10 @@ from cocotb_tools.runner import get_runner
 from analog_model import R2RAdcModel, R2RDacModel
 from formulas import eval_tracks
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+TEST_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TEST_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
-
-# Thin TB wrapper so `ua[3:0]` (ADC in) is driven cleanly without contending on `ua[8:4]` (DAC out).
-_TB_WRAPPER_V = """\
-`default_nettype none
-module ishikai_macro_tb (
-    input  wire       clk,
-    input  wire       rst_n,
-    input  wire       ena,
-    input  wire       step_in,
-    input  wire       step_mode,
-    input  wire       t_reset,
-    input  wire [3:0] ua_in,
-    output wire       vdd_bb_hi_s,
-    output wire       vss_lo_s
-);
-    wire [8:0] ua;
-    assign ua[3:0] = ua_in;
-    megabytebeat_macro u_dut (
-        .clk        (clk),
-        .rst_n      (rst_n),
-        .ena        (ena),
-        .step_in    (step_in),
-        .step_mode  (step_mode),
-        .t_reset    (t_reset),
-        .ua         (ua),
-        .vdd_bb_hi_s(vdd_bb_hi_s),
-        .vss_lo_s   (vss_lo_s)
-    );
-    wire _unused = &{ua[8:4], 1'b0};
-endmodule
-`default_nettype wire
-"""
 
 _DEFAULT_PARAMS = (10, 2, 10, 0)
 
@@ -310,13 +279,11 @@ def test_ishikai_macro(tmp_path: Path) -> None:
     sim = os.environ.get("SIM", "verilator")
     core_v = _resolve_rtl("ISHIKAI_CORE_RTL", SRC_DIR / "megabytebeat.v")
     clk_div_v = _resolve_rtl("ISHIKAI_CLK_DIV_RTL", SRC_DIR / "clk_div.v")
-    tb_v = tmp_path / "tb_ishikai_macro.v"
-    tb_v.write_text(_TB_WRAPPER_V, encoding="utf-8")
     runner = get_runner(sim)
     build_dir = tmp_path / "build"
     runner.build(
         sources=[
-            tb_v,
+            TEST_DIR / "tb_ishikai_macro.v",
             ISHIKAI_DIR / "megabytebeat_macro.sv",
             SRC_DIR / "input_sync.v",
             clk_div_v,

@@ -105,8 +105,17 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI macro & 16-track RTL tests
-        run: uv run pytest test/test_ishikai_macro.py test/test_ishikai_16tracks.py -v
+      - name: Run ISHI-KAI macro, 16-track RTL, and parametric WAV tests
+        run: |
+          uv run pytest test/test_ishikai_macro.py test/test_ishikai_16tracks.py -v
+          uv run pytest test/test_wav.py -k "ishikai" -v
+
+      - name: Upload ISHI-KAI WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-wav-outputs
+          path: test/output/ishikai*
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
