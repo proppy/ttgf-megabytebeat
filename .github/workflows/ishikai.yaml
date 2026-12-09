@@ -86,6 +86,9 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
+      - name: Run ISHI-KAI macro RTL tests (transport & /250 clock-gating)
+        run: uv run pytest test/test_ishikai_macro.py -v
+
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
