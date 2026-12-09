@@ -35,13 +35,7 @@ for _path in (TEST_DIR, SRC_DIR):
         sys.path.insert(0, str(_path))
 
 import analog  # noqa: E402
-from formulas import (  # noqa: E402
-    atunetoshare,
-    fractaltrees,
-    sierpinskiharmony,
-    the42melody,
-    untitleddroid,
-)
+from formulas import eval_tracks  # noqa: E402
 
 SAMPLE_RATE = 8000
 TICK_DIV = 1  # Direct 32.000 kHz core tick (no /250 divider)
@@ -53,6 +47,21 @@ ADC_IN_NETS = ("ua[0]", "ua[1]", "ua[2]", "ua[3]")
 DAC_OUT_NETS = ("ua[4]", "ua[5]")
 SIM_SUFFIX = "glsim" if os.environ.get("GATES") == "yes" else "sim"
 SIM_NAME = os.environ.get("SIM", "verilator")
+
+
+def _track_fn(track_idx: int, name: str):
+    def _fn(t: int, a: int, b: int, c: int, d: int, raw_mode: bool = False) -> int:
+        return eval_tracks(t, a, b, c, d, raw_mode=raw_mode)[track_idx]
+
+    _fn.__name__ = name
+    return _fn
+
+
+the42melody = _track_fn(0, "the42melody")
+fractaltrees = _track_fn(1, "fractaltrees")
+untitleddroid = _track_fn(2, "untitleddroid")
+atunetoshare = _track_fn(3, "atunetoshare")
+sierpinskiharmony = _track_fn(4, "sierpinskiharmony")
 
 
 def silence(t: int, a: int, b: int, c: int, d: int, raw_mode: bool = False) -> int:

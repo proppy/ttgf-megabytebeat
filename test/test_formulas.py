@@ -13,11 +13,11 @@ if str(TEST_DIR) not in sys.path:
 
 from formulas import (  # noqa: E402
     ATUNE_MASK_LUT,
-    FORMULAS,
     FRACTAL_M0_LUT,
     FRACTAL_M1_LUT,
     THE42_MASK_LUT,
     atunetoshare,
+    decode_params,
     eval_tracks,
     fractaltrees,
     sierpinskiharmony,
@@ -61,64 +61,72 @@ def test_lut_zero_dead_zones():
     """Every 4-bit LUT index produces active, non-trivial output across all 3 LUT-backed tracks."""
     # the42melody: all 16 masks at shift=10 and all 16 shifts at mask=42 (even with d=15!).
     for idx in range(16):
-        mask_samples = [the42melody(t, idx, 0, 10, 15) for t in range(0, 8192, 7)]
+        mask_samples = [eval_tracks(t, idx, 0, 10, 15)[0] for t in range(0, 8192, 7)]
         assert max(mask_samples) - min(mask_samples) >= 128, (
             f"the42melody dead zone at a={idx} (mask={THE42_MASK_LUT[idx]})"
         )
         # Ensure shift window reaches the first active beat of 42 (lowest set bit = 2) for idx=0..15.
         t_start = 2 << idx
-        shift_samples = [the42melody(t_start + k * 5, 10, 0, idx, 15) for k in range(256)]
+        shift_samples = [eval_tracks(t_start + k * 5, 10, 0, idx, 15)[0] for k in range(256)]
         assert max(shift_samples) - min(shift_samples) >= 128, (
             f"the42melody dead zone at c={idx} (shift={idx})"
         )
 
     # fractaltrees: zero-safe at t=0 and non-trivial remainder for every m0 and m1 entry.
     for a in range(16):
-        assert fractaltrees(0, a, 0, 10, 0) == 0
+        assert eval_tracks(0, a, 0, 10, 0)[1] == 0
         # At t=256 (low byte 0), r0 = 256 % m0 != 0 because m0 is odd <= 255.
-        assert fractaltrees(256, a, 0, 10, 0) != 0
+        assert eval_tracks(256, a, 0, 10, 0)[1] != 0
         # Modifiers b and d are ignored in LUT mode.
-        assert fractaltrees(2048, a, 0, 10, 0) == fractaltrees(2048, a, 15, 10, 15)
+        assert eval_tracks(2048, a, 0, 10, 0)[1] == eval_tracks(2048, a, 15, 10, 15)[1]
     for c in range(16):
-        assert fractaltrees(0, 15, 0, c, 0) == 0
+        assert eval_tracks(0, 15, 0, c, 0)[1] == 0
         # At t=512, (512 % m1) & 0xFF != 0 because m1 is odd <= 511.
         assert (512 % FRACTAL_M1_LUT[c]) & 0xFF != 0
-        assert fractaltrees(512, 15, 0, c, 0) != 0
+        assert eval_tracks(512, 15, 0, c, 0)[1] != 0
 
     # atunetoshare: every mask index c=0..15 produces non-zero dynamic output at canonical (a=9, b=13).
     for c in range(16):
-        samples = [atunetoshare(t, 9, 13, c, 0) for t in range(512, 4096)]
+        samples = [eval_tracks(t, 9, 13, c, 0)[3] for t in range(512, 4096)]
         assert max(samples) > 0, f"atunetoshare silent at c={c} (mask={ATUNE_MASK_LUT[c]})"
         assert max(samples) == ATUNE_MASK_LUT[c]
-        assert atunetoshare(2048, 9, 13, c, 0) == atunetoshare(2048, 9, 13, c, 15)
+        assert eval_tracks(2048, 9, 13, c, 0)[3] == eval_tracks(2048, 9, 13, c, 15)[3]
 
 
 def test_canonical_lut_and_raw_mode_parity():
     """Verify exact 2011 canonical formulas in LUT mode and legacy {b,a}/{d,c} parity in raw mode."""
     for t in (0, 1, 7, 42, 255, 256, 513, 2048, 12345, 0x12345678):
         # Canonical 2011 formulas in LUT mode:
-        assert the42melody(t, 0xA, 0x2, 0xA, 0x0) == (t * (42 & (t >> 10))) & 0xFF
-        assert fractaltrees(t, 0xF, 0x0, 0xA, 0x0) == (t | (t % 255) | (t % 257)) & 0xFF
-        assert atunetoshare(t, 9, 13, 0x0, 0x0) == (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF
-        assert atunetoshare(t, 9, 13, 0xA, 0x0) == (t * ((t >> 9) | (t >> 13)) & 123) & 0xFF
+        assert eval_tracks(t, 0xA, 0x2, 0xA, 0x0)[0] == (t * (42 & (t >> 10))) & 0xFF
+        assert eval_tracks(t, 0xF, 0x0, 0xA, 0x0)[1] == (t | (t % 255) | (t % 257)) & 0xFF
+        assert eval_tracks(t, 9, 13, 0x0, 0x0)[3] == (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF
+        assert eval_tracks(t, 9, 13, 0xA, 0x0)[3] == (t * ((t >> 9) | (t >> 13)) & 123) & 0xFF
 
         # Legacy raw mode parity:
-        assert the42melody(t, 0xA, 0x2, 0xA, 0x0, raw_mode=True) == (t * (42 & (t >> 10))) & 0xFF
-        assert the42melody(t, 0xA, 0x2, 0x4, 0x2, raw_mode=True) == 0  # d >= 2 -> shift >= 32
-        assert fractaltrees(t, 0x0, 0x0, 0x5, 0x1, raw_mode=True) == (t | (t % 1) | (t % 23)) & 0xFF
+        assert eval_tracks(t, 0xA, 0x2, 0xA, 0x0, raw_mode=True)[0] == (t * (42 & (t >> 10))) & 0xFF
+        assert eval_tracks(t, 0xA, 0x2, 0x4, 0x2, raw_mode=True)[0] == 0  # d >= 2 -> shift >= 32
         assert (
-            fractaltrees(t, 0xF, 0xF, 0xF, 0xF, raw_mode=True) == (t | (t % 255) | (t % 257)) & 0xFF
+            eval_tracks(t, 0x0, 0x0, 0x5, 0x1, raw_mode=True)[1] == (t | (t % 1) | (t % 23)) & 0xFF
         )
-        assert atunetoshare(t, 9, 13, 0x0, 0x0, raw_mode=True) == 0
         assert (
-            atunetoshare(t, 9, 13, 0x0, 0x1, raw_mode=True)
+            eval_tracks(t, 0xF, 0xF, 0xF, 0xF, raw_mode=True)[1]
+            == (t | (t % 255) | (t % 257)) & 0xFF
+        )
+        assert eval_tracks(t, 9, 13, 0x0, 0x0, raw_mode=True)[3] == 0
+        assert (
+            eval_tracks(t, 9, 13, 0x0, 0x1, raw_mode=True)[3]
             == (t * ((t >> 9) | (t >> 13)) & 16) & 0xFF
         )
 
-        # eval_tracks matches individual FORMULAS tuple in both modes:
+        # Pure formulas match decode_params + eval_tracks in both modes:
         for raw in (False, True):
+            p = decode_params(5, 1, 3, 2, raw_mode=raw)
             assert eval_tracks(t, 5, 1, 3, 2, raw_mode=raw) == [
-                fn(t, 5, 1, 3, 2, raw_mode=raw) for fn in FORMULAS
+                the42melody(t, p.the42_mask, p.the42_shift),
+                fractaltrees(t, p.fractal_m0, p.fractal_m1),
+                untitleddroid(t, p.a, p.b, p.c, p.d),
+                atunetoshare(t, p.a, p.b, p.atune_mask),
+                sierpinskiharmony(t, p.a, p.b, p.c, p.d),
             ]
 
 

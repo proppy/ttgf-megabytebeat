@@ -25,6 +25,40 @@ import dac;
 pub const N_TRACKS: u32 = u32:5;
 pub type TrackSel = uN[std::clog2(N_TRACKS)];
 
+// Resolved per-track formula parameters decoded on the caller side (LUT or legacy raw nibble-pack),
+// keeping every formula in `src/bytebeat.x` and `MegaBytebeat::samples` pure.
+pub struct TrackParams {
+    a: u4,
+    b: u4,
+    c: u4,
+    d: u4,
+    the42_mask: u8,
+    the42_shift: u8,
+    fractal_m0: u8,
+    fractal_m1: u9,
+    atune_mask: u8,
+}
+
+pub fn decode_params(packed_params: u16, raw_mode: bool) -> TrackParams {
+    let a = packed_params[0+:u4];
+    let b = packed_params[4+:u4];
+    let c = packed_params[8+:u4];
+    let d = packed_params[12+:u4];
+    let ab = b ++ a;
+    let cd = d ++ c;
+    TrackParams {
+        a,
+        b,
+        c,
+        d,
+        the42_mask: if raw_mode { ab } else { bytebeat::THE42_MASK_LUT[a] },
+        the42_shift: if raw_mode { cd } else { c as u8 },
+        fractal_m0: if raw_mode { ab } else { bytebeat::FRACTAL_M0_LUT[a] },
+        fractal_m1: if raw_mode { (cd as u9) + u9:2 } else { bytebeat::FRACTAL_M1_LUT[c] },
+        atune_mask: if raw_mode { cd } else { bytebeat::ATUNE_MASK_LUT[c] },
+    }
+}
+
 // Single parametric synth proc:
 //   - `N_DAC`: number of 8-bit R-2R DAC channels instantiated via `dac::r2r_dac_bank<N_DAC>`
 //   - `DAC_SEL`: when true, muxes each DAC via `dac_sel_r` across all `N_TRACKS` tracks; when
@@ -62,17 +96,13 @@ pub proc MegaBytebeat<N_DAC: u32, DAC_SEL: bool, DEBUG_MODE: bool> {
 }
 
 impl MegaBytebeat {
-    pub fn samples(t: u32, packed_params: u16, raw_mode: bool) -> u8[N_TRACKS] {
-        let a = packed_params[0+:u4];
-        let b = packed_params[4+:u4];
-        let c = packed_params[8+:u4];
-        let d = packed_params[12+:u4];
+    pub fn samples(t: u32, p: TrackParams) -> u8[N_TRACKS] {
         u8[N_TRACKS]:[
-            bytebeat::the42melody(t, a, b, c, d, raw_mode),
-            bytebeat::fractaltrees(t, a, b, c, d, raw_mode),
-            bytebeat::untitleddroid(t, a, b, c, d),
-            bytebeat::atunetoshare(t, a, b, c, d, raw_mode),
-            bytebeat::sierpinskiharmony(t, a, b, c, d),
+            bytebeat::the42melody(t, p.the42_mask, p.the42_shift),
+            bytebeat::fractaltrees(t, p.fractal_m0, p.fractal_m1),
+            bytebeat::untitleddroid(t, p.a, p.b, p.c, p.d),
+            bytebeat::atunetoshare(t, p.a, p.b, p.atune_mask),
+            bytebeat::sierpinskiharmony(t, p.a, p.b, p.c, p.d),
         ]
     }
 
@@ -165,11 +195,12 @@ impl MegaBytebeat {
             u3:5 => u16:0x0a2a,
             _ => params,
         };
+        let track_params = decode_params(params_eff, raw_mode);
 
         // Advance sample every 4 ticks (32.000 kHz / 4 -> exact 8000.000 Hz audio).
         let sample_tick = (adc.count & u4:3) == u4:3;
         let next_pcm = if sample_tick {
-            MegaBytebeat<N_DAC, DAC_SEL, DEBUG_MODE>::samples(t, params_eff, raw_mode)
+            MegaBytebeat<N_DAC, DAC_SEL, DEBUG_MODE>::samples(t, track_params)
         } else {
             pcm
         };
@@ -286,33 +317,41 @@ fn megabytebeat_advance_t_reset_test() {
 fn megabytebeat_samples_test() {
     let params = u16:0x0a2a;  // a=0xa, b=0x2, c=0xa, d=0x0
     assert_eq(
-        MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0x0000, false),
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, decode_params(u16:0x0000, false)),
         u8[5]:[0, 0, 0, 0, 0],
     );
     assert_eq(
-        MegaBytebeat<u32:2, true, true>::samples(u32:0, params, false),
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, decode_params(params, false)),
         u8[5]:[0, 0, 0, 0, 0],
     );
     assert_eq(
-        MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0xffff, false),
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, decode_params(u16:0xffff, false)),
         u8[5]:[0, 0, 0, 0, 0],
     );
     assert_eq(
-        MegaBytebeat<u32:2, true, true>::samples(u32:0, u16:0x0000, true),
+        MegaBytebeat<u32:2, true, true>::samples(u32:0, decode_params(u16:0x0000, true)),
         u8[5]:[0, 0, 0, 0, 0],
     );
-    let got_lut = MegaBytebeat<u32:2, true, true>::samples(u32:2048, params, false);
-    assert_eq(got_lut[0], bytebeat::the42melody(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0, false));
-    assert_eq(got_lut[1], bytebeat::fractaltrees(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0, false));
+    let p_lut = decode_params(params, false);
+    let got_lut = MegaBytebeat<u32:2, true, true>::samples(u32:2048, p_lut);
+    assert_eq(got_lut[0], bytebeat::the42melody(u32:2048, bytebeat::THE42_MASK_LUT[10], u8:10));
+    assert_eq(
+        got_lut[1],
+        bytebeat::fractaltrees(u32:2048, bytebeat::FRACTAL_M0_LUT[10], bytebeat::FRACTAL_M1_LUT[10]),
+    );
     assert_eq(got_lut[2], bytebeat::untitleddroid(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
-    assert_eq(got_lut[3], bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0, false));
+    assert_eq(
+        got_lut[3],
+        bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, bytebeat::ATUNE_MASK_LUT[10]),
+    );
     assert_eq(got_lut[4], bytebeat::sierpinskiharmony(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0));
 
-    let got_raw = MegaBytebeat<u32:2, true, true>::samples(u32:2048, params, true);
-    assert_eq(got_raw[0], bytebeat::the42melody(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0, true));
-    assert_eq(got_raw[1], bytebeat::fractaltrees(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0, true));
+    let p_raw = decode_params(params, true);
+    let got_raw = MegaBytebeat<u32:2, true, true>::samples(u32:2048, p_raw);
+    assert_eq(got_raw[0], bytebeat::the42melody(u32:2048, u8:42, u8:10));
+    assert_eq(got_raw[1], bytebeat::fractaltrees(u32:2048, u8:42, u9:12));
     assert_eq(got_raw[2], got_lut[2]);
-    assert_eq(got_raw[3], bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, u4:0xa, u4:0x0, true));
+    assert_eq(got_raw[3], bytebeat::atunetoshare(u32:2048, u4:0xa, u4:0x2, u8:10));
     assert_eq(got_raw[4], got_lut[4]);
     // Preset 0x0a2a keeps the42melody canonical in both modes while fractaltrees/atunetoshare differ.
     assert_eq(got_lut[0], got_raw[0]);
@@ -391,7 +430,8 @@ impl MegaBytebeatDacSelAdcSweepTest {
                     let exp_params = if i >= u32:19 { u16:0x0315 } else { u16:0x0a2a };
                     (
                         tok, t_cnt + u32:1,
-                        MegaBytebeat<u32:2, true, true>::samples(t_cnt, exp_params, false),
+                        MegaBytebeat<u32:2, true, true>::samples(
+                            t_cnt, decode_params(exp_params, false)),
                     )
                 } else {
                     (tok, t_cnt, held_pcm)
@@ -411,7 +451,10 @@ impl MegaBytebeatDacSelAdcSweepTest {
         let (tok, got_uo) = recv(tok, self.uo_r);
         let (tok, got_uio) = recv(tok, self.uio_r);
         assert_eq(got_pcm, held_pcm);
-        assert_eq(got_pcm, MegaBytebeat<u32:2, true, true>::samples(u32:4, u16:0x0315, false));
+        assert_eq(
+            got_pcm,
+            MegaBytebeat<u32:2, true, true>::samples(u32:4, decode_params(u16:0x0315, false)),
+        );
         assert_eq(got_dac, u1[2]:[held_pcm[2][7+:u1], held_pcm[1][7+:u1]]);
         assert_eq(got_uo, held_pcm[2]);
         assert_eq(got_uio, u8:0);
@@ -486,7 +529,8 @@ impl MegaBytebeatDacSelectorFallbackTest {
         }(join());
 
         // In normal playback, out-of-range dac1_sel (6) falls back to track 1.
-        let exp_pcm = MegaBytebeat<u32:2, true, true>::samples(u32:4, u16:0x0315, false);
+        let exp_pcm =
+            MegaBytebeat<u32:2, true, true>::samples(u32:4, decode_params(u16:0x0315, false));
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -675,7 +719,8 @@ impl MegaBytebeatMode5PresetTest {
         }(join());
 
         // Tick 20 in Mode 5: pcm == samples(t=4, 0x0a2a), uo == track 1, both DACs == track 1 MSB.
-        let exp_preset = MegaBytebeat<u32:2, true, true>::samples(u32:4, u16:0x0a2a, false);
+        let exp_preset =
+            MegaBytebeat<u32:2, true, true>::samples(u32:4, decode_params(u16:0x0a2a, false));
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -708,7 +753,8 @@ impl MegaBytebeatMode5PresetTest {
             let (tok, _) = recv(tok, self.uio_r);
             tok
         }(tok);
-        let exp_live = MegaBytebeat<u32:2, true, true>::samples(u32:5, u16:0x3c0f, false);
+        let exp_live =
+            MegaBytebeat<u32:2, true, true>::samples(u32:5, decode_params(u16:0x3c0f, false));
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -958,8 +1004,10 @@ impl MegaBytebeat5DacTest {
             tok
         }(join());
 
-        let exp_pcm = MegaBytebeat<u32:5, false, false>::samples(u32:4, u16:0x0315, false);
-        let raw_pcm = MegaBytebeat<u32:5, false, false>::samples(u32:4, u16:0x0315, true);
+        let exp_pcm =
+            MegaBytebeat<u32:5, false, false>::samples(u32:4, decode_params(u16:0x0315, false));
+        let raw_pcm =
+            MegaBytebeat<u32:5, false, false>::samples(u32:4, decode_params(u16:0x0315, true));
         assert_eq(exp_pcm != raw_pcm, true);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
@@ -991,7 +1039,35 @@ impl MegaBytebeat5DacTest {
 }
 
 #[test]
-proc MegaBytebeatRawModeToggleTest {
+fn decode_params_test() {
+    // Raw mode recovers legacy {b,a}/{d,c} semantics (including d >= 2 shift >= 32 and ab == 0);
+    // LUT mode maps a/c through per-formula tables and ignores b/d for LUT-backed parameters.
+    let t = u32:0x0000_1234;
+    let p_lut = decode_params(u16:0x242a, false);  // a=0xa, b=0x2, c=0x4, d=0x2
+    let p_raw = decode_params(u16:0x242a, true);
+    assert_eq(bytebeat::the42melody(t, p_raw.the42_mask, p_raw.the42_shift), u8:0);
+    assert_eq(
+        bytebeat::the42melody(t, p_lut.the42_mask, p_lut.the42_shift),
+        (t * (u32:42 & (t >> u32:4))) as u8,
+    );
+
+    let p_zero_raw = decode_params(u16:0x1500, true);  // a=0, b=0, c=5, d=1 -> ab=0, cd+2=23
+    assert_eq(
+        bytebeat::fractaltrees(t, p_zero_raw.fractal_m0, p_zero_raw.fractal_m1),
+        (t | (t % u32:1) | (t % u32:23)) as u8,
+    );
+
+    let p_at_zero = decode_params(u16:0x00d9, true);  // a=9, b=13, c=0, d=0 -> raw mask=0
+    let p_at_16 = decode_params(u16:0x10d9, true);  // a=9, b=13, c=0, d=1 -> raw mask=16
+    assert_eq(bytebeat::atunetoshare(t, p_at_zero.a, p_at_zero.b, p_at_zero.atune_mask), u8:0);
+    assert_eq(
+        bytebeat::atunetoshare(t, p_at_16.a, p_at_16.b, p_at_16.atune_mask),
+        ((t * ((t >> u32:9) | (t >> u32:13))) & u32:16) as u8,
+    );
+}
+
+#[test]
+proc MegaBytebeatRawModeLiveTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     step_s: chan<bool> out,
@@ -1006,7 +1082,7 @@ proc MegaBytebeatRawModeToggleTest {
     uio_r: chan<u8> in,
 }
 
-impl MegaBytebeatRawModeToggleTest {
+impl MegaBytebeatRawModeLiveTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (step_s, step_r) = chan<bool>("step");
@@ -1062,7 +1138,7 @@ impl MegaBytebeatRawModeToggleTest {
         }(join());
 
         // Tick 20 observes t=4 LUT mode while asserting dac_ext=2 (raw_mode=1) for t=5 (tick 23).
-        let exp_t4_lut = MegaBytebeat<u32:2, true, true>::samples(u32:4, packed, false);
+        let exp_t4_lut = MegaBytebeat<u32:2, true, true>::samples(u32:4, decode_params(packed, false));
         assert_eq(exp_t4_lut[0], u8:8);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
@@ -1095,7 +1171,7 @@ impl MegaBytebeatRawModeToggleTest {
         }(tok);
 
         // Tick 24 observes t=5 raw mode (the42melody == 0, atunetoshare == 1) while returning to LUT.
-        let exp_t5_raw = MegaBytebeat<u32:2, true, true>::samples(u32:5, packed, true);
+        let exp_t5_raw = MegaBytebeat<u32:2, true, true>::samples(u32:5, decode_params(packed, true));
         assert_eq(exp_t5_raw[0], u8:0);
         assert_eq(exp_t5_raw[3], u8:1);
         let tok = send(tok, self.en_s, true);
@@ -1128,29 +1204,85 @@ impl MegaBytebeatRawModeToggleTest {
             tok
         }(tok);
 
-        // Tick 28 observes t=6 LUT mode (the42melody == 12) while entering Mode 5 preset (track 3).
-        let exp_t6_lut = MegaBytebeat<u32:2, true, true>::samples(u32:6, packed, false);
+        // Tick 28 observes t=6 back in LUT mode (the42melody == 12).
+        let exp_t6_lut = MegaBytebeat<u32:2, true, true>::samples(u32:6, decode_params(packed, false));
         assert_eq(exp_t6_lut[0], u8:12);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, knobs);
-        let tok = send(tok, self.dac_sel_s, u3[2]:[5, 3]);
+        let tok = send(tok, self.dac_sel_s, u3[2]:[0, 3]);
         let tok = send(tok, self.dac_ext_s, u8:0);
         let (tok, got_t6) = recv(tok, self.pcm_r);
         let (tok, _) = recv(tok, self.dac_r);
-        let (tok, _) = recv(tok, self.uo_r);
+        let (tok, got_uo_t6) = recv(tok, self.uo_r);
         let (tok, _) = recv(tok, self.uio_r);
         assert_eq(got_t6, exp_t6_lut);
+        assert_eq(got_uo_t6, u8:12);
 
-        // Ticks 29..35 (7 ticks): tick 31 samples t=7, tick 35 samples t=8 in Mode 5 LUT (0x0a2a).
-        let tok = for (_, tok): (u32, token) in u32:0..u32:7 {
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+proc MegaBytebeatRawModePresetTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    step_s: chan<bool> out,
+    step_mode_s: chan<bool> out,
+    t_rst_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    dac_sel_s: chan<u3[2]> out,
+    dac_ext_s: chan<u8> out,
+    pcm_r: chan<u8[5]> in,
+    dac_r: chan<u1[2]> in,
+    uo_r: chan<u8> in,
+    uio_r: chan<u8> in,
+}
+
+impl MegaBytebeatRawModePresetTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (step_s, step_r) = chan<bool>("step");
+        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
+        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (dac_sel_s, dac_sel_r) = chan<u3[2]>("dac_sel");
+        let (dac_ext_s, dac_ext_r) = chan<u8>("dac_ext");
+        let (pcm_s, pcm_r) = chan<u8[5]>("pcm");
+        let (dac_s, dac_r) = chan<u1[2]>("dac");
+        let (uo_s, uo_r) = chan<u8>("uo");
+        let (uio_s, uio_r) = chan<u8>("uio");
+        MegaBytebeat<u32:2, true, true>::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
+            pcm_s, dac_s, uo_s, uio_s)
+            .spawn();
+        Self {
+            terminator,
+            en_s,
+            step_s,
+            step_mode_s,
+            t_rst_s,
+            adc_in_s,
+            dac_sel_s,
+            dac_ext_s,
+            pcm_r,
+            dac_r,
+            uo_r,
+            uio_r,
+        }
+    }
+
+    fn next(self) {
+        // Mode 5 preset (0x0a2a, track 3 = atunetoshare): no ADC sweep needed since Mode 5 bypasses ADCs.
+        // Ticks 0..35 (36 ticks): tick 35 samples t=8 in Mode 5 LUT (atunetoshare == 16).
+        let tok = for (_, tok): (u32, token) in u32:0..u32:36 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, false);
             let tok = send(tok, self.t_rst_s, false);
-            let tok = send(tok, self.adc_in_s, knobs);
+            let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
             let tok = send(tok, self.dac_sel_s, u3[2]:[5, 3]);
             let tok = send(tok, self.dac_ext_s, u8:0);
             let (tok, _) = recv(tok, self.pcm_r);
@@ -1158,16 +1290,17 @@ impl MegaBytebeatRawModeToggleTest {
             let (tok, _) = recv(tok, self.uo_r);
             let (tok, _) = recv(tok, self.uio_r);
             tok
-        }(tok);
+        }(join());
 
-        // Tick 36 observes t=8 Mode 5 LUT (atunetoshare == 16) while switching Mode 5 to raw (dac_ext=2).
-        let exp_p8_lut = MegaBytebeat<u32:2, true, true>::samples(u32:8, u16:0x0a2a, false);
+        // Tick 36 observes t=8 Mode 5 LUT (atunetoshare == 16) while switching to raw (dac_ext=2).
+        let exp_p8_lut =
+            MegaBytebeat<u32:2, true, true>::samples(u32:8, decode_params(u16:0x0a2a, false));
         assert_eq(exp_p8_lut[3], u8:16);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, knobs);
+        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[5, 3]);
         let tok = send(tok, self.dac_ext_s, u8:2);
         let (tok, got_p8) = recv(tok, self.pcm_r);
@@ -1177,13 +1310,13 @@ impl MegaBytebeatRawModeToggleTest {
         assert_eq(got_p8, exp_p8_lut);
         assert_eq(got_uo_p8, u8:16);
 
-        // Ticks 37..39 (3 ticks): tick 39 samples t=9 in Mode 5 raw (0x0a2a).
+        // Ticks 37..39: tick 39 samples t=9 in Mode 5 raw (atunetoshare == 2, vs 18 in LUT).
         let tok = for (_, tok): (u32, token) in u32:0..u32:3 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, false);
             let tok = send(tok, self.t_rst_s, false);
-            let tok = send(tok, self.adc_in_s, knobs);
+            let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
             let tok = send(tok, self.dac_sel_s, u3[2]:[5, 3]);
             let tok = send(tok, self.dac_ext_s, u8:2);
             let (tok, _) = recv(tok, self.pcm_r);
@@ -1193,14 +1326,15 @@ impl MegaBytebeatRawModeToggleTest {
             tok
         }(tok);
 
-        // Tick 40 observes t=9 Mode 5 raw (atunetoshare == 2, vs 18 in LUT).
-        let exp_p9_raw = MegaBytebeat<u32:2, true, true>::samples(u32:9, u16:0x0a2a, true);
+        // Tick 40 observes t=9 Mode 5 raw (atunetoshare == 2).
+        let exp_p9_raw =
+            MegaBytebeat<u32:2, true, true>::samples(u32:9, decode_params(u16:0x0a2a, true));
         assert_eq(exp_p9_raw[3], u8:2);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
         let tok = send(tok, self.t_rst_s, false);
-        let tok = send(tok, self.adc_in_s, knobs);
+        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
         let tok = send(tok, self.dac_sel_s, u3[2]:[5, 3]);
         let tok = send(tok, self.dac_ext_s, u8:2);
         let (tok, got_p9) = recv(tok, self.pcm_r);
