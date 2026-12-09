@@ -1,7 +1,7 @@
 // Copyright 2026 Google LLC.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Cocotb testbench wrapper for 16-track `megabytebeat16` (`MegaBytebeatIshikai16`).
+// Cocotb testbench wrapper for 16-track 8-DAC A/B-side `megabytebeat16` (`MegaBytebeatIshikai16`).
 
 `default_nettype none
 
@@ -13,14 +13,14 @@ module ishikai16_tb (
     input  wire         step_mode,
     input  wire         t_rst,
     input  wire [3:0]   ua_in,
-    input  wire [19:0]  dac_sel,
+    input  wire         side,
     output wire [127:0] pcm_bus,
-    output wire [4:0]   dac_out
+    output wire [7:0]   dac_out
 );
     wire [15:0] adc_in_packed = {
         3'b0, ua_in[3], 3'b0, ua_in[2], 3'b0, ua_in[1], 3'b0, ua_in[0]
     };
-    wire en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, dac_sel_rdy, dac_ext_rdy;
+    wire en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, side_rdy, dac_ext_rdy;
     wire pcm_vld, dac_vld;
     wire [7:0] uo_unused, uio_unused;
     wire uo_vld, uio_vld;
@@ -28,6 +28,9 @@ module ishikai16_tb (
     megabytebeat16 u_dut (
         .clk             (clk),
         .reset           (rst),
+        ._side_r         (side),
+        ._side_r_vld     (1'b1),
+        ._side_r_rdy     (side_rdy),
         ._en_r           (en),
         ._en_r_vld       (1'b1),
         ._en_r_rdy       (en_rdy),
@@ -43,9 +46,6 @@ module ishikai16_tb (
         ._adc_in_r       (adc_in_packed),
         ._adc_in_r_vld   (1'b1),
         ._adc_in_r_rdy   (adc_rdy),
-        ._dac_sel_r      (dac_sel),
-        ._dac_sel_r_vld  (1'b1),
-        ._dac_sel_r_rdy  (dac_sel_rdy),
         // Unused: MegaBytebeatIshikai16 (DEBUG_MODE=false) folds these to zero gates.
         ._dac_ext_r      (8'd0),
         ._dac_ext_r_vld  (1'b0),
@@ -65,7 +65,7 @@ module ishikai16_tb (
     );
 
     wire _unused = &{
-        en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, dac_sel_rdy, dac_ext_rdy,
+        en_rdy, step_rdy, step_mode_rdy, t_rst_rdy, adc_rdy, side_rdy, dac_ext_rdy,
         pcm_vld, dac_vld, uo_unused, uo_vld, uio_unused, uio_vld, 1'b0
     };
 endmodule

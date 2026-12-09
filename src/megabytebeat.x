@@ -13,8 +13,8 @@
 //     (5 tracks, 2 muxed DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF characterization modes on `dac0_sel = 5..7`)
 //   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): `MegaBytebeat<u32:5, u32:5, false, false>`
 //     (5 tracks, 5 direct DACs; XLS folds `dac_sel` and all debug channels/muxes to zero gates)
-//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai16`): `MegaBytebeat<u32:16, u32:5, true, false>`
-//     (16 tracks, 5 muxed DACs via 4-bit `dac_sel_r[5]`; `DEBUG_MODE = false`)
+//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai16`): `MegaBytebeat<u32:16, u32:8, false, false>`
+//     (16 tracks, 8 simultaneous DACs with 1-bit A/B-side selector; `DEBUG_MODE = false`)
 
 #![feature(explicit_state_access)]
 
@@ -29,11 +29,34 @@ pub const N_TRACKS_16: u32 = bytebeat::N_TRACKS_16;
 pub type TrackSel = uN[std::clog2(N_TRACKS)];
 pub type TrackSel16 = uN[std::clog2(N_TRACKS_16)];
 
+// Selector channel geometry derived from `(N_TRACKS, N_DAC, DAC_SEL)`:
+//   - `DAC_SEL == true` (per-DAC mux, e.g. TT `<5, 2, true, true>`): `N_DAC` entries of `clog2(N_TRACKS)` bits.
+//   - `!DAC_SEL && N_TRACKS > N_DAC` (banked A/B-side, e.g. ISHI-KAI `<16, 8, false, false>`):
+//     1 entry of `clog2(N_TRACKS / N_DAC)` bits (`u1[1]` for 16 tracks / 8 DACs).
+//   - `!DAC_SEL && N_TRACKS <= N_DAC` (direct 1:1, e.g. ISHI-KAI `<5, 5, false, false>`): unused (`recv_if` false).
+pub fn is_bank_sel(n_tracks: u32, n_dac: u32, dac_sel: bool) -> bool {
+    !dac_sel && (n_tracks > n_dac)
+}
+
+pub fn sel_len(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
+    if is_bank_sel(n_tracks, n_dac, dac_sel) { u32:1 } else { n_dac }
+}
+
+pub fn sel_bits(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
+    if is_bank_sel(n_tracks, n_dac, dac_sel) {
+        std::clog2((n_tracks + n_dac - u32:1) / n_dac)
+    } else {
+        std::clog2(n_tracks)
+    }
+}
+
 // Single parametric synth proc:
 //   - `N_TRACKS`: number of bytebeat tracks evaluated concurrently via `bytebeat::samples<N_TRACKS>`
 //   - `N_DAC`: number of 8-bit R-2R DAC channels instantiated via `dac::r2r_dac_bank<N_DAC>`
-//   - `DAC_SEL`: when true, muxes each DAC via `dac_sel_r` across all `N_TRACKS` tracks; when
-//     false, wires tracks 0..N_DAC-1 directly and XLS folds `recv_if` & muxes to zero gates.
+//   - `DAC_SEL`: when true, muxes each DAC independently via `dac_sel_r` across all `N_TRACKS`;
+//     when false and `N_TRACKS > N_DAC`, switches banks of `N_DAC` tracks via `dac_sel_r[0]` (e.g.
+//     1-bit A/B side for 16 tracks / 8 DACs); when false and `N_TRACKS <= N_DAC`, wires tracks
+//     0..N_DAC-1 directly and XLS folds `recv_if` & muxes to zero gates.
 //   - `DEBUG_MODE`: when true, encodes 3 zero-FF modes on unused `dac0_sel` (`dac_sel[0]`) values:
 //       * `0..4`: normal playback (live ADCs; `uo_s = dac_codes[0]`, `uio_s = 0`)
 //       * `5`:    preset playback (ADC bypass, fixed `0x0a2a`; `dac1_sel` picks track for both DACs & `uo_s`)
@@ -50,7 +73,7 @@ pub proc MegaBytebeat<
     step_mode_r: chan<bool> in,
     t_rst_r: chan<bool> in,
     adc_in_r: chan<u4[4]> in,
-    dac_sel_r: chan<uN[std::clog2(N_TRACKS)][N_DAC]> in,
+    dac_sel_r: chan<uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]> in,
     dac_ext_r: chan<u8> in,
     pcm_s: chan<u8[N_TRACKS]> out,
     dac_s: chan<u1[N_DAC]> out,
@@ -105,7 +128,7 @@ impl MegaBytebeat {
         step_mode_r: chan<bool> in,
         t_rst_r: chan<bool> in,
         adc_in_r: chan<u4[4]> in,
-        dac_sel_r: chan<uN[std::clog2(N_TRACKS)][N_DAC]> in,
+        dac_sel_r: chan<uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]> in,
         dac_ext_r: chan<u8> in,
         pcm_s: chan<u8[N_TRACKS]> out,
         dac_s: chan<u1[N_DAC]> out,
@@ -137,19 +160,24 @@ impl MegaBytebeat {
         let t = read(self.t);
         let pcm = read(self.pcm);
 
+        let bank_sel = is_bank_sel(N_TRACKS, N_DAC, DAC_SEL);
+        let n_sel = sel_len(N_TRACKS, N_DAC, DAC_SEL);
+
         let (tok_e, en) = recv(join(), self.en_r);
         let (tok_s, step_rising) = recv(join(), self.step_r);
         let (tok_m, step_mode) = recv(join(), self.step_mode_r);
         let (tok_r, t_rst) = recv(join(), self.t_rst_r);
         let (tok_a, adc_in) = recv(join(), self.adc_in_r);
         let (tok_d, dac_sel) = recv_if(
-            join(), self.dac_sel_r, DAC_SEL,
-            uN[std::clog2(N_TRACKS)][N_DAC]:[uN[std::clog2(N_TRACKS)]:0, ...]);
+            join(), self.dac_sel_r, DAC_SEL || bank_sel,
+            uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]:[
+                uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)]:0, ...
+            ]);
         let (tok_x, dac_ext) = recv_if(join(), self.dac_ext_r, DEBUG_MODE, u8:0);
         let tok = join(tok_e, tok_s, tok_m, tok_r, tok_a, tok_d, tok_x);
 
         let sel0 = dac_sel[0];
-        let sel1 = dac_sel[1];
+        let sel1 = dac_sel[u32:1 % n_sel];
         let mode = if DEBUG_MODE && DAC_SEL { sel0 as u3 } else { u3:0 };
 
         let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
@@ -178,8 +206,13 @@ impl MegaBytebeat {
             params_reg[8+:u4],
             params_reg[12+:u4],
         ];
-        let preset_track = if (sel1 as u32) < N_TRACKS { sel1 } else { uN[std::clog2(N_TRACKS)]:0 };
+        let preset_track = if (sel1 as u32) < N_TRACKS {
+            sel1 as uN[std::clog2(N_TRACKS)]
+        } else {
+            uN[std::clog2(N_TRACKS)]:0
+        };
         let adc_bank = sel1[0+:u1];
+        let bank_base = if bank_sel { (dac_sel[0] as u32) * N_DAC } else { u32:0 };
 
         let dac_codes = for (i, acc): (u32, u8[N_DAC]) in u32:0..N_DAC {
             let code = match mode {
@@ -189,15 +222,17 @@ impl MegaBytebeat {
                 u3:6 => dac_ext,
                 // Mode 7: ADC->DAC loopback (ui[5]=0 -> adc[0,1]; ui[5]=1 -> adc[2,3]).
                 u3:7 => adc_nibbles[adc_bank ++ (i as u1)] ++ u4:0,
-                // Modes 0..4: normal playback (or direct 5-DAC ISHI-KAI when DAC_SEL=false).
+                // Modes 0..4: normal playback (per-DAC mux, A/B-side bank, or direct 1:1).
                 _ => {
-                    let fallback = (i % N_TRACKS) as uN[std::clog2(N_TRACKS)];
-                    let sel = if DAC_SEL && ((dac_sel[i] as u32) < N_TRACKS) {
-                        dac_sel[i]
+                    let sel_i = dac_sel[i % n_sel] as u32;
+                    let idx = if DAC_SEL && (sel_i < N_TRACKS) {
+                        sel_i
+                    } else if bank_sel {
+                        (bank_base + i) % N_TRACKS
                     } else {
-                        fallback
+                        i % N_TRACKS
                     };
-                    pcm[sel]
+                    pcm[idx as uN[std::clog2(N_TRACKS)]]
                 },
             };
             update(acc, i, code)
