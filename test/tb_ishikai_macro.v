@@ -4,6 +4,7 @@
 // Thin TB wrapper so `ua[3:0]` (ADC in) is driven cleanly without contending on `ua[11:4]` (8x DAC out).
 
 `default_nettype none
+`timescale 1ns / 1ps
 
 module ishikai_macro_tb (
     input  wire       clk,
@@ -19,7 +20,16 @@ module ishikai_macro_tb (
 );
     wire [11:0] ua;
     assign ua[3:0] = ua_in;
+`ifdef USE_POWER_PINS
+    wire VDD_BB = 1'b1;
+    wire VSS    = 1'b0;
+`endif
+
     megabytebeat_macro u_dut (
+`ifdef USE_POWER_PINS
+        .VDD_BB     (VDD_BB),
+        .VSS        (VSS),
+`endif
         .clk        (clk),
         .rst_n      (rst_n),
         .ena        (ena),
@@ -32,6 +42,18 @@ module ishikai_macro_tb (
         .vss_lo_s   (vss_lo_s)
     );
     wire _unused = &{ua[11:4], 1'b0};
+
+`ifdef SDF_ANNOTATE
+    // SDF file existence and `(DELAYFILE` header are validated by `test/runner.py` before launch.
+    string sdf_file;
+    initial begin
+        if (!$value$plusargs("sdf_file=%s", sdf_file)) begin
+            $fatal(1, "SDF_ANNOTATE enabled but +sdf_file=<path> was not provided");
+        end
+        $display("SDF_ANNOTATE: loading %s into %m.u_dut", sdf_file);
+        $sdf_annotate(sdf_file, u_dut);
+    end
+`endif
 endmodule
 
 `default_nettype wire

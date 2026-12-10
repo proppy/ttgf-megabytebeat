@@ -9,7 +9,7 @@ src/user_config.json
 src/config_merged.json
 test/sim_build
 test/__pycache__/
-test/results.xml
+test/results*.xml
 test/output/
 test/gate_level_netlist.v
 *~

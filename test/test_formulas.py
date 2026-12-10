@@ -120,16 +120,16 @@ def test_canonical_lut_parity():
 
 
 def test_ci_ams_and_cosim_invariants():
-    """Guard CI-only AMS invariants: test_dac_ams_pvt 127/128 carry & test_cosim >3.5 V step."""
-    # 1. test_dac_ams_pvt: frames 124:132 for dac_sels=(2, 4) with ADC [5, 1, 3, 0] must include
-    #    both 127 and 128 to exercise the R-2R MSB carry transition.
+    """Guard CI-only AMS invariants: `test_top_cocotb_extams::test_dac_ams_pvt` 127/128 carry & `test_ishikai_ngspice` >3.5 V step."""
+    # 1. test_top_cocotb_extams::test_dac_ams_pvt: frames 124:132 for tracks 2 & 4 with ADC [5, 1, 3, 0]
+    #    must include both 127 and 128 to exercise the R-2R MSB carry transition.
     seen_codes: set[int] = set()
     for t in range(124, 132):
         seen_codes.add(untitleddroid(t, 5, 1, 3, 0))
         seen_codes.add(sierpinskiharmony(t, 5, 1, 3, 0))
     assert 127 in seen_codes and 128 in seen_codes, f"Missing 127/128 carry: {sorted(seen_codes)}"
 
-    # 2. test_cosim::test_eurorack_cable_settling_and_no_overshoot: within the first 14 samples
+    # 2. test_ishikai_ngspice::test_eurorack_cable_settling_and_no_overshoot: within the first 14 samples
     #    (init params 0x0a2a for t=0..3, then [5, 1, 2, 0] for t=4..13), at least one of the 5
     #    tracks must produce a single-sample voltage step > 3.5 V on the 5 V Eurorack divider.
     euro_gain = 100_000.0 / (20_700.0 + 1_000.0 + 100_000.0)

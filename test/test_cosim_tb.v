@@ -52,7 +52,7 @@ module test_cosim_tb (
     );
     wire _unused_macro = &{ua[11:4], vdd_bb_hi_s, vss_lo_s, 1'b0};
 
-    // Tap the real XLS ramp-ADC step (path auto-discovered by test_cosim.py via chip.py)
+    // Tap the real XLS ramp-ADC step (path auto-discovered by test_ishikai_ngspice.py via chip.py)
     // and registered 8-track Side A DAC codes straight from `u_dut`.
     assign adc_step = `COSIM_ADC0_INST.step;
     assign dac_d_0  = u_dut.analog_en ? u_dut.pcm_bus[7:0]   : 8'h00;

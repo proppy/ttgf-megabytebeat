@@ -1,9 +1,10 @@
 # Copyright 2025-2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared Python reference models for the 5 bytebeat tracks in `src/bytebeat.x`.
+"""Shared Python reference models for the 5-track and 24-track bytebeat formulas in `src/bytebeat.x`.
 
-Imported by both Tiny Tapeout cocotb tests (`test/test.py`) and ISHI-KAI `d_cosim`
-tests (`test/test_cosim.py`) so RTL, GL, AMS, and Eurorack co-sim never drift.
+Imported by the converged cocotb/AMS suites (`test/test_top_cocotb.py`, `test/test_top_cocotb_extams.py`,
+`test/test_tt_cocotb.py`, `test/test_ishikai_cocotb.py`) and ISHI-KAI `d_cosim` tests
+(`test/test_ishikai_ngspice.py`) so RTL, GL, AMS, and Eurorack co-sim never drift.
 """
 
 from __future__ import annotations

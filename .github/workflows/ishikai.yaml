@@ -17,7 +17,7 @@ jobs:
         uses: ./.github/actions/xls-action
         with:
           xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
+          xls-version: v0.0.0-11384-gead16df43
           dslx-path: ishikai/ishikai_megabytebeat.x
           dslx-top: MegaBytebeatIshikai
           ir-path: src/megabytebeat.ir
@@ -36,7 +36,7 @@ jobs:
         uses: ./.github/actions/xls-action
         with:
           xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
+          xls-version: v0.0.0-11384-gead16df43
           dslx-path: src/clk_div.x
           dslx-top: ClkDiv250
           ir-path: src/clk_div.ir
@@ -73,10 +73,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice and libngspice0
+      - name: Install ngspice
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice libngspice0
+          sudo apt-get install -y ngspice
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -86,8 +86,17 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI macro wrapper RTL tests (24 tracks, 8 DACs, Side A/B/Bonus/DMM)
-        run: uv run pytest test/test_ishikai_macro.py -v
+      - name: Run ISHI-KAI pre-PnR RTL tests (24 tracks, 8 DACs, /250 clock gate, Side A/B/Bonus/DMM, digital WAV)
+        env:
+          WAVES: "0"
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_ishikai_cocotb.py \
+            test/test_wav_cocotb.py \
+            -k "ishikai" \
+            --junitxml=test/results_ishikai_rtl.xml \
+            -v
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
@@ -121,28 +130,6 @@ jobs:
           uv run python src/adc.py --check-spef ishikai/final/spef
           uv run python src/dac.py --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
-      - name: Run parametric WAV + 5V cocotbext-ams verification for ISHI-KAI (all 24 tracks + DMM, post-PnR SPEF)
-        env:
-          PDK_ROOT: ${{ runner.temp }}/pdk_analog
-          AMS_NGSPICE: "1"
-          SPEF_FILE: ishikai/final/spef
-        run: uv run pytest test/test_wav.py -k "ishikai" -v
-
-      - name: Upload ISHI-KAI WAV verification outputs
-        if: success() || failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ishikai-wav-outputs
-          path: test/output/ishikai
-
-      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x ADC + 8x DAC)
-        env:
-          PDK_ROOT: ${{ runner.temp }}/pdk_analog
-          COSIM_CORE_RTL: src/megabytebeat.v
-          SPEF_FILE: ishikai/final/spef
-          COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
-        run: uv run pytest test/test_cosim.py -v
-
       - name: Stage and validate drop-in bundle
         run: |
           python3 ishikai/stage_bundle.py \
@@ -157,3 +144,229 @@ jobs:
         with:
           name: ishikai-megabytebeat-macro
           path: ishikai/bundle
+
+      - name: Upload post-PnR artifacts for parallel GL, AMS & Eurorack co-sim jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-postpnr
+          path: |
+            src/megabytebeat.v
+            src/clk_div.v
+            gen/adc/r2r_ladder_4bit_sum.spice
+            gen/adc/r2r_ladder_4bit_sum.pex.spice
+            gen/dac/r2r_ladder_8bit.spice
+            gen/dac/r2r_ladder_8bit.pex.spice
+            ishikai/final/nl/megabytebeat_macro.nl.v
+            ishikai/final/pnl/megabytebeat_macro.pnl.v
+            ishikai/final/spef/**/*.spef
+            ishikai/final/sdf/max_ss_125C_4v50/*.sdf
+            ishikai/final/sdf/min_ff_n40C_5v50/*.sdf
+
+  gl_test:
+    needs: macro
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download post-PnR artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-postpnr
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 2fdf40d5736413bb321c31418462aefc17b919b8
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install Icarus Verilog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run ISHI-KAI post-PnR Verilator GL tests (megabytebeat_macro.nl.v)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: verilator
+          AMS_NGSPICE: "0"
+          WAVES: "0"
+          GL_NETLIST: ishikai/final/nl/megabytebeat_macro.nl.v
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_ishikai_cocotb.py \
+            test/test_wav_cocotb.py \
+            -k "ishikai" \
+            --junitxml=test/results_ishikai_gl_verilator.xml \
+            -v
+
+      - name: Run ISHI-KAI post-PnR 4-state Icarus GL & SDF GL (megabytebeat_macro.pnl.v, max_ss & min_ff)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: icarus
+          AMS_NGSPICE: "0"
+          WAVES: "0"
+          GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_ishikai_cocotb.py \
+            -k "ishikai and (reset or mixed_signal or ties_and_div250)" \
+            --junitxml=test/results_ishikai_gl_icarus.xml \
+            -v
+          SDF_FILE="$PWD/ishikai/final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf" \
+            SDF_TIMING=max \
+            uv run pytest test/test_top_cocotb.py \
+            -k "ishikai and (reset or mixed_signal)" \
+            --junitxml=test/results_ishikai_sdf_max.xml \
+            -v
+          SDF_FILE="$PWD/ishikai/final/sdf/min_ff_n40C_5v50/megabytebeat_macro__min_ff_n40C_5v50.sdf" \
+            SDF_TIMING=min \
+            uv run pytest test/test_top_cocotb.py \
+            -k "ishikai and (reset or mixed_signal)" \
+            --junitxml=test/results_ishikai_sdf_min.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "test/results*.xml"
+
+  ams_test:
+    needs: macro
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download post-PnR artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-postpnr
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install libngspice0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libngspice0
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run ISHI-KAI post-PnR GL + 5V cocotbext-ams + 24-track WAV verification (post-PnR SPEF)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          GATES: "yes"
+          SIM: verilator
+          AMS_NGSPICE: "1"
+          GL_NETLIST: ishikai/final/nl/megabytebeat_macro.nl.v
+          SPEF_FILE: ishikai/final/spef
+          WAVES: "0"
+        run: |
+          uv run pytest \
+            test/test_top_cocotb_extams.py \
+            test/test_wav_cocotb_extams.py \
+            -k "ishikai" \
+            --junitxml=test/results_ishikai_ams.xml \
+            -v
+
+      - name: Upload ISHI-KAI WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-wav-outputs
+          path: test/output/ishikai
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "test/results*.xml"
+
+  cosim_test:
+    needs: macro
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download post-PnR artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-postpnr
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install ngspice and libngspice0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ngspice libngspice0
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x ADC + 8x DAC)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          COSIM_CORE_RTL: src/megabytebeat.v
+          SPEF_FILE: ishikai/final/spef
+          COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
+        run: |
+          uv run pytest test/test_ishikai_ngspice.py \
+            --junitxml=test/results_ishikai_ngspice.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "test/results*.xml"

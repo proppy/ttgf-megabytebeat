@@ -23,3 +23,13 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "W", "F"]
 ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+markers = [
+    "cocotb: HDL simulation tests run via cocotb (Verilator or Icarus)",
+    "cocotb_extams: live libngspice0 cocotbext-ams mixed-signal tests (AMS_NGSPICE=1)",
+    "ngspice: standalone ngspice d_cosim full-chip padring tests",
+    "gl: gate-level and SDF post-PnR simulation tests (GATES=yes)",
+]
+

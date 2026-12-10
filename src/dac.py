@@ -389,33 +389,33 @@ def find_spice(explicit: Path | None = None, prefer_pex: bool = True) -> Path | 
 
 
 def find_spef(explicit: Path | None = None) -> Path | None:
-    """Locate the post-PnR OpenRCX SPEF file (preferring worst-case `max`, then `nom`)."""
-    candidates: list[Path] = []
-    if explicit is not None:
-        p = Path(explicit)
-        if p.is_file():
-            return p
-        if p.is_dir():
+    """Locate the post-PnR OpenRCX SPEF file (preferring worst-case `max`, then `nom`).
+
+    When `explicit` is provided, search only `explicit` and return the match or `None`
+    immediately so callers never silently fall back to `SPEF_FILE` or `gen/final/spef`.
+    """
+
+    def _search(root: Path) -> Path | None:
+        if root.is_file():
+            return root
+        if root.is_dir():
             for corner in ("max", "nom", "min"):
-                candidates.extend(sorted((p / corner).glob("*.spef")))
-            candidates.extend(sorted(p.rglob("*.spef")))
+                for path in sorted((root / corner).glob("*.spef")):
+                    if path.is_file():
+                        return path
+            for path in sorted(root.rglob("*.spef")):
+                if path.is_file():
+                    return path
+        return None
+
+    if explicit is not None:
+        return _search(Path(explicit))
     env_path = os.environ.get("SPEF_FILE")
     if env_path:
-        p = Path(env_path)
-        if p.is_file():
-            return p
-        if p.is_dir():
-            for corner in ("max", "nom", "min"):
-                candidates.extend(sorted((p / corner).glob("*.spef")))
-            candidates.extend(sorted(p.rglob("*.spef")))
-    spef_dir = REPO_ROOT / "gen/final/spef"
-    for corner in ("max", "nom", "min"):
-        candidates.extend(sorted((spef_dir / corner).glob("*.spef")))
-    candidates.extend(sorted(spef_dir.rglob("*.spef")))
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
+        found = _search(Path(env_path))
+        if found is not None:
+            return found
+    return _search(REPO_ROOT / "gen/final/spef")
 
 
 @dataclass(frozen=True)

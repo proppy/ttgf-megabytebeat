@@ -10,9 +10,16 @@ from pathlib import Path
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb_tools.check_results import get_results
 from cocotb_tools.runner import get_runner
+import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from runner import patched_environ
+
+pytestmark = pytest.mark.cocotb
+
+TEST_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TEST_DIR.parent
 INPUT_SYNC_V = REPO_ROOT / "src" / "input_sync.v"
 
 
@@ -110,10 +117,12 @@ async def cocotb_level_only_mode(dut):
     assert await _step(dut, async_in=0, tick_en=0) == (0, 0, 0)
 
 
-def _run_input_sync(tmp_path: Path, *, pulse_stretch: int, test_filter: str) -> None:
+def _run_input_sync(
+    tmp_path: Path, *, pulse_stretch: int, test_filter: str, min_tests: int
+) -> None:
     sim = os.environ.get("SIM", "verilator")
-    runner = get_runner(sim)
     build_dir = tmp_path / f"build_ps{pulse_stretch}"
+    runner = get_runner(sim)
     runner.build(
         sources=[INPUT_SYNC_V],
         hdl_toplevel="input_sync",
@@ -122,13 +131,25 @@ def _run_input_sync(tmp_path: Path, *, pulse_stretch: int, test_filter: str) -> 
         build_dir=build_dir,
         always=True,
     )
-    runner.test(
-        hdl_toplevel="input_sync",
-        test_module="test_input_sync",
-        test_filter=test_filter,
-        build_dir=build_dir,
-        extra_env={"PYTHONPATH": str(Path(__file__).resolve().parent)},
-    )
+    env = {
+        "PYTHONPATH": (
+            f"{TEST_DIR}{os.pathsep}{os.environ['PYTHONPATH']}"
+            if os.environ.get("PYTHONPATH")
+            else str(TEST_DIR)
+        )
+    }
+    env_overrides = {**env, "COCOTB_TEST_FILTER": test_filter}
+    with patched_environ(env_overrides, unset=("COCOTB_TEST_FILTER",)):
+        results_xml = get_runner(sim).test(
+            hdl_toplevel="input_sync",
+            hdl_toplevel_lang="verilog",
+            test_module="test_input_sync_cocotb",
+            test_filter=test_filter,
+            build_dir=build_dir,
+            extra_env=env,
+        )
+    num_tests, num_failed = get_results(results_xml)
+    assert num_tests >= min_tests and num_failed == 0
 
 
 def test_input_sync_pulse_stretch(tmp_path: Path) -> None:
@@ -137,6 +158,7 @@ def test_input_sync_pulse_stretch(tmp_path: Path) -> None:
         tmp_path,
         pulse_stretch=1,
         test_filter="cocotb_(2ff_sync_latency|short_pulse_stretch_and_clear|held_high_single_rising_edge)",
+        min_tests=3,
     )
 
 
@@ -146,4 +168,5 @@ def test_input_sync_level_only(tmp_path: Path) -> None:
         tmp_path,
         pulse_stretch=0,
         test_filter="cocotb_level_only_mode",
+        min_tests=1,
     )

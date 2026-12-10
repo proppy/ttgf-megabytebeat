@@ -21,6 +21,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.ngspice
+
 TEST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TEST_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -97,10 +99,14 @@ class CosimRun:
 def _resolve_core_rtl(gen_dir: Path) -> Path:
     explicit = os.environ.get("COSIM_CORE_RTL", "").strip()
     if explicit:
-        path = Path(explicit)
+        path = Path(explicit).expanduser()
+        if not path.is_file() and not path.is_absolute():
+            repo_cand = REPO_ROOT / path
+            if repo_cand.is_file():
+                return repo_cand.resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Missing COSIM_CORE_RTL: {path}")
-        return path
+        return path.resolve()
     for cand in (
         SRC_DIR / "megabytebeat.v",
         SRC_DIR / "megabytebeat.sv",
@@ -128,10 +134,16 @@ def _resolve_cosim_spef(gen_dir: Path) -> Path | None:
     if env_spef.lower() in ("0", "none", "off", "false"):
         return None
     if env_spef:
-        return dac.find_spef(Path(env_spef))
+        cand = Path(env_spef).expanduser()
+        found = dac.find_spef(cand)
+        if found is None and not cand.is_absolute():
+            found = dac.find_spef(REPO_ROOT / cand)
+        return found.resolve() if found is not None else None
     for cand in (REPO_ROOT / "ishikai/final/spef", gen_dir / "final/spef"):
         if cand.is_dir():
-            return dac.find_spef(cand)
+            found = dac.find_spef(cand)
+            if found is not None:
+                return found
     return None
 
 
@@ -268,7 +280,7 @@ def cosim_run() -> CosimRun:
         )
         assert dac_spef_res.ok, "; ".join(dac_spef_res.violations)
         dac_route_rc = dac_spef_res.channels
-    elif os.environ.get("SPEF_FILE", "").strip() not in ("", "0", "none", "off", "false"):
+    elif os.environ.get("SPEF_FILE", "").strip().lower() not in ("", "0", "none", "off", "false"):
         raise FileNotFoundError(f"SPEF_FILE requested but not found: {os.environ['SPEF_FILE']}")
 
     adc_wrappers = cosim_dir / "adc_ch_wrappers.spice"
