@@ -1,30 +1,18 @@
-"""Dynamic Workflow: benchmark and apply a `proppy/xls` release upgrade.
+"""Dynamic Workflow: benchmark and verify a `proppy/xls` release upgrade.
 
 Usage:
   /run-workflow Run .agents/workflows/xls_upgrade.py
   /run-workflow Run .agents/workflows/xls_upgrade.py with xls_version=v0.0.0-...
 """
 
-phase("Discover")
-target = await agent(
-    f"Determine current `proppy/xls` xls-version in `.github/workflows/*.yaml` and target "
-    f"release version (use args['xls_version']={args.get('xls_version')!r} if provided, else "
-    f"latest `proppy/xls` release via `gh release list`). Download both tarballs to `/tmp` if "
-    f"missing and return old_version, new_version, old_dir, new_dir.",
-    schema={
-        "type": "object",
-        "properties": {
-            "old_version": {"type": "string"},
-            "new_version": {"type": "string"},
-            "old_dir": {"type": "string"},
-            "new_dir": {"type": "string"},
-        },
-        "required": ["old_version", "new_version", "old_dir", "new_dir"],
-    },
-    role="Discover XLS Versions",
-    model="flash",
-)
-log("Comparing", target["old_version"], "->", target["new_version"])
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
 
 TARGETS = [
     ("TT", "src/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
@@ -39,57 +27,170 @@ TARGETS = [
     ("ClkDiv250", "src/clk_div.x", "ClkDiv250", "125000", "gf180mcu_5v0", ""),
 ]
 
-phase("Benchmark & Changelog")
-bench_results = await parallel(
-    TARGETS,
-    lambda t: agent(
-        f"Compile {t[0]} (`{t[1]}`, top `{t[2]}`, clk={t[3]}ps, model={t[4]}, ffi={t[5]!r}) with "
-        f"both `{target['old_dir']}` and `{target['new_dir']}`. Compare opt_main IR line count, "
-        f"op counts (umul/smul, add/sub, sel), and whether generated SV is structurally identical "
-        f"(ignoring internal node-ID suffixes). Clean up temp files.",
-        schema={
-            "type": "object",
-            "properties": {
-                "target": {"type": "string"},
-                "sv_structurally_identical": {"type": "boolean"},
-                "opt_lines_delta": {"type": "integer"},
-                "mul_delta": {"type": "integer"},
-                "summary": {"type": "string"},
-            },
-            "required": [
-                "target",
-                "sv_structurally_identical",
-                "opt_lines_delta",
-                "mul_delta",
-                "summary",
-            ],
-        },
-        role=f"Benchmark {t[0]}",
-        model="flash",
-    ),
-)
 
-changelog = await agent(
-    f"Read `proppy/xls` release notes and compare `{target['old_version']}...{target['new_version']}` "
-    f"via `gh api`. Highlight commits affecting DSLX, IR opt passes, JIT/libxls, or codegen.",
+def _discover_versions() -> tuple[str, str]:
+    versions: set[str] = set()
+    for wf in sorted(Path(".github/workflows").glob("*.yaml")):
+        text = wf.read_text(encoding="utf-8")
+        versions.update(re.findall(r"xls-version:\s*(\S+)", text))
+        versions.update(re.findall(r'XLS_VERSION="([^"]+)"', text))
+    if not versions:
+        raise RuntimeError("No xls-version found in .github/workflows/*.yaml")
+    old_ver = sorted(versions)[-1]
+
+    new_ver = str(args.get("xls_version", "")).strip()
+    if not new_ver:
+        out = subprocess.run(
+            ["gh", "release", "list", "--repo", "proppy/xls", "--limit", "1", "--json", "tagName"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        new_ver = json.loads(out)[0]["tagName"]
+    return old_ver, new_ver
+
+
+def _ensure_xls(ver: str) -> Path:
+    xls_dir = Path(f"/tmp/xls-{ver}-linux-x64")
+    if (xls_dir / "codegen_main").is_file():
+        return xls_dir
+    url = f"https://github.com/proppy/xls/releases/download/{ver}/xls-{ver}-linux-x64.tar.gz"
+    dl = subprocess.run(["curl", "-fsSL", url], capture_output=True, check=True)
+    subprocess.run(["tar", "xzf", "-", "-C", "/tmp"], input=dl.stdout, check=True)
+    return xls_dir
+
+
+async def _run_proc(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"{err.decode('utf-8', errors='replace')[-1000:]}"
+        )
+    return proc.returncode, out.decode("utf-8", errors="replace")
+
+
+async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) -> tuple[str, str]:
+    name, dslx_path, top, clk_ps, delay_model, ffi_ps = target
+    stdlib = str(xls_dir / "xls/dslx/stdlib")
+    _, ir_text = await _run_proc(
+        [
+            str(xls_dir / "ir_converter_main"),
+            f"--dslx_stdlib_path={stdlib}",
+            "--dslx_path=src",
+            f"--top={top}",
+            dslx_path,
+        ]
+    )
+    ir_file = out_dir / f"{name}.ir"
+    ir_file.write_text(ir_text, encoding="utf-8")
+    _, opt_text = await _run_proc([str(xls_dir / "opt_main"), str(ir_file)])
+    opt_file = out_dir / f"{name}.opt.ir"
+    opt_file.write_text(opt_text, encoding="utf-8")
+
+    sv_file = out_dir / f"{name}.v"
+    cg_cmd = [
+        str(xls_dir / "codegen_main"),
+        "--generator=pipeline",
+        f"--clock_period_ps={clk_ps}",
+        f"--delay_model={delay_model}",
+        "--module_name=dut",
+        "--reset=reset",
+        "--reset_active_low=false",
+        "--reset_asynchronous=false",
+        "--reset_data_path=true",
+        "--use_system_verilog=false",
+        f"--output_verilog_path={sv_file}",
+    ]
+    if ffi_ps:
+        cg_cmd.append(f"--ffi_fallback_delay_ps={ffi_ps}")
+    cg_cmd.append(str(opt_file))
+    await _run_proc(cg_cmd)
+    return opt_text, sv_file.read_text(encoding="utf-8")
+
+
+def _norm_sv(text: str) -> str:
+    return re.sub(r"__\d+\b", "__N", text)
+
+
+async def _benchmark_target(
+    old_dir: Path, new_dir: Path, target: tuple[str, ...]
+) -> dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix=f"xls_bench_{target[0]}_") as tmp:
+        old_out = Path(tmp) / "old"
+        new_out = Path(tmp) / "new"
+        old_out.mkdir()
+        new_out.mkdir()
+        (old_opt, old_sv), (new_opt, new_sv) = await asyncio.gather(
+            _compile_one(old_dir, target, old_out),
+            _compile_one(new_dir, target, new_out),
+        )
+
+    def _muls(ir: str) -> int:
+        return len(re.findall(r"\b(?:umul|smul)\(", ir))
+
+    return {
+        "target": target[0],
+        "sv_structurally_identical": _norm_sv(old_sv) == _norm_sv(new_sv),
+        "opt_lines_old": len(old_opt.splitlines()),
+        "opt_lines_new": len(new_opt.splitlines()),
+        "opt_lines_delta": len(new_opt.splitlines()) - len(old_opt.splitlines()),
+        "mul_delta": _muls(new_opt) - _muls(old_opt),
+    }
+
+
+phase("Deterministic Discover & Download")
+old_ver, new_ver = _discover_versions()
+old_dir = _ensure_xls(old_ver)
+new_dir = _ensure_xls(new_ver)
+log(f"Comparing {old_ver} -> {new_ver}")
+
+phase("Deterministic Parallel Benchmark & Changelog")
+bench_task = asyncio.gather(*(_benchmark_target(old_dir, new_dir, t) for t in TARGETS))
+changelog_task = agent(
+    f"Read `proppy/xls` release notes and compare `{old_ver}...{new_ver}` via `gh api`. "
+    f"Highlight commits affecting DSLX, IR opt passes, JIT/libxls, or codegen.",
     schema={"type": "string"},
     role="Analyze Changelog",
     model="flash",
 )
-
+bench_results, changelog = await asyncio.gather(bench_task, changelog_task)
 for r in bench_results:
     log(
-        f"{r['target']}: identical={r['sv_structurally_identical']} opt_delta={r['opt_lines_delta']} mul_delta={r['mul_delta']} | {r['summary']}"
+        f"{r['target']}: identical={r['sv_structurally_identical']} "
+        f"opt_lines={r['opt_lines_old']}->{r['opt_lines_new']} ({r['opt_lines_delta']:+d}) "
+        f"mul_delta={r['mul_delta']:+d}"
     )
 log("Changelog highlights:", changelog)
 
-phase("Verify Tests")
-verify = await agent(
-    f"Run `interpreter_main --compare=jit` on all `src/*.x` and `ishikai/*.x` using `{target['new_dir']}` "
-    f"and run `PATH={target['new_dir']}:$PATH uv run pytest -v test/test_wav_xls_jit.py` (removing `test/output` afterward). "
-    f"Report pass/fail without committing.",
-    schema={"type": "string"},
-    role="Verify DSLX & IR-JIT",
-    model="flash",
-)
-log("Verification:", verify)
+phase("Deterministic DSLX & IR-JIT Verification")
+stdlib_new = str(new_dir / "xls/dslx/stdlib")
+dslx_files = sorted(Path("src").glob("*.x")) + sorted(Path("ishikai").glob("*.x"))
+for f in dslx_files:
+    subprocess.run(
+        [
+            str(new_dir / "interpreter_main"),
+            "--compare=jit",
+            f"--dslx_stdlib_path={stdlib_new}",
+            "--dslx_path=src",
+            str(f),
+        ],
+        check=True,
+    )
+    log(f"DSLX OK: {f}")
+
+env = dict(os.environ)
+env["PATH"] = f"{new_dir}:{env.get('PATH', '')}"
+env["LIBXLS_PATH"] = str(new_dir / "lib/libxls.so")
+env["XLS_STDLIB_PATH"] = stdlib_new
+try:
+    subprocess.run(["uv", "run", "pytest", "-v", "test/test_wav_xls_jit.py"], env=env, check=True)
+    log("IR-JIT WAV parity PASSED.")
+finally:
+    shutil.rmtree(Path("test/output"), ignore_errors=True)
