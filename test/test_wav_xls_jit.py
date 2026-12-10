@@ -3,9 +3,8 @@
 """Lowering-integrity WAV tests (`model <-> ir-jit`) via `libxls.so` C API (`ctypes`).
 
 Compiles `src/bytebeat.x` (`__bytebeat__all_samples`) through XLS's DSLX -> IR -> LLVM JIT
-pipeline via `libxls.so` (currently from `xlsynth/xlsynth`; drop-in compatible with `proppy/xls`
-once `//xls/public:libxls.so` is bundled in its dist tarball) and asserts bit-exact parity against
-the Python reference model (`test/formulas.py`) across:
+pipeline via `lib/libxls.so` bundled in the `proppy/xls` release archive and asserts bit-exact
+parity against the Python reference model (`test/formulas.py`) across:
   - 24 tracks x 8,000 samples (1.000 s @ 8 kHz) at default `INIT_PARAMS` -> `test/output/dslx/`
   - 24 tracks x 256 samples across 16 diverse `(a, b, c, d)` knob combinations
 """
@@ -36,7 +35,7 @@ DEFAULT_JIT_WAV_SAMPLES = SAMPLE_RATE  # 1.000 s @ 8 kHz
 
 
 def _find_libxls() -> Path | None:
-    """Locate `libxls.so` via `LIBXLS_PATH`, alongside `interpreter_main`, or standard cache dirs."""
+    """Locate `libxls.{so,dylib}` via `LIBXLS_PATH`, inside the XLS dist dir, or `/tmp/xls-*`."""
     explicit = os.environ.get("LIBXLS_PATH", "").strip()
     if explicit:
         path = Path(explicit).expanduser()
@@ -47,13 +46,16 @@ def _find_libxls() -> Path | None:
     candidates: list[Path] = []
     interp = shutil.which("interpreter_main")
     if interp:
-        candidates.append(Path(interp).resolve().parent / "libxls.so")
-    candidates.extend(
-        [
-            Path("/tmp/xlsynth/libxls.so"),
-            Path.home() / ".cache/xlsynth/libxls.so",
-        ]
-    )
+        xls_dir = Path(interp).resolve().parent
+        candidates.extend(
+            [
+                xls_dir / "lib/libxls.so",
+                xls_dir / "lib/libxls.dylib",
+                xls_dir / "libxls.so",
+            ]
+        )
+    for xls_dir in sorted(Path("/tmp").glob("xls-*"), reverse=True):
+        candidates.extend([xls_dir / "lib/libxls.so", xls_dir / "lib/libxls.dylib"])
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()

@@ -16,19 +16,14 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Setup XLS (DSLX interpreter) & libxls.so (xlsynth C API for IR-JIT)
+      - name: Setup XLS (DSLX interpreter & bundled lib/libxls.so for IR-JIT)
         run: |
-          XLS_VERSION="v0.0.0-11264-g628b096fe"
-          XLSYNTH_VERSION="v0.65.2"
+          XLS_VERSION="v0.0.0-11384-gead16df43"
           curl --fail --show-error --silent -L \
             "https://github.com/proppy/xls/releases/download/${XLS_VERSION}/xls-${XLS_VERSION}-linux-x64.tar.gz" \
             | tar xzf - -C /tmp
           echo "/tmp/xls-${XLS_VERSION}-linux-x64" >> "$GITHUB_PATH"
-          mkdir -p /tmp/xlsynth
-          curl --fail --show-error --silent -L \
-            "https://github.com/xlsynth/xlsynth/releases/download/${XLSYNTH_VERSION}/libxls-ubuntu2004.so.gz" \
-            | gunzip > /tmp/xlsynth/libxls.so
-          echo "LIBXLS_PATH=/tmp/xlsynth/libxls.so" >> "$GITHUB_ENV"
+          echo "LIBXLS_PATH=/tmp/xls-${XLS_VERSION}-linux-x64/lib/libxls.so" >> "$GITHUB_ENV"
           echo "XLS_STDLIB_PATH=/tmp/xls-${XLS_VERSION}-linux-x64/xls/dslx/stdlib" >> "$GITHUB_ENV"
 
       - name: Setup uv & Python 3.12

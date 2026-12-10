@@ -17,7 +17,7 @@ jobs:
         uses: ./.github/actions/xls-action
         with:
           xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
+          xls-version: v0.0.0-11384-gead16df43
           dslx-path: ishikai/ishikai_megabytebeat.x
           dslx-top: MegaBytebeatIshikai
           ir-path: src/megabytebeat.ir
@@ -36,7 +36,7 @@ jobs:
         uses: ./.github/actions/xls-action
         with:
           xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
+          xls-version: v0.0.0-11384-gead16df43
           dslx-path: src/clk_div.x
           dslx-top: ClkDiv250
           ir-path: src/clk_div.ir
