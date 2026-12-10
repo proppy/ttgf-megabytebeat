@@ -16,7 +16,8 @@ import cocotb
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 import pytest
 
-from sim_utils import VARIANTS, TransportHarness, run_cocotb_test
+from harness import TransportHarness
+from runner import VARIANTS, run_cocotb_test
 
 pytestmark = pytest.mark.cocotb
 

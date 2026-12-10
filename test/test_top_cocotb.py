@@ -7,37 +7,25 @@ Supports RTL (Verilator/Icarus), post-PnR Gate-Level (Verilator/Icarus), and pos
   - `test_reset_and_standby[tt|ishikai]`
   - `test_end_to_end_mixed_signal[tt|ishikai]` (uses focused 12-core-tick window on ISHI-KAI SDF GL)
   - `test_transport[tt|ishikai]` (step_mode freeze, short pulse, held-HIGH single edge, t_reset)
-  - `test_wav[tt|ishikai]` (all 5 TT tracks + `uo_out`; all 24 ISHI-KAI tracks + DMM)
 """
 
 from __future__ import annotations
-
-import filecmp
-import os
 
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 import pytest
 
-from formulas import TRACK_NAMES_24, eval_tracks_24
-from sim_utils import (
+from formulas import eval_tracks_24
+from harness import TopDutAdapter, TransportHarness, current_variant
+from runner import (
     INIT_PARAMS,
-    SAMPLE_RATE,
     SAMPLE_TICKS,
-    TEST_DIR,
     VARIANT_NAMES,
-    VARIANTS,
-    TopDutAdapter,
-    TransportHarness,
     VariantConfig,
-    current_variant,
-    is_gates_mode,
     is_sdf_mode,
     pack_tt_ui,
     run_cocotb_test,
     side_dacs,
-    sim_suffix,
-    write_wav,
 )
 
 pytestmark = pytest.mark.cocotb
@@ -344,133 +332,6 @@ async def cocotb_t_reset_pulse_and_hold(dut):
         assert tr.t == 2
 
 
-async def capture_wav_frame(adapter: TopDutAdapter) -> tuple[list[int], int | None]:
-    """Capture all `variant.n_tracks` DAC codes across the 4 core-clock ticks of 1 audio sample."""
-    dut = adapter.dut
-    variant = adapter.variant
-    core_clk = adapter.core_clk
-
-    if variant.name == "tt":
-        # Cycle the 2 muxed DACs across phases 0..2 of the held 4-tick PCM frame to capture all 5 tracks.
-        tracks = [0] * 5
-        dut.ui_in.value = pack_tt_ui(0, 1)
-        await Timer(500, unit="ns")
-        c0 = adapter.dac.codes()
-        tracks[0], tracks[1] = c0[0], c0[1]
-        uo_byte = int(dut.uo_out.value)
-        await RisingEdge(core_clk)
-
-        dut.ui_in.value = pack_tt_ui(2, 3)
-        await Timer(500, unit="ns")
-        c1 = adapter.dac.codes()
-        tracks[2], tracks[3] = c1[0], c1[1]
-        await RisingEdge(core_clk)
-
-        dut.ui_in.value = pack_tt_ui(4, 0)
-        await Timer(500, unit="ns")
-        tracks[4] = adapter.dac.codes()[0]
-        await RisingEdge(core_clk)
-
-        await RisingEdge(core_clk)
-        return tracks, uo_byte
-
-    # ISHI-KAI: pipeline `side` 2 ticks ahead across phases 0..3 so a single 4-tick frame observes
-    # Side A (0), Side B (1), Bonus (2), and DMM (3) through the 2-FF `input_sync`.
-    await FallingEdge(dut.clk)
-    dut.side.value = 2
-    await Timer(500, unit="ns")
-    side_a = adapter.dac.codes()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 3
-    await Timer(500, unit="ns")
-    side_b = adapter.dac.codes()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 0
-    await Timer(500, unit="ns")
-    bonus = adapter.dac.codes()
-    await RisingEdge(core_clk)
-
-    await FallingEdge(dut.clk)
-    dut.side.value = 1
-    await Timer(500, unit="ns")
-    dmm = adapter.dac.codes()
-    assert dmm == [bonus[7]] * 8, f"Side::DMM expected {[bonus[7]] * 8}, got {dmm}"
-    await RisingEdge(core_clk)
-    return side_a + side_b + bonus, None
-
-
-@cocotb.test()
-async def cocotb_render_and_verify_wav(dut):
-    """Capture 8 kHz digital WAVs for every track of `TOP_VARIANT` and assert bit-exact golden parity."""
-    variant = current_variant()
-    num_samples = int(os.environ["WAV_NUM_SAMPLES"])
-    suffix = sim_suffix()
-
-    adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=0, dac1_sel=1, side=0)
-    adapter.adc.set_codes(list(INIT_PARAMS))
-    adapter.adc.start()
-
-    captured = [bytearray() for _ in range(variant.n_tracks)]
-    uo_frames = bytearray()
-    try:
-        await adapter.release_reset(enable=True)
-        # Skip Frame 0 (4 core ticks: tick 3 latches State.pcm = f(t=0)).
-        # For `ishikai`, prime 2-FF `side` sync on tick 3 so phase 0 of sample 0 sees side_sync=0
-        # with ff0=1 queued next.
-        for tick in range(SAMPLE_TICKS):
-            if variant.name == "ishikai":
-                await FallingEdge(dut.clk)
-                dut.side.value = 1 if tick == 3 else 0
-            await RisingEdge(adapter.core_clk)
-
-        for _ in range(num_samples):
-            frame, uo_byte = await capture_wav_frame(adapter)
-            for idx, sample in enumerate(frame):
-                captured[idx].append(sample)
-            if uo_byte is not None:
-                uo_frames.append(uo_byte)
-    finally:
-        adapter.adc.stop()
-
-    golden = [bytearray() for _ in range(variant.n_tracks)]
-    for t in range(num_samples):
-        vals = eval_tracks_24(t, *INIT_PARAMS)
-        for idx in range(variant.n_tracks):
-            golden[idx].append(vals[idx])
-
-    out_dir = TEST_DIR / "output" / variant.name
-    for idx in range(variant.n_tracks):
-        stem = f"{idx:02d}_{TRACK_NAMES_24[idx]}"
-        golden_wav = out_dir / f"{stem}_golden.wav"
-        dac_wav = out_dir / f"{stem}_{suffix}_dac.wav"
-        write_wav(golden_wav, bytes(golden[idx]))
-        write_wav(dac_wav, bytes(captured[idx]))
-        assert filecmp.cmp(dac_wav, golden_wav, shallow=False), (
-            f"[{variant.name}] {dac_wav.name} differs from {golden_wav.name} ({num_samples} samples)"
-        )
-
-    if variant.name == "tt":
-        assert list(uo_frames) == list(captured[0]), (
-            f"[tt] uo_out raw 8-bit PCM diverged from DAC0 across {num_samples} samples"
-        )
-        stem0 = f"00_{TRACK_NAMES_24[0]}"
-        uo_wav = out_dir / f"{stem0}_{suffix}.wav"
-        write_wav(uo_wav, bytes(uo_frames))
-        assert filecmp.cmp(uo_wav, out_dir / f"{stem0}_golden.wav", shallow=False), (
-            f"[tt] {uo_wav.name} differs from {stem0}_golden.wav"
-        )
-
-    dut._log.info(
-        f"[{variant.name}] Verified {variant.n_tracks} digital track WAVs x {num_samples} samples "
-        f"({num_samples / SAMPLE_RATE:.3f}s @ {SAMPLE_RATE} Hz, {suffix}) -> {out_dir}"
-    )
-
-
 @pytest.mark.parametrize("variant", VARIANT_NAMES)
 def test_reset_and_standby(variant: str) -> None:
     """Verify `rst_n=0` and `ena=0` standby power-gating clamps for `variant`."""
@@ -504,21 +365,4 @@ def test_transport(variant: str) -> None:
             "step_in_held_high_single_edge|t_reset_pulse_and_hold)"
         ),
         min_tests=4,
-    )
-
-
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_wav(variant: str) -> None:
-    """Render and golden-verify digital 8 kHz WAVs for every track of `variant`."""
-    cfg = VARIANTS[variant]
-    sim = os.environ.get("SIM", "verilator").strip() or "verilator"
-    gates = is_gates_mode()
-    default_samples = cfg.default_wav_samples(sim=sim, gates=gates)
-    num_samples = int(os.environ.get("NUM_SAMPLES", str(default_samples)))
-    run_cocotb_test(
-        variant,
-        test_module="test_top_cocotb",
-        test_filter="cocotb_render_and_verify_wav",
-        min_tests=1,
-        extra_env={"WAV_NUM_SAMPLES": str(num_samples)},
     )

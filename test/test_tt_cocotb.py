@@ -16,12 +16,12 @@ from cocotb.triggers import ClockCycles, FallingEdge, Timer
 import pytest
 
 from formulas import eval_tracks
-from sim_utils import (
+from harness import TopDutAdapter
+from runner import (
     CORE_PERIOD_PS,
     INIT_PARAMS,
     SAMPLE_TICKS,
     VARIANTS,
-    TopDutAdapter,
     pack_tt_ui,
     run_cocotb_test,
 )

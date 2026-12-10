@@ -16,13 +16,20 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Setup XLS (DSLX interpreter)
+      - name: Setup XLS (DSLX interpreter) & libxls.so (xlsynth C API for IR-JIT)
         run: |
           XLS_VERSION="v0.0.0-11264-g628b096fe"
+          XLSYNTH_VERSION="v0.65.2"
           curl --fail --show-error --silent -L \
             "https://github.com/proppy/xls/releases/download/${XLS_VERSION}/xls-${XLS_VERSION}-linux-x64.tar.gz" \
             | tar xzf - -C /tmp
           echo "/tmp/xls-${XLS_VERSION}-linux-x64" >> "$GITHUB_PATH"
+          mkdir -p /tmp/xlsynth
+          curl --fail --show-error --silent -L \
+            "https://github.com/xlsynth/xlsynth/releases/download/${XLSYNTH_VERSION}/libxls-ubuntu2004.so.gz" \
+            | gunzip > /tmp/xlsynth/libxls.so
+          echo "LIBXLS_PATH=/tmp/xlsynth/libxls.so" >> "$GITHUB_ENV"
+          echo "XLS_STDLIB_PATH=/tmp/xls-${XLS_VERSION}-linux-x64/xls/dslx/stdlib" >> "$GITHUB_ENV"
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -34,17 +41,17 @@ jobs:
 
       - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x, tt_megabytebeat.x, ishikai_megabytebeat.x)
         run: |
-          XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
           for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x src/tt_megabytebeat.x ishikai/ishikai_megabytebeat.x; do
-            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
+            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB_PATH" --dslx_path=src "$f"
           done
 
-      - name: Run pure-Python and shared input_sync tests
+      - name: Run pure-Python, DSLX IR-JIT WAV parity, and shared input_sync tests
         env:
           WAVES: "0"
         run: |
           uv run pytest \
             test/test_formulas.py \
+            test/test_wav_xls_jit.py \
             test/test_lef_antenna.py \
             test/test_monte_carlo.py \
             test/test_input_sync_cocotb.py \

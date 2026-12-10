@@ -1,15 +1,12 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared cocotb runner, build-dir cache, SDF/GL validator, WAV I/O, and DUT harness utilities.
+"""Host-side variant metadata, simulator build cache, SDF/SPEF resolution, and cocotb runner.
 
-Centralizes variant configuration (`tt` 3.3 V / 2 DACs / 32 kHz and `ishikai` 5.0 V / 8 DACs /
-8 MHz `/250`), isolated session-cached simulation builds under `test/sim_build/`, strict
-`SDF_FILE`/`SDF_TIMING` validation, 0-test XML result guards, and GL/SDF-safe DUT adapters.
+Contains zero cocotb DUT driver code (see `test/harness.py`) and zero WAV I/O (see `test/wav.py`).
 """
 
 from __future__ import annotations
 
-import array
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,11 +14,7 @@ import os
 from pathlib import Path
 import re
 import sys
-import wave
 
-import cocotb
-from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 from cocotb_tools.check_results import get_results
 from cocotb_tools.runner import get_runner
 
@@ -35,16 +28,21 @@ for _p in (TEST_DIR, SRC_DIR):
         sys.path.insert(0, str(_p))
 
 import dac as dac_mod  # noqa: E402
-from analog_model import R2RAdcModel, R2RDacModel  # noqa: E402
-from formulas import eval_tracks_24  # noqa: E402
+from wav import SAMPLE_RATE  # noqa: E402
 
-SAMPLE_RATE = 8000
 SAMPLE_TICKS = 4
 CORE_PERIOD_PS = 31_250_000  # 32.000 kHz core tick = 1/4 of 8000 Hz audio sample
 INIT_PARAMS = (0xA, 0x2, 0xA, 0x0)  # AdcState reset default 0x0a2a
 
 _SPEF_DISABLE_VALUES = frozenset({"0", "none", "off", "false"})
 _BUILD_CACHE: dict[tuple, Path] = {}
+
+_CHILD_PATH_ENV_VARS: tuple[tuple[str, bool], ...] = (
+    ("SPEF_FILE", True),
+    ("R2R_SPICE", False),
+    ("ADC_R2R_SPICE", False),
+    ("PDK_ROOT", False),
+)
 
 
 @dataclass(frozen=True)
@@ -175,37 +173,16 @@ def unpack_pcm_bus(pcm_bus: int, n_tracks: int = 24) -> list[int]:
     return [(pcm_bus >> (8 * i)) & 0xFF for i in range(n_tracks)]
 
 
-def write_wav(path: Path, samples: bytes) -> None:
-    """Write an 8 kHz 8-bit unsigned mono WAV file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(1)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(samples)
+def is_gates_mode() -> bool:
+    return os.environ.get("GATES") == "yes"
 
 
-def write_wav_16bit(path: Path, voltages: list[float], vdd: float) -> None:
-    """Write an 8 kHz 16-bit signed mono WAV file scaled from `[0, vdd]` voltages."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pcm = array.array(
-        "h", (max(-32768, min(32767, round((v / vdd - 0.5) * 65536.0))) for v in voltages)
-    )
-    if array.array("h", [1]).tobytes() != b"\x01\x00":
-        pcm.byteswap()
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(pcm.tobytes())
+def is_sdf_mode() -> bool:
+    return bool(os.environ.get("SDF_FILE", "").strip())
 
 
-_CHILD_PATH_ENV_VARS: tuple[tuple[str, bool], ...] = (
-    ("SPEF_FILE", True),
-    ("R2R_SPICE", False),
-    ("ADC_R2R_SPICE", False),
-    ("PDK_ROOT", False),
-)
+def sim_suffix() -> str:
+    return "glsim" if is_gates_mode() else "sim"
 
 
 def _resolve_env_path(raw: str, *, allow_disable: bool = False) -> str:
@@ -617,273 +594,3 @@ def run_cocotb_test(
     )
     assert num_failed == 0, f"{num_failed}/{num_tests} cocotb tests failed in {test_module}"
     return results_xml
-
-
-# ---------------------------------------------------------------------------
-# Cocotb-side GL/SDF-safe DUT adapters shared across top-level test modules
-# ---------------------------------------------------------------------------
-
-
-def current_variant() -> VariantConfig:
-    """Return the active `VariantConfig` inside a cocotb test (from `TOP_VARIANT`)."""
-    return VARIANTS[os.environ.get("TOP_VARIANT", "tt")]
-
-
-def is_gates_mode() -> bool:
-    return os.environ.get("GATES") == "yes"
-
-
-def is_sdf_mode() -> bool:
-    return bool(os.environ.get("SDF_FILE", "").strip())
-
-
-def sim_suffix() -> str:
-    return "glsim" if is_gates_mode() else "sim"
-
-
-def core_clock_signal(dut, variant: VariantConfig):
-    """Return the 32.000 kHz core clock signal (`dut.clk` for TT, `dut.u_dut.gclk` for ISHI-KAI)."""
-    if variant.name == "tt":
-        return dut.clk
-    return dut.u_dut.gclk
-
-
-class TopDutAdapter:
-    """Unified, GL/SDF-safe async adapter for both `tt` and `ishikai` DUTs inside cocotb."""
-
-    def __init__(self, dut, variant: VariantConfig, *, vdd: float | None = None) -> None:
-        self.dut = dut
-        self.variant = variant
-        self.vdd = variant.vdd if vdd is None else vdd
-        self.adc = R2RAdcModel(dut, drive_handle=dut.ua_in, expected_channels=4, vdd=self.vdd)
-        self.dac = R2RDacModel(dut, expected_channels=variant.n_dacs, vdd=self.vdd)
-        self.core_clk = core_clock_signal(dut, variant)
-        self.is_gates = is_gates_mode()
-        self.is_sdf = is_sdf_mode()
-
-    async def init_in_reset(
-        self,
-        *,
-        dac0_sel: int = 0,
-        dac1_sel: int = 1,
-        side: int = 0,
-        ena_during_reset: bool | None = None,
-    ) -> None:
-        """Start the DUT clock and hold `rst_n = 0` for 4 input-clock cycles."""
-        clock = Clock(self.dut.clk, self.variant.clk_period_ps, unit="ps", impl="gpi")
-        cocotb.start_soon(clock.start())
-        self.dut.rst_n.value = 0
-        self.dut.ua_in.value = 0
-        if self.variant.name == "tt":
-            self.dut.ena.value = 1 if ena_during_reset is None else int(ena_during_reset)
-            self.dut.ui_in.value = pack_tt_ui(dac0_sel, dac1_sel)
-            self.dut.uio_in.value = 0
-        else:
-            self.dut.ena.value = 0 if ena_during_reset is None else int(ena_during_reset)
-            self.dut.step_in.value = 0
-            self.dut.step_mode.value = 0
-            self.dut.t_reset.value = 0
-            self.dut.side.value = side & 0x3
-        await ClockCycles(self.dut.clk, 4)
-
-    async def release_reset(self, *, enable: bool = True) -> None:
-        """Release `rst_n` on `FallingEdge(dut.clk)` (SDF-safe) and optionally assert `ena`."""
-        await FallingEdge(self.dut.clk)
-        self.dut.rst_n.value = 1
-        if self.variant.name == "ishikai":
-            await FallingEdge(self.dut.clk)
-            self.dut.ena.value = 1 if enable else 0
-        elif not enable:
-            self.dut.ena.value = 0
-
-    async def set_ena(self, value: int) -> None:
-        """Drive `ena` cleanly on `FallingEdge(dut.clk)`."""
-        await FallingEdge(self.dut.clk)
-        self.dut.ena.value = value
-
-    async def wait_core_ticks(self, count: int) -> None:
-        """Advance `count` 32.000 kHz core clock rising edges."""
-        for _ in range(count):
-            await RisingEdge(self.core_clk)
-
-    async def wait_frames(self, num_frames: int) -> None:
-        """Advance `num_frames` 8 kHz audio frames (`4 * num_frames` core ticks)."""
-        await self.wait_core_ticks(num_frames * SAMPLE_TICKS)
-
-    def read_ua_msbs(self) -> list[int]:
-        """Read DAC MSB bits directly from `dut.ua[4..]` (TT only; ISHI-KAI exposes `u_r2r`)."""
-        if self.variant.name == "tt":
-            return [int(self.dut.ua.value[4]), int(self.dut.ua.value[5])]
-        return [(c >> 7) & 1 for c in self.dac.codes()]
-
-    def has_pcm_bus(self) -> bool:
-        """True on ISHI-KAI RTL (fails loudly if `pcm_bus` is missing); False in GL or TT."""
-        if self.variant.name != "ishikai" or self.is_gates:
-            return False
-        assert hasattr(self.dut.u_dut, "pcm_bus"), (
-            "[ishikai] Expected dut.u_dut.pcm_bus to be exposed in RTL "
-            "(check test/verilator.vlt public_flat_rd)"
-        )
-        return True
-
-
-class TransportHarness:
-    """Unified golden-checked transport harness for both `tt` and `ishikai` (RTL & GL/SDF-safe)."""
-
-    def __init__(
-        self,
-        dut,
-        variant: VariantConfig,
-        *,
-        dac0_sel: int = 0,
-        dac1_sel: int = 1,
-        enable: bool = True,
-    ) -> None:
-        self.dut = dut
-        self.variant = variant
-        self.dac0_sel = dac0_sel
-        self.dac1_sel = dac1_sel
-        self._enable = enable
-        self.adapter = TopDutAdapter(dut, variant)
-        self.adc = self.adapter.adc
-        self.dac = self.adapter.dac
-        self.tick = 0
-        self.t = 0
-        self._active_params = INIT_PARAMS
-        self._in_flight_params = INIT_PARAMS
-        self._sweep_params = INIT_PARAMS
-        self._held_pcm = [0] * 24
-        self._step_ff0 = False
-        self._step_ff1 = False
-        self._step_prev = False
-        self._mode_ff0 = False
-        self._mode_ff1 = False
-        self._trst_ff0 = False
-        self._trst_ff1 = False
-        self._side_ff0 = 0
-        self._side_ff1 = 0
-        self.seen_grains: set[int] = set()
-
-    def reset_golden_state(self) -> None:
-        self.tick = 0
-        self.t = 0
-        self._active_params = INIT_PARAMS
-        self._in_flight_params = INIT_PARAMS
-        self._sweep_params = INIT_PARAMS
-        self._held_pcm = [0] * 24
-        self._step_ff0 = self._step_ff1 = self._step_prev = False
-        self._mode_ff0 = self._mode_ff1 = False
-        self._trst_ff0 = self._trst_ff1 = False
-        self._side_ff0 = self._side_ff1 = 0
-        self.seen_grains.clear()
-
-    async def __aenter__(self) -> TransportHarness:
-        await self.adapter.init_in_reset(dac0_sel=self.dac0_sel, dac1_sel=self.dac1_sel)
-        self.adc.set_codes(list(INIT_PARAMS))
-        if self._enable:
-            self.adc.start()
-        await self.adapter.release_reset(enable=self._enable)
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        self.adc.stop()
-
-    def set_knobs(self, params: tuple[int, int, int, int]) -> None:
-        self._sweep_params = params
-        self.adc.set_codes(list(params))
-
-    async def run_ticks(
-        self,
-        count: int,
-        *,
-        step_mode: bool = False,
-        short_step: bool = False,
-        hold_step: bool = False,
-        step_in: bool = False,
-        short_rst: bool = False,
-        hold_rst: bool = False,
-        t_reset: bool = False,
-        side: int = 0,
-    ) -> None:
-        """Advance `count` 32.000 kHz core ticks checking DACs (+ `uo_out` / RTL `pcm_bus`) bit-exact."""
-        step_val = step_in or short_step or hold_step
-        trst_val = t_reset or short_rst or hold_rst
-        sample_ns = 500
-
-        for _ in range(count):
-            if self.variant.name == "tt":
-                self.dut.ui_in.value = pack_tt_ui(
-                    self.dac0_sel, self.dac1_sel, step_mode=step_mode, step_in=step_val
-                )
-                self.dut.uio_in.value = 1 if trst_val else 0
-            else:
-                self.dut.step_in.value = 1 if step_val else 0
-                self.dut.step_mode.value = 1 if step_mode else 0
-                self.dut.t_reset.value = 1 if trst_val else 0
-                self.dut.side.value = side & 0x3
-
-            await Timer(sample_ns, unit="ns")
-
-            got_dacs = self.dac.codes()
-            if self.variant.name == "tt":
-                exp_dacs = [self._held_pcm[self.dac0_sel], self._held_pcm[self.dac1_sel]]
-                assert got_dacs == exp_dacs, (
-                    f"[tt] Transport DAC mismatch at tick={self.tick} t=0x{self.t:08x}: "
-                    f"got {got_dacs}, expected {exp_dacs}"
-                )
-                got_uo = int(self.dut.uo_out.value)
-                assert got_uo == exp_dacs[0], (
-                    f"[tt] Transport uo_out mismatch at tick={self.tick} t=0x{self.t:08x}: "
-                    f"got 0x{got_uo:02x}, expected 0x{exp_dacs[0]:02x}"
-                )
-            else:
-                if self.adapter.has_pcm_bus():
-                    got_pcm = unpack_pcm_bus(int(self.dut.u_dut.pcm_bus.value))
-                    assert got_pcm == self._held_pcm, (
-                        f"[ishikai] PCM mismatch at tick={self.tick} t=0x{self.t:08x}: "
-                        f"got {got_pcm}, expected {self._held_pcm}"
-                    )
-                exp_dacs = side_dacs(self._held_pcm, self._side_ff1)
-                assert got_dacs == exp_dacs, (
-                    f"[ishikai] 8-DAC mismatch (side_sync={self._side_ff1}) "
-                    f"at tick={self.tick} t=0x{self.t:08x}: got {got_dacs}, expected {exp_dacs}"
-                )
-
-            self.seen_grains.add((self.t >> 8) & 0xFFFFFF)
-
-            await RisingEdge(self.adapter.core_clk)
-
-            step_rising = self._step_ff1 and not self._step_prev
-            step_mode_now = self._mode_ff1
-            t_rst_now = self._trst_ff1
-
-            if (self.tick % 16) == 0:
-                if self.tick > 0:
-                    self._active_params = self._in_flight_params
-                self._in_flight_params = self._sweep_params
-
-            sample_tick = (self.tick % 4) == 3
-            if sample_tick:
-                self._held_pcm = eval_tracks_24(self.t, *self._active_params)
-
-            if t_rst_now:
-                self.t = 0
-            elif step_mode_now:
-                grain = ((self.t >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
-                osc = ((self.t & 0xFF) + (1 if sample_tick else 0)) & 0xFF
-                self.t = (grain << 8) | osc
-            else:
-                self.t = (self.t + (1 if sample_tick else 0)) & 0xFFFFFFFF
-
-            self._step_prev = self._step_ff1
-            self._step_ff1 = self._step_ff0
-            self._step_ff0 = step_val
-            self._mode_ff1 = self._mode_ff0
-            self._mode_ff0 = step_mode
-            self._trst_ff1 = self._trst_ff0
-            self._trst_ff0 = trst_val
-            self._side_ff1 = self._side_ff0
-            self._side_ff0 = side & 0x3
-            self.tick += 1
-
-            await FallingEdge(self.dut.clk)

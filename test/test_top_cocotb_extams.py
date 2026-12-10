@@ -7,13 +7,10 @@ Enforces live `libngspice0` co-simulation with zero silent skips:
   - `test_dac_ams_dc_vs_tran[tt|ishikai]` (256-code monotonic DC LUT vs 3 live transient windows)
   - `test_dac_ams_pvt[tt|ishikai]` (3.3 V TT corners / 5.0 V ISHI-KAI corners + 127/128 MSB carry)
   - `test_adc_ams_pvt[tt|ishikai]` (15-trip DNL/INL + live 2-sweep transient across PVT corners)
-  - `test_wav_ams[tt|ishikai]` (256-code monotonic DC LUT + 8-bit/16-bit AMS WAV parity + SPEF)
 """
 
 from __future__ import annotations
 
-import filecmp
-import math
 import os
 from pathlib import Path
 import sys
@@ -30,26 +27,20 @@ for _p in (TEST_DIR, SRC_DIR):
 
 import analog  # noqa: E402
 from analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge  # noqa: E402
-from formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
-from sim_utils import (  # noqa: E402
+from formulas import eval_tracks_24  # noqa: E402
+from harness import TopDutAdapter, current_variant  # noqa: E402
+from runner import (  # noqa: E402
     CORE_PERIOD_PS,
     INIT_PARAMS,
-    SAMPLE_RATE,
     SAMPLE_TICKS,
     VARIANT_NAMES,
     VARIANTS,
-    TopDutAdapter,
-    current_variant,
-    is_gates_mode,
     pack_tt_ui,
     resolve_variant_spef,
     run_cocotb_test,
     side_dacs,
     sim_suffix,
-    write_wav,
-    write_wav_16bit,
 )
-from test_top_cocotb import capture_wav_frame  # noqa: E402
 
 pytestmark = [pytest.mark.cocotb, pytest.mark.cocotb_extams]
 
@@ -659,88 +650,6 @@ async def cocotb_adc_ams_pvt(
     )
 
 
-@cocotb.test()
-async def cocotb_wav_ams(dut):
-    """Verify 256-code monotonic DC LUT + render/verify 8-bit & 16-bit AMS WAVs at variant VDD."""
-    variant = current_variant()
-    num_samples = int(os.environ["WAV_NUM_SAMPLES"])
-    suffix = sim_suffix()
-    spef_path = resolve_variant_spef(variant)
-
-    adapter = TopDutAdapter(dut, variant)
-    await adapter.init_in_reset(dac0_sel=0, dac1_sel=1, side=0)
-    ams = DacAmsBridge.create(
-        dut,
-        expected_channels=variant.n_dacs,
-        vdd=variant.vdd,
-        spef_path=spef_path,
-        auto_spef=False,
-        out_nets=variant.dac_out_nets,
-    )
-    assert ams is not None, f"[{variant.name}] AMS_NGSPICE=1 required: DacAmsBridge returned None"
-
-    dac_luts = _get_dac_dc_luts(ams)
-    adapter.adc.set_codes(list(INIT_PARAMS))
-    adapter.adc.start()
-
-    captured = [bytearray() for _ in range(variant.n_tracks)]
-    try:
-        await adapter.release_reset(enable=True)
-        for tick in range(SAMPLE_TICKS):
-            if variant.name == "ishikai":
-                await FallingEdge(dut.clk)
-                dut.side.value = 1 if tick == 3 else 0
-            await RisingEdge(adapter.core_clk)
-
-        for _ in range(num_samples):
-            frame, _ = await capture_wav_frame(adapter)
-            for idx, sample in enumerate(frame):
-                captured[idx].append(sample)
-    finally:
-        adapter.adc.stop()
-
-    golden = [bytearray() for _ in range(variant.n_tracks)]
-    for t in range(num_samples):
-        vals = eval_tracks_24(t, *INIT_PARAMS)
-        for idx in range(variant.n_tracks):
-            golden[idx].append(vals[idx])
-
-    out_dir = TEST_DIR / "output" / variant.name
-    lsb = ams.vdd / 256.0
-    max_ams_err_lsb = 0.0
-    sum_sq_err_lsb = 0.0
-    total_ams_pts = 0
-
-    for idx in range(variant.n_tracks):
-        stem = f"{idx:02d}_{TRACK_NAMES_24[idx]}"
-        golden_wav = out_dir / f"{stem}_golden.wav"
-        write_wav(golden_wav, bytes(golden[idx]))
-
-        dac_ch = idx % variant.n_dacs
-        v_track: list[float] = []
-        for code in captured[idx]:
-            v_val = dac_luts[dac_ch][code]
-            v_track.append(v_val)
-            err = abs(v_val - code * lsb) / lsb
-            max_ams_err_lsb = max(max_ams_err_lsb, err)
-            sum_sq_err_lsb += err * err
-            total_ams_pts += 1
-
-        ams_wav = out_dir / f"{stem}_{suffix}_ams.wav"
-        write_wav(ams_wav, bytes([max(0, min(255, round(v / lsb))) for v in v_track]))
-        write_wav_16bit(out_dir / f"{stem}_{suffix}_ams_16bit.wav", v_track, vdd=ams.vdd)
-        assert filecmp.cmp(ams_wav, golden_wav, shallow=False), (
-            f"[{variant.name}] {ams_wav.name} differs from {golden_wav.name}"
-        )
-
-    rms_err_lsb = math.sqrt(sum_sq_err_lsb / total_ams_pts)
-    dut._log.info(
-        f"[{variant.name}] Verified {variant.n_tracks} AMS track WAVs x {num_samples} samples "
-        f"({num_samples / SAMPLE_RATE:.3f}s @ {SAMPLE_RATE} Hz, {ams.vdd:.1f}V, {suffix}): "
-        f"max|V_ams - V_ideal|={max_ams_err_lsb:.4f} LSB, rms={rms_err_lsb:.4f} LSB -> {out_dir}"
-    )
-
-
 @pytest.mark.parametrize("variant", VARIANT_NAMES)
 def test_mixed_signal_ams_end_to_end(variant: str) -> None:
     """Run live `MixedSignalAmsBridge` end-to-end sweep + clamps + `analog_vcd` for `variant`."""
@@ -788,21 +697,4 @@ def test_adc_ams_pvt(variant: str) -> None:
         test_filter="cocotb_adc_ams_pvt",
         min_tests=n_corners,
         extra_env={"AMS_NGSPICE": "1"},
-    )
-
-
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_wav_ams(variant: str) -> None:
-    """Render and golden-verify 8-bit & 16-bit AMS WAVs at variant VDD (+ optional SPEF)."""
-    cfg = VARIANTS[variant]
-    sim = os.environ.get("SIM", "verilator").strip() or "verilator"
-    gates = is_gates_mode()
-    default_samples = cfg.default_wav_samples(sim=sim, gates=gates)
-    num_samples = int(os.environ.get("NUM_SAMPLES", str(default_samples)))
-    run_cocotb_test(
-        variant,
-        test_module="test_top_cocotb_extams",
-        test_filter="cocotb_wav_ams",
-        min_tests=1,
-        extra_env={"AMS_NGSPICE": "1", "WAV_NUM_SAMPLES": str(num_samples)},
     )

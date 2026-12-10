@@ -14,7 +14,7 @@ from cocotb_tools.check_results import get_results
 from cocotb_tools.runner import get_runner
 import pytest
 
-from sim_utils import patched_environ
+from runner import patched_environ
 
 pytestmark = pytest.mark.cocotb
 

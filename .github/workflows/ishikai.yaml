@@ -93,6 +93,7 @@ jobs:
           uv run pytest \
             test/test_top_cocotb.py \
             test/test_ishikai_cocotb.py \
+            test/test_wav_cocotb.py \
             -k "ishikai" \
             --junitxml=test/results_ishikai_rtl.xml \
             -v
@@ -210,6 +211,7 @@ jobs:
           uv run pytest \
             test/test_top_cocotb.py \
             test/test_ishikai_cocotb.py \
+            test/test_wav_cocotb.py \
             -k "ishikai" \
             --junitxml=test/results_ishikai_gl_verilator.xml \
             -v
@@ -297,6 +299,7 @@ jobs:
         run: |
           uv run pytest \
             test/test_top_cocotb_extams.py \
+            test/test_wav_cocotb_extams.py \
             -k "ishikai" \
             --junitxml=test/results_ishikai_ams.xml \
             -v
