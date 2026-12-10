@@ -71,6 +71,9 @@ jobs:
       - name: Setup Magic
         uses: ./.github/actions/setup-magic
 
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
       - name: Install ngspice
         run: |
           sudo apt-get update

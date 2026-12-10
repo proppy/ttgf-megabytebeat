@@ -28,7 +28,7 @@ module tb ();
   wire [7:0] uio_oe;
   wire [7:0] ua;
   assign ua[3:0] = ua_in;
-`ifdef GL_TEST
+`ifdef USE_POWER_PINS
   wire VPWR = 1'b1;
   wire VGND = 1'b0;
 `endif
@@ -36,7 +36,7 @@ module tb ();
   tt_um_proppy_megabytebeat tt_um_proppy_megabytebeat0 (
 
       // Include power ports for the Gate Level test:
-`ifdef GL_TEST
+`ifdef USE_POWER_PINS
       .VPWR(VPWR),
       .VGND(VGND),
 `endif

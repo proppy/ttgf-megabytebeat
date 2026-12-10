@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import sys
 import wave
 
@@ -63,6 +64,7 @@ class VariantConfig:
     rtl_env: str
     rtl_default: Path
     gl_netlist_default: Path
+    gl_netlist_nl_default: Path | None
     spef_default: Path
     wav_samples_rtl_verilator: int
     wav_samples_gl_verilator: int
@@ -91,6 +93,7 @@ VARIANTS: dict[str, VariantConfig] = {
         rtl_env="TT_CORE_RTL",
         rtl_default=SRC_DIR / "megabytebeat.sv",
         gl_netlist_default=TEST_DIR / "gate_level_netlist.v",
+        gl_netlist_nl_default=None,
         spef_default=REPO_ROOT / "gen/final/spef",
         wav_samples_rtl_verilator=8 * SAMPLE_RATE,
         wav_samples_gl_verilator=256,
@@ -119,6 +122,7 @@ VARIANTS: dict[str, VariantConfig] = {
         rtl_env="ISHIKAI_CORE_RTL",
         rtl_default=SRC_DIR / "megabytebeat.v",
         gl_netlist_default=ISHIKAI_DIR / "final/pnl/megabytebeat_macro.pnl.v",
+        gl_netlist_nl_default=ISHIKAI_DIR / "final/nl/megabytebeat_macro.nl.v",
         spef_default=ISHIKAI_DIR / "final/spef",
         wav_samples_rtl_verilator=256,
         wav_samples_gl_verilator=64,
@@ -309,6 +313,16 @@ def _resolve_file(env_var: str, default_path: Path, hint: str) -> Path:
     return path
 
 
+def _netlist_has_power_pins(netlist: Path, dut_module: str) -> bool:
+    """Return True iff `dut_module` in `netlist` declares power/ground ports (`VDD_BB`/`VPWR`/etc.)."""
+    with netlist.open("r", errors="replace") as fh:
+        head = fh.read(16384)
+    match = re.search(rf"\bmodule\s+{re.escape(dut_module)}\s*\(([^;]*?)\)\s*;", head, re.DOTALL)
+    if not match:
+        return True
+    return bool(re.search(r"\b(?:VDD_BB|VPWR|VGND|VSS)\b", match.group(1)))
+
+
 def resolve_variant_sources(
     variant: VariantConfig,
     *,
@@ -336,7 +350,16 @@ def resolve_variant_sources(
 
         if gl_netlist is None:
             env_nl = os.environ.get("GL_NETLIST", "").strip()
-            gl_netlist = Path(env_nl) if env_nl else variant.gl_netlist_default
+            if env_nl:
+                gl_netlist = Path(env_nl)
+            elif (
+                sim == "verilator"
+                and variant.gl_netlist_nl_default is not None
+                and variant.gl_netlist_nl_default.is_file()
+            ):
+                gl_netlist = variant.gl_netlist_nl_default
+            else:
+                gl_netlist = variant.gl_netlist_default
         if not gl_netlist.is_file():
             raise FileNotFoundError(
                 f"Missing gate-level netlist for {variant.name}: {gl_netlist} (set GL_NETLIST)"
@@ -412,10 +435,12 @@ def ensure_sim_build(
 ) -> Path:
     """Compile (once per pytest session & unique config) into an isolated `test/sim_build/` dir."""
     sources, key_rtl = resolve_variant_sources(variant, sim=sim, gates=gates, gl_netlist=gl_netlist)
+    use_power_pins = gates and _netlist_has_power_pins(key_rtl[0], variant.dut_module)
     cache_key = (
         variant.name,
         sim,
         gates,
+        use_power_pins,
         sdf_timing or "",
         str(sdf_path) if sdf_path is not None else "",
         str(gl_netlist.resolve()) if gl_netlist is not None else "",
@@ -428,7 +453,7 @@ def ensure_sim_build(
     if sdf_path is not None:
         mode = f"gl_sdf_{sdf_timing}"
     elif gates:
-        mode = "gl"
+        mode = "gl" if use_power_pins else "gl_nl"
     else:
         mode = "rtl"
     if waves:
@@ -440,7 +465,8 @@ def ensure_sim_build(
 
     if gates:
         defines["GL_TEST"] = 1
-        defines["USE_POWER_PINS"] = 1
+        if use_power_pins:
+            defines["USE_POWER_PINS"] = 1
         if sdf_path is not None:
             defines["SDF_ANNOTATE"] = 1
             build_args.extend(["-gspecify", f"-T{sdf_timing}"])

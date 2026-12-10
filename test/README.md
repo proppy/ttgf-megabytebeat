@@ -45,9 +45,9 @@ Gate-Level & SDF GL simulation:
 # Tiny Tapeout Verilator GL + 3.3 V AMS (uses test/gate_level_netlist.v by default)
 PDK_ROOT=~/.ciel GATES=yes SIM=verilator AMS_NGSPICE=1 uv run pytest test/test_top_cocotb.py test/test_tt_cocotb.py test/test_top_cocotb_extams.py -k tt -v
 
-# ISHI-KAI Verilator GL + 5.0 V AMS (with post-PnR SPEF)
+# ISHI-KAI Verilator GL + 5.0 V AMS (with post-PnR SPEF; uses unpowered .nl.v for 2-state Verilator)
 PDK_ROOT=~/.ciel GATES=yes SIM=verilator AMS_NGSPICE=1 \
-  GL_NETLIST=ishikai/final/pnl/megabytebeat_macro.pnl.v \
+  GL_NETLIST=ishikai/final/nl/megabytebeat_macro.nl.v \
   SPEF_FILE=ishikai/final/spef \
   uv run pytest test/test_top_cocotb_extams.py -k ishikai -v
 

@@ -155,6 +155,7 @@ jobs:
             gen/adc/r2r_ladder_4bit_sum.pex.spice
             gen/dac/r2r_ladder_8bit.spice
             gen/dac/r2r_ladder_8bit.pex.spice
+            ishikai/final/nl/megabytebeat_macro.nl.v
             ishikai/final/pnl/megabytebeat_macro.pnl.v
             ishikai/final/spef/**/*.spef
             ishikai/final/sdf/max_ss_125C_4v50/*.sdf
@@ -197,14 +198,14 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI post-PnR Verilator GL tests (megabytebeat_macro.pnl.v)
+      - name: Run ISHI-KAI post-PnR Verilator GL tests (megabytebeat_macro.nl.v)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           GATES: "yes"
           SIM: verilator
           AMS_NGSPICE: "0"
           WAVES: "0"
-          GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
+          GL_NETLIST: ishikai/final/nl/megabytebeat_macro.nl.v
         run: |
           uv run pytest \
             test/test_top_cocotb.py \
@@ -213,7 +214,7 @@ jobs:
             --junitxml=test/results_ishikai_gl_verilator.xml \
             -v
 
-      - name: Run ISHI-KAI post-PnR 4-state Icarus GL & SDF GL (max_ss_125C_4v50 & min_ff_n40C_5v50)
+      - name: Run ISHI-KAI post-PnR 4-state Icarus GL & SDF GL (megabytebeat_macro.pnl.v, max_ss & min_ff)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           GATES: "yes"
@@ -290,7 +291,7 @@ jobs:
           GATES: "yes"
           SIM: verilator
           AMS_NGSPICE: "1"
-          GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
+          GL_NETLIST: ishikai/final/nl/megabytebeat_macro.nl.v
           SPEF_FILE: ishikai/final/spef
           WAVES: "0"
         run: |

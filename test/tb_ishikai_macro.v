@@ -20,13 +20,13 @@ module ishikai_macro_tb (
 );
     wire [11:0] ua;
     assign ua[3:0] = ua_in;
-`ifdef GL_TEST
+`ifdef USE_POWER_PINS
     wire VDD_BB = 1'b1;
     wire VSS    = 1'b0;
 `endif
 
     megabytebeat_macro u_dut (
-`ifdef GL_TEST
+`ifdef USE_POWER_PINS
         .VDD_BB     (VDD_BB),
         .VSS        (VSS),
 `endif
