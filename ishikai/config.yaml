@@ -8,10 +8,12 @@ meta:
 
 DESIGN_NAME: megabytebeat_macro
 VERILOG_FILES:
+  - dir::../src/adc_ramp_8b.v
   - dir::../src/clk_div.v
   - dir::../src/input_sync.v
   - dir::../src/megabytebeat.v
   - dir::../src/sc_adc_ramp_1ch_4b.v
+  - dir::../src/sc_adc_ramp_1ch_8b.v
   - dir::../src/sc_r2r_dac_8bit.v
   - dir::megabytebeat_macro.sv
 
@@ -24,11 +26,11 @@ VDD_NETS:
 GND_NETS:
   - VSS
 
-# Clock: 8.000 MHz (/250 clock-gated to 32.000 kHz core tick -> 2.000 kHz ADC refresh; /4 = 8000.000 Hz audio)
+# Clock: 8.000 MHz (/25 -> 320.000 kHz gclk_adc; /250 -> 32.000 kHz gclk -> 8000.000 Hz audio)
 CLOCK_PORT: clk
 CLOCK_PERIOD: 125.0
 
-# Floorplan: 960 x 960 um (VDD_BB mixed-signal macro with 4x 4-bit ramp ADC + 2x 8-bit R-2R DAC)
+# Floorplan: 960 x 960 um (VDD_BB mixed-signal macro with 4x 4-bit + 4x 8-bit ramp ADC + 8x 8-bit R-2R DAC)
 FP_SIZING: absolute
 DIE_AREA: [0, 0, 960, 960]
 CORE_AREA: [30, 30, 930, 930]
@@ -36,7 +38,7 @@ FP_PIN_ORDER_CFG: dir::pin_order.cfg
 FP_MACRO_HORIZONTAL_HALO: 4.8
 FP_MACRO_VERTICAL_HALO: 4.0
 
-# 4x passive ramp ADC ladders near West ua[0..3] + 2x passive R-2R DAC ladders near East ua[4..5]
+# 4x 4-bit + 4x 8-bit passive ramp ADC ladders near West ua[0..3,12..15] + 8x passive R-2R DAC ladders near East ua[4..11]
 MACROS:
   r2r_ladder_4bit_sum:
     gds:
@@ -50,6 +52,18 @@ MACROS:
         - dir::../gen/adc/r2r_ladder_4bit_sum.lib
     spice:
       - dir::../gen/adc/r2r_ladder_4bit_sum.spice
+  r2r_ladder_8bit_sum:
+    gds:
+      - dir::../gen/adc/r2r_ladder_8bit_sum.gds
+    lef:
+      - dir::../gen/adc/r2r_ladder_8bit_sum.lef
+    vh:
+      - dir::../src/r2r_ladder_8bit_sum.v
+    lib:
+      "*":
+        - dir::../gen/adc/r2r_ladder_8bit_sum.lib
+    spice:
+      - dir::../gen/adc/r2r_ladder_8bit_sum.spice
   r2r_ladder_8bit:
     gds:
       - dir::../gen/dac/r2r_ladder_8bit.gds
@@ -89,12 +103,13 @@ PDN_HPITCH: 60
 PDN_ENABLE_PINS: True
 
 # Protect analog nets/drivers/comparators and padring tie outputs from OpenROAD Resizer
-# (u_icg is preserved by Yosys (* keep *), skipped by OpenROAD Resizer as a clock gate/clock net,
-#  and intentionally omitted from RSZ_DONT_TOUCH_RX so OpenROAD can repair clk_en -> u_icg/E)
+# (u_icg / u_icg_adc are preserved by Yosys (* keep *), skipped by OpenROAD Resizer as clock gates/nets,
+#  and intentionally omitted from RSZ_DONT_TOUCH_RX so OpenROAD can repair clk_en -> u_icg*/E)
 IGNORE_DISCONNECTED_MODULES:
   - r2r_ladder_8bit
   - r2r_ladder_4bit_sum
-RSZ_DONT_TOUCH_RX: ".*(u_tiel|u_tieh|u_bufh|u_bufl|u_term|u_buf|u_inv|u_cmp|u_r2r|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|^ua\\[).*"
+  - r2r_ladder_8bit_sum
+RSZ_DONT_TOUCH_RX: ".*(u_tiel|u_tieh|u_bufh|u_bufl|u_term|u_buf|u_inv|u_cmp|u_r2r|term_tie|pre_drv|term_drv|in_drv|vsum|cmp_lo|cmp_raw|cmp_mid|^ua\\[).*"
 DESIGN_REPAIR_BUFFER_OUTPUT_PORTS: False
 EXTRA_EXCLUDED_CELLS:
   - gf180mcu_fd_sc_mcu7t5v0__dlya_1
@@ -123,7 +138,7 @@ DEFAULT_CORNER: nom_ss_125C_4v50
 DESIGN_REPAIR_MAX_SLEW_PCT: 40
 RUN_POST_GRT_DESIGN_REPAIR: True
 RUN_POST_GRT_RESIZER_TIMING: True
-GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 30
+GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 35
 GRT_DESIGN_REPAIR_MAX_CAP_PCT: 20
 CTS_DISTANCE_BETWEEN_BUFFERS: 80
 CTS_SINK_CLUSTERING_SIZE: 8

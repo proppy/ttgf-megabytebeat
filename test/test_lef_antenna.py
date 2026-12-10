@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 import sys
@@ -201,3 +202,179 @@ def test_inout_pin_emits_both_antenna_areas() -> None:
     assert pin.gate_areas == ("0",)
     assert pin.diff_areas == ("0",)
     assert pin.layer == "Metal2"
+
+
+def test_adc8_lef_antenna_properties() -> None:
+    """Verify `r2r_ladder_8bit_sum` LEF emits exact envelope and zero antenna areas on all 11 pins."""
+    _, cell, _ = adc.build_adc(bits=8)
+    assert cell.name == "r2r_ladder_8bit_sum"
+    assert math.isclose(cell.info["width"], 70.0)
+    assert math.isclose(cell.info["height"], 26.32)
+
+    lef_text = analog.export_lef(cell)
+    _assert_macro_envelope(lef_text, "r2r_ladder_8bit_sum")
+    lines = lef_text.splitlines()
+    assert "  SIZE 70.000 BY 26.320 ;" in lines
+    assert "  SYMMETRY X Y ;" in lines
+
+    pins = _parse_lef_pins(lef_text)
+    expected_inputs = {"term", *(f"in[{b}]" for b in range(8)), "sum_in"}
+    expected_outputs = {"out"}
+    assert set(pins) == expected_inputs | expected_outputs
+
+    for name in expected_inputs:
+        pin = pins[name]
+        assert pin.direction == "INPUT"
+        assert pin.gate_areas == ("0",)
+        assert pin.diff_areas == ()
+        assert pin.layer == "Metal2"
+
+    for name in expected_outputs:
+        pin = pins[name]
+        assert pin.direction == "OUTPUT"
+        assert pin.gate_areas == ()
+        assert pin.diff_areas == ("0",)
+        assert pin.layer == "Metal2"
+
+
+def _write_mock_mixed_spef(
+    path: Path,
+    *,
+    omit_adc8_vsum_ch: int | None = None,
+    omit_top_net: str | None = None,
+    adc4_drv_r: float = 10.0,
+    adc8_drv_r: float = 35.0,
+) -> Path:
+    """Write a minimal IEEE 1481 SPEF with 5x 8b DAC + 4x 4b ADC + 4x 8b ADC nets."""
+    nets: list[tuple[str, float, float]] = []
+
+    def _escape(name: str) -> str:
+        return name.replace("[", r"\[").replace("]", r"\]")
+
+    def _inst_name(base: str, ch: int) -> str:
+        return f"{base}_inst" if ch == 0 else f"{base}__{ch}_inst"
+
+    # Top-level analog pins ua[0..12]
+    for ch in range(4):
+        nets.append((f"ua[{ch}]", 30.0 + ch, 0.012))
+    for ch in range(5):
+        nets.append((f"ua[{4 + ch}]", 40.0 + ch, 0.015))
+    for ch in range(4):
+        nets.append((f"ua[{9 + ch}]", 55.0 + ch, 0.016))
+
+    # 5x 8-bit DACs (in_drv[0..7] + term_drv, NO vsum)
+    for ch in range(5):
+        pfx = f"u_megabytebeat.{_inst_name('r2r_dac', ch)}"
+        nets.append((f"{pfx}.term_drv", 18.0 + ch, 0.010))
+        for b in range(8):
+            nets.append((f"{pfx}.in_drv[{b}]", 20.0 + ch, 0.011))
+
+    # 4x 4-bit ADCs (in_drv[0..3] + term_drv + vsum)
+    for ch in range(4):
+        pfx = f"u_megabytebeat.{_inst_name('adc_ramp', ch)}"
+        nets.append((f"{pfx}.term_drv", adc4_drv_r + ch, 0.009))
+        for b in range(4):
+            nets.append((f"{pfx}.in_drv[{b}]", adc4_drv_r + ch, 0.009))
+        nets.append((f"{pfx}.vsum", 15.0 + ch, 0.002))
+
+    # 4x 8-bit ADCs (in_drv[0..7] + term_drv + vsum)
+    for ch in range(4):
+        pfx = f"u_adc_ramp_8b.{_inst_name('adc_ramp_8b', ch)}"
+        nets.append((f"{pfx}.term_drv", adc8_drv_r + ch, 0.010))
+        for b in range(8):
+            nets.append((f"{pfx}.in_drv[{b}]", adc8_drv_r + ch, 0.010))
+        if omit_adc8_vsum_ch != ch:
+            nets.append((f"{pfx}.vsum", 18.0 + ch, 0.003))
+
+    if omit_top_net is not None:
+        nets = [item for item in nets if item[0] != omit_top_net]
+
+    lines = [
+        '*SPEF "IEEE 1481-1999"',
+        "*C_UNIT 1 PF",
+        "*R_UNIT 1 OHM",
+        "*NAME_MAP",
+    ]
+    for idx, (net, _, _) in enumerate(nets, start=1):
+        lines.append(f"*{idx} {_escape(net)}")
+    for idx, (_, r_ohm, c_pf) in enumerate(nets, start=1):
+        lines.extend(
+            [
+                f"*D_NET *{idx} {c_pf:.6f}",
+                "*RES",
+                f"1 *{idx}:1 *{idx}:2 {r_ohm:.4f}",
+                "*END",
+            ]
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_spef_disambiguation_dac8_adc4_adc8(tmp_path: Path) -> None:
+    """Verify DAC8, ADC4, and ADC8 SPEF checkers disambiguate cleanly via `vsum`."""
+    spef = _write_mock_mixed_spef(tmp_path / "mixed.spef")
+
+    dac_res = dac.check_dac_parasitics(spef, channels=5, out_nets=[f"ua[{i}]" for i in range(4, 9)])
+    assert dac_res.ok, dac_res.violations
+    assert len(dac_res.channels) == 5
+    for ch in range(5):
+        assert dac_res.channels[ch].out_net == f"ua[{4 + ch}]"
+        assert math.isclose(dac_res.channels[ch].out_rc[0], 40.0 + ch)
+        assert math.isclose(dac_res.channels[ch].bit_rc[0][0], 20.0 + ch)
+
+    adc4_res = adc.check_adc_parasitics(spef, channels=4, bits=4)
+    assert adc4_res.ok, adc4_res.violations
+    assert len(adc4_res.channels) == 4
+    for ch in range(4):
+        assert adc4_res.channels[ch].in_net == f"ua[{ch}]"
+        assert len(adc4_res.channels[ch].bit_rc) == 4
+        assert math.isclose(adc4_res.channels[ch].bit_rc[0][0], 10.0 + ch)
+
+    adc8_res = adc.check_adc_parasitics(
+        spef, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
+    )
+    assert adc8_res.ok, adc8_res.violations
+    assert len(adc8_res.channels) == 4
+    for ch in range(4):
+        assert adc8_res.channels[ch].in_net == f"ua[{9 + ch}]"
+        assert len(adc8_res.channels[ch].bit_rc) == 8
+        assert math.isclose(adc8_res.channels[ch].bit_rc[0][0], 35.0 + ch)
+
+
+def test_spef_disambiguation_negative_and_thresholds(tmp_path: Path) -> None:
+    """Verify missing `vsum`, tighter 8-bit driver R budget (60 Ohm), and missing/bad `in_nets` fail."""
+    # Missing vsum on one 8-bit ADC breaks both ADC8 (found 3) and DAC8 (found 6).
+    spef_no_vsum = _write_mock_mixed_spef(tmp_path / "no_vsum.spef", omit_adc8_vsum_ch=2)
+    adc8_bad = adc.check_adc_parasitics(
+        spef_no_vsum, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
+    )
+    assert not adc8_bad.ok
+    assert any("found 3" in v for v in adc8_bad.violations)
+    dac_bad = dac.check_dac_parasitics(
+        spef_no_vsum, channels=5, out_nets=[f"ua[{i}]" for i in range(4, 9)]
+    )
+    assert not dac_bad.ok
+    assert any("found 6" in v for v in dac_bad.violations)
+
+    # 65 Ohm driver R passes 4-bit ADC (< 200 Ohm) but fails 8-bit ADC (>= 60 Ohm).
+    spef_r65 = _write_mock_mixed_spef(tmp_path / "r65.spef", adc4_drv_r=65.0, adc8_drv_r=65.0)
+    assert adc.check_adc_parasitics(spef_r65, channels=4, bits=4).ok
+    adc8_r65 = adc.check_adc_parasitics(
+        spef_r65, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
+    )
+    assert not adc8_r65.ok
+    assert any(">= 60.0 Ohm" in v for v in adc8_r65.violations)
+
+    # Missing ua[12] fails cleanly; mismatched in_nets count fails cleanly.
+    spef_no_ua12 = _write_mock_mixed_spef(tmp_path / "no_ua12.spef", omit_top_net="ua[12]")
+    adc8_missing_in = adc.check_adc_parasitics(
+        spef_no_ua12, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
+    )
+    assert not adc8_missing_in.ok
+    assert any("ua[12]" in v for v in adc8_missing_in.violations)
+
+    bad_len = adc.check_adc_parasitics(
+        spef_r65, channels=4, bits=8, in_nets=["ua[9]", "ua[10]", "ua[11]"]
+    )
+    assert not bad_len.ok
+    assert any("in_nets length" in v for v in bad_len.violations)

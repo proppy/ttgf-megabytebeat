@@ -149,13 +149,16 @@ pub struct ViznutOrig {}
 impl ViznutOrig {
     pub const DEFAULT_PARAMS: u16 = u16:0xf48c;  // a=12, b=8, c=4, d=15
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let m = ((p.d as u8) << u8:2) | u8:3;
-        let ta = (t >> (p.a as u32)) as u8;
-        let tb = (t >> (p.b as u32)) as u8;
-        let tc = (t >> (p.c as u32)) as u8;
-        let s = (t as u8) * ((ta | tb) & (m & tc));
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
+        let ta = (t >> (a as u32)) as u8;
+        let tb = (t >> (b as u32)) as u8;
+        let tc = (t >> (c as u32)) as u8;
+        let s = (t as u8) * ((ta | tb) & (mask & tc));
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        ViznutOrig::eval(t, p.a, p.b, p.c, ((p.d as u8) << u8:2) | u8:3)
     }
 }
 
@@ -165,14 +168,17 @@ pub struct LostInSpace {}
 impl LostInSpace {
     pub const DEFAULT_PARAMS: u16 = u16:0xbd98;  // a=8, b=9, c=13, d=11
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let m = ((p.d as u8) << u8:2) | u8:2;
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
         let t0 = t as u8;
-        let ta = (t >> (p.a as u32)) as u8;
-        let tb = (t >> (p.b as u32)) as u8;
-        let tc = (t >> (p.c as u32)) as u8;
-        let s = ((t0 * (ta | tb)) & m & ta) ^ ((t0 & tc) | ((t >> u32:6) as u8));
+        let ta = (t >> (a as u32)) as u8;
+        let tb = (t >> (b as u32)) as u8;
+        let tc = (t >> (c as u32)) as u8;
+        let s = ((t0 * (ta | tb)) & mask & ta) ^ ((t0 & tc) | ((t >> u32:6) as u8));
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        LostInSpace::eval(t, p.a, p.b, p.c, ((p.d as u8) << u8:2) | u8:2)
     }
 }
 
@@ -204,13 +210,16 @@ pub struct RrrolaCa98 {}
 impl RrrolaCa98 {
     pub const DEFAULT_PARAMS: u16 = u16:0xca98;  // a=8, b=9, c=10, d=12
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let pat16 = p.d ++ p.c ++ p.b ++ p.a;
-        let pat32 = pat16 ++ pat16;
+    pub fn eval(t: u32, pat32: u32) -> u8 {
         let sh = ((t >> u32:9) & u32:30) as u5;
         let note = ((pat32 >> sh) & u32:15) as u8;
         let s = ((t as u8) * note) | ((t >> u32:8) as u8);
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        let pat16 = p.d ++ p.c ++ p.b ++ p.a;
+        RrrolaCa98::eval(t, pat16 ++ pat16)
     }
 }
 
@@ -383,13 +392,16 @@ pub struct Tejeez123 {}
 impl Tejeez123 {
     pub const DEFAULT_PARAMS: u16 = u16:0xf38b;  // a=11, b=8, c=3, d=15
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let m = ((p.d as u8) << u8:3) | u8:3;
-        let ta = (t >> (p.a as u32)) as u8;
-        let tb = (t >> (p.b as u32)) as u8;
-        let tc = (t >> (p.c as u32)) as u8;
-        let s = (t as u8) * ((ta & tb) & (m & tc));
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
+        let ta = (t >> (a as u32)) as u8;
+        let tb = (t >> (b as u32)) as u8;
+        let tc = (t >> (c as u32)) as u8;
+        let s = (t as u8) * ((ta & tb) & (mask & tc));
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        Tejeez123::eval(t, p.a, p.b, p.c, ((p.d as u8) << u8:3) | u8:3)
     }
 }
 
@@ -451,13 +463,16 @@ pub struct Visy1st {}
 impl Visy1st {
     pub const DEFAULT_PARAMS: u16 = u16:0x66d9;  // a=9, b=13, c=6, d=6
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let m = ((p.d as u8) << u8:2) | u8:1;
-        let ta = (t >> (p.a as u32)) as u8;
-        let tb = (t >> (p.b as u32)) as u8;
-        let tc = (t >> (p.c as u32)) as u8;
-        let s = (t as u8) * ((ta | tb) & m & tc);
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
+        let ta = (t >> (a as u32)) as u8;
+        let tb = (t >> (b as u32)) as u8;
+        let tc = (t >> (c as u32)) as u8;
+        let s = (t as u8) * ((ta | tb) & mask & tc);
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        Visy1st::eval(t, p.a, p.b, p.c, ((p.d as u8) << u8:2) | u8:1)
     }
 }
 

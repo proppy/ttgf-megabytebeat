@@ -408,7 +408,7 @@ def normalize_magic_pex_spice(
     txt = re.sub(r"\bVSUBS\b", "VSS", raw_spice)
     subckt_hdr = f".subckt {cell_name} {' '.join(pins)}"
     txt, n_hdr = re.subn(
-        rf"^\.subckt\s+{re.escape(cell_name)}\b.*$",
+        rf"^\.subckt\s+{re.escape(cell_name)}\b[^\n]*(?:\n\+[^\n]*)*",
         subckt_hdr,
         txt,
         count=1,

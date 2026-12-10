@@ -473,7 +473,7 @@ def check_dac_parasitics(
             tuple(f"{pfx}[{ch}]" for ch in range(channels)) for pfx in prefixes_to_check
         )
     all_out_nets = {n for grp in candidate_groups for n in grp}
-    drv_re = re.compile(r"^(.+)\.(in_drv\[(\d+)\]|term_drv)$")
+    drv_re = re.compile(r"^(.+)\.(in_drv\[(\d+)\]|term_drv|vsum)$")
 
     def _want(net: str) -> bool:
         return net in all_out_nets or drv_re.match(net) is not None
@@ -496,12 +496,13 @@ def check_dac_parasitics(
             prefix, pin_name = m.group(1), m.group(2)
             by_prefix.setdefault(prefix, {})[pin_name] = rc
 
-    # Distinguish 8-bit DAC instances from 4-bit ADC instances that also define in_drv/term_drv.
+    # Distinguish 8-bit DAC instances from 4-bit/8-bit ADC instances (ADCs define `vsum`).
     dac_prefixes = sorted(
         (
             prefix
             for prefix, pins_map in by_prefix.items()
-            if sum(1 for k in pins_map if k.startswith("in_drv[")) == bits
+            if "vsum" not in pins_map
+            and sum(1 for k in pins_map if k.startswith("in_drv[")) == bits
         ),
         key=_natural_key,
     )

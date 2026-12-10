@@ -11,6 +11,7 @@ from pathlib import Path
 
 REQUIRED_SRC_FILES = (
     "adc_ramp.x",
+    "adc_ramp_8b.v",
     "bytebeat.x",
     "clk_div.x",
     "clk_div.v",
@@ -22,7 +23,9 @@ REQUIRED_SRC_FILES = (
     "megabytebeat.v",
     "r2r_ladder_4bit_sum.v",
     "r2r_ladder_8bit.v",
+    "r2r_ladder_8bit_sum.v",
     "sc_adc_ramp_1ch_4b.v",
+    "sc_adc_ramp_1ch_8b.v",
     "sc_r2r_dac_8bit.v",
 )
 
@@ -32,6 +35,11 @@ REQUIRED_MACRO_FILES = (
     "adc/r2r_ladder_4bit_sum.lib",
     "adc/r2r_ladder_4bit_sum.spice",
     "adc/r2r_ladder_4bit_sum.pex.spice",
+    "adc/r2r_ladder_8bit_sum.gds",
+    "adc/r2r_ladder_8bit_sum.lef",
+    "adc/r2r_ladder_8bit_sum.lib",
+    "adc/r2r_ladder_8bit_sum.spice",
+    "adc/r2r_ladder_8bit_sum.pex.spice",
     "dac/r2r_ladder_8bit.gds",
     "dac/r2r_ladder_8bit.lef",
     "dac/r2r_ladder_8bit.lib",

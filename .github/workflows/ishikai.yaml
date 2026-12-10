@@ -50,6 +50,25 @@ jobs:
           area-model: gf180mcu_5v0
           artifact-name: xls-generated-clk-div-ishikai
 
+      - name: Generate Verilog for adc_ramp_8b
+        uses: ./.github/actions/xls-action
+        with:
+          xls-repo: proppy/xls
+          xls-version: v0.0.0-11384-gead16df43
+          dslx-path: src/adc_ramp.x
+          dslx-top: AdcRamp8b
+          ir-path: src/adc_ramp_8b.ir
+          opt-ir-path: src/adc_ramp_8b.opt.ir
+          verilog-path: src/adc_ramp_8b.v
+          verilog-module-name: adc_ramp_8b
+          verilog-reset-signal-name: reset
+          use-system-verilog: false
+          clock-period-ps: 3125000
+          delay-model: gf180mcu_5v0
+          area-model: gf180mcu_5v0
+          ffi-fallback-delay-ps: 500
+          artifact-name: xls-generated-adc-ramp-8b-ishikai
+
       - name: Setup GF180MCU PDK (ISHI-KAI LibreLane 3.1)
         uses: TinyTapeout/ciel-action@v1
         with:
@@ -86,7 +105,7 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run ISHI-KAI pre-PnR RTL tests (24 tracks, 8 DACs, /250 clock gate, Side A/B/Bonus/DMM, digital WAV)
+      - name: Run ISHI-KAI pre-PnR RTL tests (4x 4b + 4x 8b ADC, 24 tracks, 8 DACs, /25 + /250 clock gates, Side & adc_mode, digital WAV)
         env:
           WAVES: "0"
         run: |
@@ -98,6 +117,11 @@ jobs:
             --junitxml=test/results_ishikai_rtl.xml \
             -v
 
+      - name: Run ISHI-KAI SDC, SPEF, placement & co-sim contract tests
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk_analog
+        run: uv run pytest -v test/test_ishikai_contracts.py
+
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
@@ -105,9 +129,10 @@ jobs:
           uv run python src/chip.py \
             --target ishikai \
             --verilog src/megabytebeat.v \
+            --adc8-verilog src/adc_ramp_8b.v \
             --out gen/ishikai_config.yaml
 
-      - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x ADC + 8x DAC, 8.000 MHz /250)
+      - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x 4b + 4x 8b ADC + 8x DAC, 8.000 MHz /25 /250)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
@@ -123,11 +148,12 @@ jobs:
             --save-views-to ishikai/final \
             gen/ishikai_config.yaml
 
-      - name: Verify post-PnR 4x ADC + 8x DAC routing parasitics in SPEF
+      - name: Verify post-PnR 4x 4b ADC + 4x 8b ADC + 8x DAC routing parasitics in SPEF
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
           uv run python src/adc.py --check-spef ishikai/final/spef
+          uv run python src/adc.py --bits 8 --check-spef ishikai/final/spef --channels 4 --in-nets ua[12],ua[13],ua[14],ua[15]
           uv run python src/dac.py --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
       - name: Stage and validate drop-in bundle
@@ -152,8 +178,11 @@ jobs:
           path: |
             src/megabytebeat.v
             src/clk_div.v
+            src/adc_ramp_8b.v
             gen/adc/r2r_ladder_4bit_sum.spice
             gen/adc/r2r_ladder_4bit_sum.pex.spice
+            gen/adc8/r2r_ladder_8bit_sum.spice
+            gen/adc8/r2r_ladder_8bit_sum.pex.spice
             gen/dac/r2r_ladder_8bit.spice
             gen/dac/r2r_ladder_8bit.pex.spice
             ishikai/final/nl/megabytebeat_macro.nl.v
@@ -354,12 +383,14 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x ADC + 8x DAC)
+      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x 4b + 4x 8b ADC + 8x DAC)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           COSIM_CORE_RTL: src/megabytebeat.v
+          COSIM_ADC8_RTL: src/adc_ramp_8b.v
           SPEF_FILE: ishikai/final/spef
           COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
+          COSIM_ADC8_IN_NETS: ua[12],ua[13],ua[14],ua[15]
         run: |
           uv run pytest test/test_ishikai_ngspice.py \
             --junitxml=test/results_ishikai_ngspice.xml \

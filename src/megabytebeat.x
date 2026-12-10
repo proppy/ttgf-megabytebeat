@@ -2,17 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Unified Mixed-Signal Multi-Track Bytebeat Synthesizer Proc (parametric on `N_TRACKS`, `N_DAC`,
-// `DAC_SEL`, & `DEBUG_MODE`).
+// `DAC_SEL`, `DEBUG_MODE`, & `ADC_8B`).
 // Composes 4x 4-bit ramp ADCs (`adc_ramp::AdcState::step` via #[extern_verilog]),
 // `N_TRACKS` canonical bytebeat formulas from `src/bytebeat.x` (single shared `t: u32` counter
 // enabling XLS cross-track CSE via `bytebeat::samples<N_TRACKS>`), and `N_DAC` 8-bit poly R-2R DACs
 // (`dac::r2r_dac_bank<N_DAC>` via #[extern_verilog]) with combinational `en` standby power-gating.
 //
 // Specialized by thin target top wrappers:
-//   - `src/tt_megabytebeat.x` (`MegaBytebeatTT`): `MegaBytebeat<u32:5, u32:2, true, true>`
+//   - `src/tt_megabytebeat.x` (`MegaBytebeatTT`): `MegaBytebeat<u32:5, u32:2, true, true, false>`
 //     (5 tracks, 2 muxed DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF characterization modes on `dac0_sel = 5..7`)
-//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): `MegaBytebeat<u32:24, u32:8, false, false>`
-//     (24 tracks, 8 simultaneous DACs selected by `Side : u2` = `SIDE_A`/`SIDE_B`/`BONUS`/`DMM`; `DEBUG_MODE = false`)
+//   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): `MegaBytebeat<u32:24, u32:8, false, false, true>`
+//     (24 tracks, 8 simultaneous DACs selected by `Side : u2` = `SIDE_A`/`SIDE_B`/`BONUS`/`DMM`,
+//      plus 4x 8-bit ramp ADCs selected by `adc_mode[1:0]`; `DEBUG_MODE = false`)
 
 #![feature(explicit_state_access)]
 
@@ -24,7 +25,7 @@ import dac;
 
 pub const N_TRACKS: u32 = u32:5;
 pub const N_TRACKS_24: u32 = bytebeat::N_TRACKS_24;
-pub type TrackSel = uN[std::clog2(N_TRACKS)];
+pub type TrackSel = uN[std::clog2<u32:32>(N_TRACKS)];
 
 // Exhaustive 2-bit LP bank selector for banked ISHI-KAI (`!DAC_SEL && N_TRACKS > N_DAC`):
 //   - `SIDE_A` (0): Tracks 0..7   (5 TT hits + 3 canonical 2011)
@@ -39,8 +40,8 @@ pub enum Side : u2 {
 }
 
 // Selector channel geometry derived from `(N_TRACKS, N_DAC, DAC_SEL)`:
-//   - `DAC_SEL == true` (per-DAC mux, e.g. TT `<5, 2, true, true>`): `N_DAC` entries of `clog2(N_TRACKS)` bits.
-//   - `!DAC_SEL && N_TRACKS > N_DAC` (banked `Side` enum, e.g. ISHI-KAI `<24, 8, false, false>`): `u2[1]`.
+//   - `DAC_SEL == true` (per-DAC mux, e.g. TT `<5, 2, true, true, false>`): `N_DAC` entries of `clog2(N_TRACKS)` bits.
+//   - `!DAC_SEL && N_TRACKS > N_DAC` (banked `Side` enum, e.g. ISHI-KAI `<24, 8, false, false, true>`): `u2[1]`.
 //   - `!DAC_SEL && N_TRACKS <= N_DAC` (direct 1:1): unused (`recv_if` false).
 pub fn is_bank_sel(n_tracks: u32, n_dac: u32, dac_sel: bool) -> bool {
     !dac_sel && (n_tracks > n_dac)
@@ -66,40 +67,138 @@ pub fn sel_bits(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
 //       * `5`:    preset playback (ADC bypass, fixed `0x0a2a`; `dac1_sel` picks track for both DACs & `uo_s`)
 //       * `6`:    DAC characterization (`dac_ext_r` (`uio_in`) drives DAC0/DAC1 directly; `uo_s = dac_ext`)
 //       * `7`:    ADC + ADC->DAC loopback (`uo_s = {b,a}`, `uio_s = {d,c}`; DAC0/DAC1 mirror selected ADCs)
-pub proc MegaBytebeat<
-    N_TRACKS: u32,
-    N_DAC: u32,
-    DAC_SEL: bool,
-    DEBUG_MODE: bool,
-> {
-    en_r: chan<bool> in,
-    step_r: chan<bool> in,
-    step_mode_r: chan<bool> in,
-    t_rst_r: chan<bool> in,
-    adc_in_r: chan<u4[4]> in,
-    dac_sel_r: chan<uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]> in,
-    dac_ext_r: chan<u8> in,
-    pcm_s: chan<u8[N_TRACKS]> out,
-    dac_s: chan<u1[N_DAC]> out,
-    uo_s: chan<u8> out,
-    uio_s: chan<u8> out,
-    // Flopped ramp-ADC state (`count`, `done`, `cmp_q`, and per-channel crossing latches `vals`):
-    // each 4-bit conversion sweeps 16 ticks, and registering comparator results isolates
-    // raw analog `sc_adc_ramp_1ch_4b` transitions from the bytebeat/DAC combinational
-    // paths under `--flop_outputs=false`.
-    adc: adc_ramp::AdcState,
-    // Last completed 16-step ADC sweep, latched atomically on `adc_vld` so mid-sweep
-    // updates to `adc.vals` never tear parameters across channels.
+//   - `ADC_8B`: when true, enables orthogonal 2-bit `adc_mode_r` (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=loopback):
+//       * `2'b00`: 4-bit synth (untouched `bytebeat::samples<N_TRACKS>`, 8-bit ADCs gated off)
+//       * `2'b01`: 8-bit synth (full 8-bit masks/moduli/pattern on T0, T1, T3, T5, T6, T8, T17, T21; upper nibbles on shifts)
+//       * `2'b10`: 4-bit ADC -> DAC mirrored loopback (`Side::SIDE_A` drives `[a<<4, b<<4, c<<4, d<<4] x2` across all 8 DACs; 8b ADCs gated off)
+//       * `2'b11`: 8-bit ADC -> DAC mirrored loopback (`Side::SIDE_A` drives `[p0, p1, p2, p3] x2` across all 8 DACs)
+pub struct MegaBytebeatState<N_TRACKS: u32> {
+    adc: adc_ramp::AdcState<u32:4>,
     params: u16,
     t: u32,
-    // Registered N_TRACKS-track PCM frame for glitch-free R-2R DAC & parallel PCM drive under
-    // `--flop_outputs=false`.
     pcm: u8[N_TRACKS],
 }
 
-impl MegaBytebeat {
+impl MegaBytebeatState {
+    pub fn new() -> Self {
+        Self {
+            adc: adc_ramp::AdcState<u32:4>::new(),
+            params: u16:0x0a2a,  // a=0xa, b=0x2, c=0xa, d=0x0
+            t: u32:0,
+            pcm: u8[N_TRACKS]:[0, ...],
+        }
+    }
+
     pub fn samples(t: u32, packed_params: u16) -> u8[N_TRACKS] {
         bytebeat::samples<N_TRACKS>(t, packed_params)
+    }
+
+    pub fn samples_8b(
+        t: u32,
+        packed_params: u16,
+        adc_mode: u2,
+        params_8b: u32,
+    ) -> u8[N_TRACKS] {
+        let p4 = bytebeat::Params::unpack(packed_params);
+        let p0 = params_8b[0+:u8];
+        let p1 = params_8b[8+:u8];
+        let p2 = params_8b[16+:u8];
+        let p3 = params_8b[24+:u8];
+        let p8_hi = bytebeat::Params {
+            a: p0[4+:u4],
+            b: p1[4+:u4],
+            c: p2[4+:u4],
+            d: p3[4+:u4],
+        };
+
+        let use_8b = adc_mode[0+:u1] == u1:1;
+        let base_p = if use_8b { p8_hi } else { p4 };
+        let base_all = bytebeat::all_samples(t, base_p);
+
+        // Single shared eval per full-8b track (XLS DCE eliminates base_all[0,1,3,5,6,8,17,21]).
+        let t0 = bytebeat::The42Melody::eval(
+            t,
+            if use_8b { p0 } else { bytebeat::The42Melody::MASK_LUT[p4.a] },
+            base_p.c as u8,
+        );
+        let t1 = bytebeat::FractalTrees::eval(
+            t,
+            if use_8b { p0 } else { bytebeat::FractalTrees::M0_LUT[p4.a] },
+            if use_8b { (p2 as u9) + u9:2 } else { bytebeat::FractalTrees::M1_LUT[p4.c] },
+        );
+        let t3 = bytebeat::ATuneToShare::eval(
+            t,
+            base_p.a,
+            base_p.b,
+            if use_8b { p2 } else { bytebeat::ATuneToShare::MASK_LUT[p4.c] },
+        );
+        let t5 = bytebeat::ViznutOrig::eval(
+            t,
+            base_p.a,
+            base_p.b,
+            base_p.c,
+            if use_8b { p3 } else { ((p4.d as u8) << u8:2) | u8:3 },
+        );
+        let t6 = bytebeat::LostInSpace::eval(
+            t,
+            base_p.a,
+            base_p.b,
+            base_p.c,
+            if use_8b { p3 } else { ((p4.d as u8) << u8:2) | u8:2 },
+        );
+        let pat16 = p4.d ++ p4.c ++ p4.b ++ p4.a;
+        let t8 = bytebeat::RrrolaCa98::eval(
+            t,
+            if use_8b { params_8b } else { pat16 ++ pat16 },
+        );
+        let t17 = bytebeat::Tejeez123::eval(
+            t,
+            base_p.a,
+            base_p.b,
+            base_p.c,
+            if use_8b { p3 } else { ((p4.d as u8) << u8:3) | u8:3 },
+        );
+        let t21 = bytebeat::Visy1st::eval(
+            t,
+            base_p.a,
+            base_p.b,
+            base_p.c,
+            if use_8b { p3 } else { ((p4.d as u8) << u8:2) | u8:1 },
+        );
+
+        let synth_all = update(
+            update(
+                update(
+                    update(
+                        update(
+                            update(
+                                update(
+                                    update(base_all, u32:0, t0),
+                                    u32:1, t1,
+                                ),
+                                u32:3, t3,
+                            ),
+                            u32:5, t5,
+                        ),
+                        u32:6, t6,
+                    ),
+                    u32:8, t8,
+                ),
+                u32:17, t17,
+            ),
+            u32:21, t21,
+        );
+        let synth = array_slice(synth_all, u32:0, u8[N_TRACKS]:[0, ...]);
+
+        // Mirrored ADC -> DAC loopback (`adc_mode[1] == 1`): drives all 8 Side A DACs (`[0..3] x2`).
+        let lb0 = if use_8b { p0 } else { (p4.a as u8) << u8:4 };
+        let lb1 = if use_8b { p1 } else { (p4.b as u8) << u8:4 };
+        let lb2 = if use_8b { p2 } else { (p4.c as u8) << u8:4 };
+        let lb3 = if use_8b { p3 } else { (p4.d as u8) << u8:4 };
+        let lb_all = u8[N_TRACKS_24]:[lb0, lb1, lb2, lb3, lb0, lb1, lb2, lb3, u8:0, ...];
+        let lb = array_slice(lb_all, u32:0, u8[N_TRACKS]:[0, ...]);
+
+        if adc_mode[1+:u1] == u1:1 { lb } else { synth }
     }
 
     // Advance phase counter `t = t_grain: u24 ++ t_osc: u8`:
@@ -126,60 +225,25 @@ impl MegaBytebeat {
         }
     }
 
-    pub fn new(
-        en_r: chan<bool> in,
-        step_r: chan<bool> in,
-        step_mode_r: chan<bool> in,
-        t_rst_r: chan<bool> in,
-        adc_in_r: chan<u4[4]> in,
-        dac_sel_r: chan<uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]> in,
-        dac_ext_r: chan<u8> in,
-        pcm_s: chan<u8[N_TRACKS]> out,
-        dac_s: chan<u1[N_DAC]> out,
-        uo_s: chan<u8> out,
-        uio_s: chan<u8> out,
-    ) -> Self {
-        Self {
-            en_r,
-            step_r,
-            step_mode_r,
-            t_rst_r,
-            adc_in_r,
-            dac_sel_r,
-            dac_ext_r,
-            pcm_s,
-            dac_s,
-            uo_s,
-            uio_s,
-            adc: adc_ramp::AdcState::new(),
-            params: u16:0x0a2a,  // a=0xa, b=0x2, c=0xa, d=0x0
-            t: u32:0,
-            pcm: u8[N_TRACKS]:[0, ...],
-        }
-    }
-
-    fn next(self) {
-        let adc = read(self.adc);
-        let params_reg = read(self.params);
-        let t = read(self.t);
-        let pcm = read(self.pcm);
+    pub fn step<N_DAC: u32, DAC_SEL: bool, DEBUG_MODE: bool, ADC_8B: bool>(
+        self,
+        en: bool,
+        step_rising: bool,
+        step_mode: bool,
+        t_rst: bool,
+        adc_in: u4[4],
+        dac_sel: uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)],
+        dac_ext: u8,
+        adc_mode: u2,
+        params_8b: u32,
+    ) -> (Self, u8[N_TRACKS], u1[N_DAC], u8, u8) {
+        let adc = self.adc;
+        let params_reg = self.params;
+        let t = self.t;
+        let pcm = self.pcm;
 
         let bank_sel = is_bank_sel(N_TRACKS, N_DAC, DAC_SEL);
         let n_sel = sel_len(N_TRACKS, N_DAC, DAC_SEL);
-
-        let (tok_e, en) = recv(join(), self.en_r);
-        let (tok_s, step_rising) = recv(join(), self.step_r);
-        let (tok_m, step_mode) = recv(join(), self.step_mode_r);
-        let (tok_r, t_rst) = recv(join(), self.t_rst_r);
-        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
-        let (tok_d, dac_sel) = recv_if(
-            join(), self.dac_sel_r, DAC_SEL || bank_sel,
-            uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]:[
-                uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)]:0, ...
-            ]);
-        let (tok_x, dac_ext) = recv_if(join(), self.dac_ext_r, DEBUG_MODE, u8:0);
-        let tok = join(tok_e, tok_s, tok_m, tok_r, tok_a, tok_d, tok_x);
-
         let sel0 = dac_sel[0];
         let sel1 = dac_sel[u32:1 % n_sel];
         let mode = if DEBUG_MODE && DAC_SEL { sel0 as u3 } else { u3:0 };
@@ -197,12 +261,16 @@ impl MegaBytebeat {
         // Advance sample every 4 ticks (32.000 kHz / 4 -> exact 8000.000 Hz audio).
         let sample_tick = (adc.count & u4:3) == u4:3;
         let next_pcm = if sample_tick {
-            MegaBytebeat<N_TRACKS, N_DAC, DAC_SEL, DEBUG_MODE>::samples(t, params_eff)
+            if ADC_8B {
+                MegaBytebeatState<N_TRACKS>::samples_8b(t, params_eff, adc_mode, params_8b)
+            } else {
+                MegaBytebeatState<N_TRACKS>::samples(t, params_eff)
+            }
         } else {
             pcm
         };
-        let next_t = MegaBytebeat<N_TRACKS, N_DAC, DAC_SEL, DEBUG_MODE>::advance_t(
-            t, sample_tick, step_rising, step_mode, t_rst);
+        let next_t =
+            MegaBytebeatState<N_TRACKS>::advance_t(t, sample_tick, step_rising, step_mode, t_rst);
 
         // Registered ADC nibbles for mode 7 readout & loopback (`a=params_reg[3:0]`, ..., `d=params_reg[15:12]`).
         let adc_nibbles = u4[4]:[
@@ -258,14 +326,135 @@ impl MegaBytebeat {
         let uo_out = if en { uo_raw } else { u8:0 };
         let uio_out = if en { uio_raw } else { u8:0 };
 
-        send(tok, self.pcm_s, pcm);
+        let next_state = Self { adc: next_adc, params, t: next_t, pcm: next_pcm };
+        (next_state, pcm, dacs, uo_out, uio_out)
+    }
+}
+
+// Single parametric synth proc with optional 4x 8-bit ramp ADC support (`ADC_8B`).
+pub proc MegaBytebeat<
+    N_TRACKS: u32,
+    N_DAC: u32,
+    DAC_SEL: bool,
+    DEBUG_MODE: bool,
+    ADC_8B: bool,
+> {
+    en_r: chan<bool> in,
+    step_r: chan<bool> in,
+    step_mode_r: chan<bool> in,
+    t_rst_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
+    dac_sel_r: chan<uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]> in,
+    dac_ext_r: chan<u8> in,
+    adc_mode_r: chan<u2> in,
+    params_8b_r: chan<u32> in,
+    pcm_s: chan<u8[N_TRACKS]> out,
+    dac_s: chan<u1[N_DAC]> out,
+    uo_s: chan<u8> out,
+    uio_s: chan<u8> out,
+    adc: adc_ramp::AdcState<u32:4>,
+    params: u16,
+    t: u32,
+    pcm: u8[N_TRACKS],
+}
+
+impl MegaBytebeat {
+    pub fn samples(t: u32, packed_params: u16) -> u8[N_TRACKS] {
+        MegaBytebeatState<N_TRACKS>::samples(t, packed_params)
+    }
+
+    pub fn samples_8b(
+        t: u32,
+        packed_params: u16,
+        adc_mode: u2,
+        params_8b: u32,
+    ) -> u8[N_TRACKS] {
+        MegaBytebeatState<N_TRACKS>::samples_8b(t, packed_params, adc_mode, params_8b)
+    }
+
+    pub fn advance_t(
+        t: u32,
+        sample_tick: bool,
+        step_rising: bool,
+        step_mode: bool,
+        t_rst: bool,
+    ) -> u32 {
+        MegaBytebeatState<N_TRACKS>::advance_t(t, sample_tick, step_rising, step_mode, t_rst)
+    }
+
+    pub fn new(
+        en_r: chan<bool> in,
+        step_r: chan<bool> in,
+        step_mode_r: chan<bool> in,
+        t_rst_r: chan<bool> in,
+        adc_in_r: chan<u4[4]> in,
+        dac_sel_r: chan<uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]> in,
+        dac_ext_r: chan<u8> in,
+        adc_mode_r: chan<u2> in,
+        params_8b_r: chan<u32> in,
+        pcm_s: chan<u8[N_TRACKS]> out,
+        dac_s: chan<u1[N_DAC]> out,
+        uo_s: chan<u8> out,
+        uio_s: chan<u8> out,
+    ) -> Self {
+        let init = MegaBytebeatState<N_TRACKS>::new();
+        Self {
+            en_r,
+            step_r,
+            step_mode_r,
+            t_rst_r,
+            adc_in_r,
+            dac_sel_r,
+            dac_ext_r,
+            adc_mode_r,
+            params_8b_r,
+            pcm_s,
+            dac_s,
+            uo_s,
+            uio_s,
+            adc: init.adc,
+            params: init.params,
+            t: init.t,
+            pcm: init.pcm,
+        }
+    }
+
+    fn next(self) {
+        let state = MegaBytebeatState<N_TRACKS> {
+            adc: read(self.adc),
+            params: read(self.params),
+            t: read(self.t),
+            pcm: read(self.pcm),
+        };
+        let bank_sel = is_bank_sel(N_TRACKS, N_DAC, DAC_SEL);
+
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_s, step_rising) = recv(join(), self.step_r);
+        let (tok_m, step_mode) = recv(join(), self.step_mode_r);
+        let (tok_r, t_rst) = recv(join(), self.t_rst_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
+        let (tok_d, dac_sel) = recv_if(
+            join(), self.dac_sel_r, DAC_SEL || bank_sel,
+            uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)][sel_len(N_TRACKS, N_DAC, DAC_SEL)]:[
+                uN[sel_bits(N_TRACKS, N_DAC, DAC_SEL)]:0, ...
+            ]);
+        let (tok_x, dac_ext) = recv_if(join(), self.dac_ext_r, DEBUG_MODE, u8:0);
+        let (tok_am, adc_mode) = recv_if(join(), self.adc_mode_r, ADC_8B, u2:0);
+        let (tok_p8, params_8b) = recv_if(join(), self.params_8b_r, ADC_8B, u32:0);
+        let tok = join(tok_e, tok_s, tok_m, tok_r, tok_a, tok_d, tok_x, tok_am, tok_p8);
+
+        let (next_state, pcm_out, dacs, uo_out, uio_out) = state
+            .step<N_DAC, DAC_SEL, DEBUG_MODE, ADC_8B>(
+                en, step_rising, step_mode, t_rst, adc_in, dac_sel, dac_ext, adc_mode, params_8b);
+
+        send(tok, self.pcm_s, pcm_out);
         send(tok, self.dac_s, dacs);
         send_if(tok, self.uo_s, DEBUG_MODE, uo_out);
         send_if(tok, self.uio_s, DEBUG_MODE, uio_out);
-        write(self.adc, next_adc);
-        write(self.params, params);
-        write(self.t, next_t);
-        write(self.pcm, next_pcm);
+        write(self.adc, next_state.adc);
+        write(self.params, next_state.params);
+        write(self.t, next_state.t);
+        write(self.pcm, next_state.pcm);
     }
 }
 
@@ -274,11 +463,11 @@ fn megabytebeat_advance_t_free_run_test() {
     // Free-run (step_mode=false): bit-exact sequential t = 0..512 via natural low-byte overflow.
     let t = for (i, t): (u32, u32) in u32:0..u32:512 {
         assert_eq(t, i);
-        MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t, true, false, false, false)
+        MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t, true, false, false, false)
     }(u32:0);
     assert_eq(t, u32:512);
     // Without sample_tick, free-run holds t unchanged even if step_rising is asserted.
-    assert_eq(MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t, false, true, false, false), u32:512);
+    assert_eq(MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t, false, true, false, false), u32:512);
 }
 
 #[test]
@@ -286,7 +475,7 @@ fn megabytebeat_advance_t_freeze_test() {
     // Step mode (step_mode=true, step_rising=false): holds grain=2 while low byte loops 0..255.
     let t = for (i, t): (u32, u32) in u32:0..u32:300 {
         assert_eq(t, (u32:2 << u32:8) | (i & u32:0xff));
-        MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t, true, false, true, false)
+        MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t, true, false, true, false)
     }(u32:2 << u32:8);
     assert_eq(t[8+:u24], u24:2);
     assert_eq(t[0+:u8], u8:44);
@@ -296,15 +485,15 @@ fn megabytebeat_advance_t_freeze_test() {
 fn megabytebeat_advance_t_step_rising_test() {
     // Each step_rising pulse increments grain +1 independently of sample_tick.
     let t0 = (u32:2 << u32:8) | u32:44;
-    let t1 = MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t0, false, true, true, false);
+    let t1 = MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t0, false, true, true, false);
     assert_eq(t1[8+:u24], u24:3);
     assert_eq(t1[0+:u8], u8:44);
 
-    let t2 = MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t1, true, false, true, false);
+    let t2 = MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t1, true, false, true, false);
     assert_eq(t2[8+:u24], u24:3);
     assert_eq(t2[0+:u8], u8:45);
 
-    let t3 = MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t2, true, true, true, false);
+    let t3 = MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t2, true, true, true, false);
     assert_eq(t3[8+:u24], u24:4);
     assert_eq(t3[0+:u8], u8:46);
 }
@@ -313,11 +502,11 @@ fn megabytebeat_advance_t_step_rising_test() {
 fn megabytebeat_advance_t_reset_test() {
     // Active-HIGH t_rst resets t = 0 and holds t = 0 while asserted; release resumes from 0.
     let t0 = (u32:4 << u32:8) | u32:45;
-    let t1 = MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t0, true, true, true, true);
+    let t1 = MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t0, true, true, true, true);
     assert_eq(t1, u32:0);
-    let t2 = MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t1, true, false, false, true);
+    let t2 = MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t1, true, false, false, true);
     assert_eq(t2, u32:0);
-    let t3 = MegaBytebeat<u32:5, u32:2, true, true>::advance_t(t2, true, false, false, false);
+    let t3 = MegaBytebeat<u32:5, u32:2, true, true, false>::advance_t(t2, true, false, false, false);
     assert_eq(t3, u32:1);
 }
 
@@ -325,18 +514,18 @@ fn megabytebeat_advance_t_reset_test() {
 fn megabytebeat_samples_test() {
     let params = u16:0x0a2a;  // a=0xa, b=0x2, c=0xa, d=0x0
     assert_eq(
-        MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:0, u16:0x0000),
+        MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:0, u16:0x0000),
         u8[5]:[0, 0, 0, 0, 0],
     );
     assert_eq(
-        MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:0, params),
+        MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:0, params),
         u8[5]:[0, 0, 0, 0, 0],
     );
     assert_eq(
-        MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:0, u16:0xffff),
+        MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:0, u16:0xffff),
         u8[5]:[0, 0, 0, 0, 0],
     );
-    let got = MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:2048, params);
+    let got = MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:2048, params);
     let p = bytebeat::Params::unpack(u16:0x0a2a);
     assert_eq(got[0], bytebeat::The42Melody::sample(u32:2048, p));
     assert_eq(got[1], bytebeat::FractalTrees::sample(u32:2048, p));
@@ -374,9 +563,11 @@ impl MegaBytebeatDacSelAdcSweepTest {
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:2, true, true>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:2, true, true, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
             terminator,
@@ -418,7 +609,7 @@ impl MegaBytebeatDacSelAdcSweepTest {
                     let exp_params = if i >= u32:19 { u16:0x0315 } else { u16:0x0a2a };
                     (
                         tok, t_cnt + u32:1,
-                        MegaBytebeat<u32:5, u32:2, true, true>::samples(t_cnt, exp_params),
+                        MegaBytebeat<u32:5, u32:2, true, true, false>::samples(t_cnt, exp_params),
                     )
                 } else {
                     (tok, t_cnt, held_pcm)
@@ -438,7 +629,7 @@ impl MegaBytebeatDacSelAdcSweepTest {
         let (tok, got_uo) = recv(tok, self.uo_r);
         let (tok, got_uio) = recv(tok, self.uio_r);
         assert_eq(got_pcm, held_pcm);
-        assert_eq(got_pcm, MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:4, u16:0x0315));
+        assert_eq(got_pcm, MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:4, u16:0x0315));
         assert_eq(got_dac, u1[2]:[held_pcm[2][7+:u1], held_pcm[1][7+:u1]]);
         assert_eq(got_uo, held_pcm[2]);
         assert_eq(got_uio, u8:0);
@@ -475,9 +666,11 @@ impl MegaBytebeatDacSelectorFallbackTest {
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:2, true, true>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:2, true, true, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
             terminator,
@@ -513,7 +706,7 @@ impl MegaBytebeatDacSelectorFallbackTest {
         }(join());
 
         // In normal playback, out-of-range dac1_sel (6) falls back to track 1.
-        let exp_pcm = MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:4, u16:0x0315);
+        let exp_pcm = MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:4, u16:0x0315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -562,9 +755,11 @@ impl MegaBytebeatDacSelStandbyGatingTest {
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:2, true, true>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:2, true, true, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
             terminator,
@@ -662,9 +857,11 @@ impl MegaBytebeatMode5PresetTest {
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:2, true, true>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:2, true, true, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
             terminator,
@@ -702,7 +899,7 @@ impl MegaBytebeatMode5PresetTest {
         }(join());
 
         // Tick 20 in Mode 5: pcm == samples(t=4, 0x0a2a), uo == track 1, both DACs == track 1 MSB.
-        let exp_preset = MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:4, u16:0x0a2a);
+        let exp_preset = MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:4, u16:0x0a2a);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -735,7 +932,7 @@ impl MegaBytebeatMode5PresetTest {
             let (tok, _) = recv(tok, self.uio_r);
             tok
         }(tok);
-        let exp_live = MegaBytebeat<u32:5, u32:2, true, true>::samples(u32:5, u16:0x3c0f);
+        let exp_live = MegaBytebeat<u32:5, u32:2, true, true, false>::samples(u32:5, u16:0x3c0f);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -783,9 +980,11 @@ impl MegaBytebeatMode6DacCharTest {
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:2, true, true>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:2, true, true, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
             terminator,
@@ -868,9 +1067,11 @@ impl MegaBytebeatMode7AdcLoopbackTest {
         let (dac_s, dac_r) = chan<u1[2]>("dac");
         let (uo_s, uo_r) = chan<u8>("uo");
         let (uio_s, uio_r) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:2, true, true>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:2, true, true, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self {
             terminator,
@@ -965,9 +1166,11 @@ impl MegaBytebeat5DacTest {
         let (dac_s, dac_r) = chan<u1[5]>("dac");
         let (uo_s, _) = chan<u8>("uo");
         let (uio_s, _) = chan<u8>("uio");
-        MegaBytebeat<u32:5, u32:5, false, false>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:5, u32:5, false, false, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, dac_sel_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, pcm_r, dac_r }
     }
@@ -985,7 +1188,7 @@ impl MegaBytebeat5DacTest {
             tok
         }(join());
 
-        let exp_pcm = MegaBytebeat<u32:5, u32:5, false, false>::samples(u32:4, u16:0x0315);
+        let exp_pcm = MegaBytebeat<u32:5, u32:5, false, false, false>::samples(u32:4, u16:0x0315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -1041,9 +1244,11 @@ impl MegaBytebeat24SidesAndLutTest {
         let (dac_s, dac_r) = chan<u1[8]>("dac");
         let (uo_s, _) = chan<u8>("uo");
         let (uio_s, _) = chan<u8>("uio");
-        MegaBytebeat<u32:24, u32:8, false, false>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:24, u32:8, false, false, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, side_s, pcm_r, dac_r }
     }
@@ -1082,12 +1287,12 @@ impl MegaBytebeat24SidesAndLutTest {
                 assert_eq(got_dac, exp_dac);
                 tok
             }(tok);
-            let next_held = MegaBytebeat<u32:24, u32:8, false, false>::samples(frame, exp_params);
+            let next_held = MegaBytebeat<u32:24, u32:8, false, false, false>::samples(frame, exp_params);
             (tok, next_held)
         }((join(), u8[24]:[0, ...]));
 
         // Observe frame 7's latched outputs (all 24 tracks at t=7, params=0x2315) on BONUS side.
-        let exp7 = MegaBytebeat<u32:24, u32:8, false, false>::samples(u32:7, u16:0x2315);
+        let exp7 = MegaBytebeat<u32:24, u32:8, false, false, false>::samples(u32:7, u16:0x2315);
         let tok = send(tok, self.en_s, true);
         let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, false);
@@ -1134,9 +1339,11 @@ impl MegaBytebeat24TransportAndDmmTest {
         let (dac_s, dac_r) = chan<u1[8]>("dac");
         let (uo_s, _) = chan<u8>("uo");
         let (uio_s, _) = chan<u8>("uio");
-        MegaBytebeat<u32:24, u32:8, false, false>::new(
+        let (_, adc_mode_r) = chan<u2>("adc_mode");
+        let (_, params_8b_r) = chan<u32>("params_8b");
+        MegaBytebeat<u32:24, u32:8, false, false, false>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, dac_ext_r,
-            pcm_s, dac_s, uo_s, uio_s)
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();
         Self { terminator, en_s, step_s, step_mode_s, t_rst_s, adc_in_s, side_s, pcm_r, dac_r }
     }
@@ -1195,3 +1402,82 @@ impl MegaBytebeat24TransportAndDmmTest {
     }
 }
 
+#[test]
+fn megabytebeat_samples_8b_mode00_invariance_test() {
+    // Mode 00 (4b synth): matches `samples(t, params)` bit-for-bit across all 24 tracks regardless of `params_8b`.
+    let t0 = u32:0x12345;
+    let p4 = u16:0x0a2a;
+    let base = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples(t0, p4);
+    assert_eq(
+        MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+            t0, p4, u2:0, u32:0x00_00_00_00,
+        ),
+        base,
+    );
+    assert_eq(
+        MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+            t0, p4, u2:0, u32:0xff_aa_55_12,
+        ),
+        base,
+    );
+}
+
+#[test]
+fn megabytebeat_samples_8b_mode01_synth_test() {
+    // Mode 01 (8b synth): independent of 4-bit `packed_params`; full 8-bit on all 8 mask/mod/pattern tracks.
+    let t = u32:0x123456;
+    let p8 = u32:0x81_a0_37_2a;  // p0=0x2a (42), p1=0x37, p2=0xa0 (hi=10), p3=0x81
+    let got_a = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+        t, u16:0x0000, u2:1, p8,
+    );
+    let got_b = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+        t, u16:0xffff, u2:1, p8,
+    );
+    assert_eq(got_a, got_b);
+    // All 8 full-8b tracks across Side A, Side B, and Bonus:
+    assert_eq(got_a[0], bytebeat::The42Melody::eval(t, u8:0x2a, u8:10));
+    assert_eq(got_a[1], bytebeat::FractalTrees::eval(t, u8:0x2a, u9:162));
+    assert_eq(got_a[3], bytebeat::ATuneToShare::eval(t, u4:2, u4:3, u8:0xa0));
+    assert_eq(got_a[5], bytebeat::ViznutOrig::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got_a[6], bytebeat::LostInSpace::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got_a[8], bytebeat::RrrolaCa98::eval(t, p8));
+    assert_eq(got_a[17], bytebeat::Tejeez123::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got_a[21], bytebeat::Visy1st::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    // Shift-based tracks use upper nibbles {p3[7:4], p2[7:4], p1[7:4], p0[7:4]} = 0x8a32:
+    let p8_hi_all = bytebeat::samples<N_TRACKS_24>(t, u16:0x8a32);
+    assert_eq(got_a[2], p8_hi_all[2]);
+    assert_eq(got_a[4], p8_hi_all[4]);
+    assert_eq(got_a[7], p8_hi_all[7]);
+    assert_eq(got_a[15], p8_hi_all[15]);
+    assert_eq(got_a[23], p8_hi_all[23]);
+
+    // Divide-by-zero safety on T1 when p0 = 0 (m0 clamped to 1).
+    let s_zero = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+        t, u16:0x0000, u2:1, u32:0x00_00_00_00,
+    );
+    assert_eq(s_zero[1], bytebeat::FractalTrees::eval(t, u8:0, u9:2));
+}
+
+#[test]
+fn megabytebeat_samples_8b_mode10_4b_loopback_test() {
+    // Mode 10 (4b ADC -> DAC mirrored loopback): [a<<4, b<<4, c<<4, d<<4] x2, independent of t & params_8b.
+    let got = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+        u32:0x12345, u16:0xf951, u2:2, u32:0xff_aa_55_12,
+    );
+    assert_eq(
+        got,
+        u8[24]:[u8:0x10, u8:0x50, u8:0x90, u8:0xf0, u8:0x10, u8:0x50, u8:0x90, u8:0xf0, u8:0, ...],
+    );
+}
+
+#[test]
+fn megabytebeat_samples_8b_mode11_8b_loopback_test() {
+    // Mode 11 (8b ADC -> DAC mirrored loopback): [p0, p1, p2, p3] x2, independent of t & params_4b.
+    let got = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
+        u32:0x12345, u16:0xffff, u2:3, u32:0xff_fe_80_01,
+    );
+    assert_eq(
+        got,
+        u8[24]:[u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0, ...],
+    );
+}

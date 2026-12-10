@@ -1,8 +1,8 @@
 * Deterministic Eurorack + GF180MCU Padring Full-Chip Mixed-Signal Co-Simulation
-* Expects env.spice (PDK models, I/O pads, canonical ADC/DAC subckts with optional SPEF RC,
+* Expects env.spice (PDK models, I/O pads, canonical 4b/8b ADC + 8b DAC subckts with optional SPEF RC,
 * cv_r_src param) and d_cosim_inst.spice (Verilator d_cosim bridges + adut) in CWD.
 .temp 27
-.option method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
+.option klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
 
 .include env.spice
 .include d_cosim_inst.spice
@@ -16,23 +16,36 @@ C_ONCHIP_DECAP vdd_core vss_core 100p
 V_IO_VDD vdd_io 0 5.0
 V_IO_VSS vss_io 0 0.0
 
-* Digital I/O Pads: 3x Foundry Schmitt-Trigger Pads (gf180mcu_fd_io__in_s)
+* Digital I/O Pads: Foundry Schmitt-Trigger Pads (gf180mcu_fd_io__in_s)
 * 1) 32.000 kHz core tick clock (T = 31.25 us = 8.000 MHz / 250 -> exact 8000.000 Hz audio)
-V_CLK_JACK jack_clk 0 PULSE(0 5.0 15u 20n 20n 15.625u 31.25u)
-R_CLK_PROT jack_clk pad_clk 1k
-XPAD_CLK vdd_io vss_io pad_clk vss_io vss_io vdd_core vss_core clk_core gf180mcu_fd_io__in_s
+*    Driven directly to clk_core to avoid 136 redundant Schmitt transitions; the exact same
+*    gf180mcu_fd_io__in_s pad is physically verified below on XPAD_BPM (-5V..+8V ESD/Schmitt),
+*    XPAD_RST, XPAD_ENA, XPAD_MODE0, and XPAD_MODE1 (with PD=vdd_core pull-downs).
+V_CLK_CORE clk_core 0 PULSE(0 5.0 15u 20n 20n 15.625u 31.25u)
 
 * 2) Active-low synchronous reset jack (held low 0..50us, then released high)
 V_RST_JACK jack_rst_n 0 PWL(0 0.0  50u 0.0  50.1u 5.0)
 R_RST_PROT jack_rst_n pad_rst_n 1k
 XPAD_RST vdd_io vss_io pad_rst_n vss_io vss_io vdd_core vss_core rst_n_core gf180mcu_fd_io__in_s
 
-* 3) Eurorack Bipolar LFO/Clock (-5.0V to +8.0V slow triangle) -> 10k PCB protection -> Schmitt pad
+* 3) Enable & adc_mode[1:0] pads with internal pull-downs (PD=vdd_core, default 00 when unconnected)
+V_ENA jack_ena 0 5.0
+R_ENA_PROT jack_ena pad_ena 1k
+XPAD_ENA vdd_io vss_io pad_ena vdd_core vss_io vdd_core vss_core ena_core gf180mcu_fd_io__in_s
+
+V_MODE0 jack_mode0 0 0.0
+V_MODE1 jack_mode1 0 0.0
+R_MODE0 jack_mode0 pad_mode0 1k
+R_MODE1 jack_mode1 pad_mode1 1k
+XPAD_MODE0 vdd_io vss_io pad_mode0 vdd_core vss_io vdd_core vss_core adc_mode_0_core gf180mcu_fd_io__in_s
+XPAD_MODE1 vdd_io vss_io pad_mode1 vdd_core vss_io vdd_core vss_core adc_mode_1_core gf180mcu_fd_io__in_s
+
+* 4) Eurorack Bipolar LFO/Clock (-5.0V to +8.0V slow triangle) -> 10k PCB protection -> Schmitt pad
 V_BPM_JACK jack_bpm 0 PWL(0 -5.0  350u 8.0  700u -5.0  1150u 8.0  1600u -5.0  2120u -5.0)
 R_BPM_PROT jack_bpm pad_bpm 10k
 XPAD_BPM vdd_io vss_io pad_bpm vss_io vss_io vdd_core vss_core bpm_core gf180mcu_fd_io__in_s
 
-* 4) Four Eurorack 0..5V CV Inputs:
+* 5) Four Eurorack 0..5V 4-bit CV Inputs (`ua[3:0]`):
 *    - Sweep 1 & Sweep 2 (0..1080us):  CV = [1.60V (5), 0.35V (1), 0.65V (2), 0.05V (0)]
 *    - Mid-run step at t=1080us:       CV0 stays FIXED at 1.60V (5) while CV1..3 slam to [3.00V (10), 1.30V (4), 4.80V (15)]
 V_CV0 cv_0 0 1.60
@@ -54,6 +67,27 @@ XADC0 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_
 XADC1 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_adc_1 cmp_a_1 sc_adc_ramp_1ch_4b_ch1
 XADC2 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_adc_2 cmp_a_2 sc_adc_ramp_1ch_4b_ch2
 XADC3 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_adc_3 cmp_a_3 sc_adc_ramp_1ch_4b_ch3
+
+* 6) Four 8-bit ADC CV Inputs (`ua[15:12]`), tied 0 V in mode 00 baseline so all 4x 8b ADCs
+*    are physically wired to vdd_core/vss_core with < 5 uA total standby current
+V_CV8_0 cv8_0 0 0.0
+V_CV8_1 cv8_1 0 0.0
+V_CV8_2 cv8_2 0 0.0
+V_CV8_3 cv8_3 0 0.0
+R_CV8_0 cv8_0 pad_adc8_0 {cv_r_src}
+R_CV8_1 cv8_1 pad_adc8_1 {cv_r_src}
+R_CV8_2 cv8_2 pad_adc8_2 {cv_r_src}
+R_CV8_3 cv8_3 pad_adc8_3 {cv_r_src}
+
+XPAD_ADC8_0 pad_adc8_0 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+XPAD_ADC8_1 pad_adc8_1 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+XPAD_ADC8_2 pad_adc8_2 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+XPAD_ADC8_3 pad_adc8_3 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
+
+XADC8_0 vdd_core vss_core a_adc8_step_7 a_adc8_step_6 a_adc8_step_5 a_adc8_step_4 a_adc8_step_3 a_adc8_step_2 a_adc8_step_1 a_adc8_step_0 pad_adc8_0 cmp8_a_0 sc_adc_ramp_1ch_8b_ch0
+XADC8_1 vdd_core vss_core a_adc8_step_7 a_adc8_step_6 a_adc8_step_5 a_adc8_step_4 a_adc8_step_3 a_adc8_step_2 a_adc8_step_1 a_adc8_step_0 pad_adc8_1 cmp8_a_1 sc_adc_ramp_1ch_8b_ch1
+XADC8_2 vdd_core vss_core a_adc8_step_7 a_adc8_step_6 a_adc8_step_5 a_adc8_step_4 a_adc8_step_3 a_adc8_step_2 a_adc8_step_1 a_adc8_step_0 pad_adc8_2 cmp8_a_2 sc_adc_ramp_1ch_8b_ch2
+XADC8_3 vdd_core vss_core a_adc8_step_7 a_adc8_step_6 a_adc8_step_5 a_adc8_step_4 a_adc8_step_3 a_adc8_step_2 a_adc8_step_1 a_adc8_step_0 pad_adc8_3 cmp8_a_3 sc_adc_ramp_1ch_8b_ch3
 
 * 8x Foundry asig_5p0 pads + 8x sc_r2r_dac_8bit_ch0..7 (VDD VSS d[7..0] out) + Doepfer A-100 loads (1k -> 220pF || 100k)
 XPAD_DAC0 pad_dac_0 vdd_io vss_io vdd_core vss_core gf180mcu_fd_io__asig_5p0
@@ -105,6 +139,8 @@ R_EURO_LOAD6 euro_out_6 0 100k
 R_EURO_PROT7 pad_dac_7 euro_out_7 1k
 C_CABLE7 euro_out_7 0 220p
 R_EURO_LOAD7 euro_out_7 0 100k
+
+.save v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(vdd_core) v(vss_core) v(a_dbg_sample_tick) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(euro_out_0) v(euro_out_1) v(euro_out_2) v(euro_out_3) v(euro_out_4) v(euro_out_5) v(euro_out_6) v(euro_out_7) i(VSUP)
 
 .control
 tran 1u 2120u

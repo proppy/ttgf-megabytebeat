@@ -38,8 +38,17 @@ def _natural_key(text: str) -> list[int | str]:
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", norm)]
 
 
-def find_r2r_handles(dut, width: int) -> list[tuple[str, HierarchyObject, dict]]:
-    """Find all `u_r2r` macro instances whose `in` bus has bit width `width`."""
+def find_r2r_handles(
+    dut,
+    width: int,
+    has_sum_in: bool | None = None,
+) -> list[tuple[str, HierarchyObject, dict]]:
+    """Find all `u_r2r` macro instances whose `in` bus has bit width `width`.
+
+    When `has_sum_in` is `True`, return only summing ADC ladders (`sum_in` port present).
+    When `has_sum_in` is `False`, return only DAC ladders (`sum_in` port absent).
+    When `has_sum_in` is `None`, return all matching ladders (backwards-compatible default).
+    """
     found: list[tuple[str, HierarchyObject, dict]] = []
 
     def walk(obj, prefix: str = "") -> None:
@@ -49,12 +58,13 @@ def find_r2r_handles(dut, width: int) -> list[tuple[str, HierarchyObject, dict]]
             return
         if not isinstance(obj, HierarchyObject):
             return
-        name = obj._name.strip()
+        name = obj._name.strip().lstrip("\\")
         full = f"{prefix}.{name}" if prefix else name
         if name == "u_r2r" or name.endswith(".u_r2r"):
-            children = {c._name.strip(): c for c in obj}
+            children = {c._name.strip().lstrip("\\"): c for c in obj}
             if "in" in children and len(children["in"]) == width:
-                found.append((full, obj, children))
+                if has_sum_in is None or ("sum_in" in children) == has_sum_in:
+                    found.append((full, obj, children))
             return
         for sub in obj:
             if isinstance(sub, (HierarchyObject, HierarchyArrayObject)):
@@ -65,9 +75,16 @@ def find_r2r_handles(dut, width: int) -> list[tuple[str, HierarchyObject, dict]]
     return found
 
 
-def find_r2r_instances(dut, width: int) -> list[tuple[str, dict]]:
+def find_r2r_instances(
+    dut,
+    width: int,
+    has_sum_in: bool | None = None,
+) -> list[tuple[str, dict]]:
     """Find all `u_r2r` macro instances whose `in` bus has bit width `width`."""
-    return [(full, children) for full, _, children in find_r2r_handles(dut, width)]
+    return [
+        (full, children)
+        for full, _, children in find_r2r_handles(dut, width, has_sum_in=has_sum_in)
+    ]
 
 
 def _resolve_candidate_path(raw: Path | str) -> Path:
@@ -149,7 +166,7 @@ class R2RDacModel:
 
     def __init__(self, dut, expected_channels: int | None = None, vdd: float = 3.3) -> None:
         self.vdd = vdd
-        self._insts = find_r2r_instances(dut, width=dac.BITS)
+        self._insts = find_r2r_instances(dut, width=dac.BITS, has_sum_in=False)
         if expected_channels is not None:
             assert len(self._insts) == expected_channels, (
                 f"Expected {expected_channels} {dac.CELL_NAME} instances, "
@@ -252,7 +269,7 @@ class DacAmsBridge:
             dut._log.info("Skipping DacAmsBridge: %s", msg)
             return None
 
-        insts = find_r2r_handles(dut, width=dac.BITS)
+        insts = find_r2r_handles(dut, width=dac.BITS, has_sum_in=False)
         if expected_channels is not None:
             assert len(insts) == expected_channels, (
                 f"Expected {expected_channels} {dac.CELL_NAME} instances, "
@@ -388,12 +405,12 @@ class DacAmsBridge:
 
 
 class R2RAdcModel:
-    """Event-driven Python analog model for 4-bit summing `r2r_ladder_4bit_sum` ADCs.
+    """Event-driven Python analog model for N-bit summing `r2r_ladder_{4,8}bit_sum` ADCs.
 
-    Watches each `u_r2r.in[3:0]` bus (= `~step[3:0]` after `clkinv_12` drivers in both RTL
-    and GL) via `ValueChange`, computes the resistive-summing node voltage
-    `V_sum = (V_in + V_dd * in / 16) / 2`, and drives `drive_handle` (e.g. `dut.ua_in`)
-    with the comparator decision `V_sum > V_dd / 2`.
+    Watches each `u_r2r.in[B-1:0]` bus (= `~step[B-1:0]` after driver cells in both RTL and GL)
+    via `ValueChange`, computes the resistive-summing node voltage
+    `V_sum = (V_in + V_dd * in / 2^B) / 2`, and drives `drive_handle` (e.g. `dut.ua_in` or
+    `dut.ua_in_8b`) with the comparator decision `V_sum > V_dd / 2`.
     """
 
     def __init__(
@@ -402,12 +419,15 @@ class R2RAdcModel:
         drive_handle,
         expected_channels: int = 4,
         vdd: float = 3.3,
+        bits: int = adc.BITS,
     ) -> None:
         self.vdd = vdd
+        self.bits = bits
+        self._levels = 1 << bits
         self._drive = drive_handle
-        self._insts = find_r2r_instances(dut, width=adc.BITS)
+        self._insts = find_r2r_instances(dut, width=bits, has_sum_in=True)
         assert len(self._insts) == expected_channels, (
-            f"Expected {expected_channels} {adc.CELL_NAME} instances, "
+            f"Expected {expected_channels} {bits}-bit summing R-2R ADC instances, "
             f"found {len(self._insts)}: {[p for p, _ in self._insts]}"
         )
         self._vin = [0.0] * expected_channels
@@ -419,11 +439,11 @@ class R2RAdcModel:
         return len(self._insts)
 
     def ladder_codes(self) -> list[int]:
-        """Return inverted ramp codes `in[3:0]` arriving at each passive ladder (0 during off)."""
+        """Return inverted ramp codes `in[B-1:0]` arriving at each passive ladder (0 during off)."""
         out = []
         for path, pins in self._insts:
             term = int(pins["term"].value)
-            assert term == 0, f"{path}.term={term}, expected 0 (tieh -> clkinv_12)"
+            assert term == 0, f"{path}.term={term}, expected 0"
             out.append(int(pins["in"].value))
         return out
 
@@ -433,8 +453,11 @@ class R2RAdcModel:
         self._update_comparators()
 
     def set_codes(self, codes: list[int]) -> None:
-        """Set mid-bin analog CV voltages corresponding to target 4-bit codes (0..15)."""
-        self.set_voltages([self.vdd * (c + 0.5) / 16.0 for c in codes])
+        """Set mid-bin analog CV voltages corresponding to target B-bit codes (0..2^B-1)."""
+        assert all(0 <= c < self._levels for c in codes), (
+            f"ADC codes {codes} out of range 0..{self._levels - 1}"
+        )
+        self.set_voltages([self.vdd * (c + 0.5) / float(self._levels) for c in codes])
 
     def _update_comparators(self) -> None:
         mask = 0
@@ -442,7 +465,7 @@ class R2RAdcModel:
             in_val = pins["in"].value
             if not in_val.is_resolvable:
                 continue
-            v_dac = self.vdd * int(in_val) / 16.0
+            v_dac = self.vdd * int(in_val) / float(self._levels)
             v_sum = 0.5 * (self._vin[ch] + v_dac)
             if v_sum > 0.5 * self.vdd:
                 mask |= 1 << ch
@@ -585,7 +608,7 @@ class AdcAmsBridge:
             dut._log.info("Skipping AdcAmsBridge: %s", msg)
             return None
 
-        insts = find_r2r_handles(dut, width=adc.BITS)
+        insts = find_r2r_handles(dut, width=adc.BITS, has_sum_in=True)
         assert len(insts) == expected_channels, (
             f"Expected {expected_channels} {adc.CELL_NAME} instances, "
             f"found {len(insts)}: {[p for p, _, _ in insts]}"
