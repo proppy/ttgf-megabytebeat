@@ -28,7 +28,14 @@ log("Comparing", target["old_version"], "->", target["new_version"])
 
 TARGETS = [
     ("TT", "src/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
-    ("ISHIKAI", "ishikai/ishikai_megabytebeat.x", "MegaBytebeatIshikai", "31250000", "gf180mcu_5v0", "500"),
+    (
+        "ISHIKAI",
+        "ishikai/ishikai_megabytebeat.x",
+        "MegaBytebeatIshikai",
+        "31250000",
+        "gf180mcu_5v0",
+        "500",
+    ),
     ("ClkDiv250", "src/clk_div.x", "ClkDiv250", "125000", "gf180mcu_5v0", ""),
 ]
 
@@ -49,7 +56,13 @@ bench_results = await parallel(
                 "mul_delta": {"type": "integer"},
                 "summary": {"type": "string"},
             },
-            "required": ["target", "sv_structurally_identical", "opt_lines_delta", "mul_delta", "summary"],
+            "required": [
+                "target",
+                "sv_structurally_identical",
+                "opt_lines_delta",
+                "mul_delta",
+                "summary",
+            ],
         },
         role=f"Benchmark {t[0]}",
         model="flash",
@@ -65,7 +78,9 @@ changelog = await agent(
 )
 
 for r in bench_results:
-    log(f"{r['target']}: identical={r['sv_structurally_identical']} opt_delta={r['opt_lines_delta']} mul_delta={r['mul_delta']} | {r['summary']}")
+    log(
+        f"{r['target']}: identical={r['sv_structurally_identical']} opt_delta={r['opt_lines_delta']} mul_delta={r['mul_delta']} | {r['summary']}"
+    )
 log("Changelog highlights:", changelog)
 
 phase("Verify Tests")
