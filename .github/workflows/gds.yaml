@@ -61,6 +61,17 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
+      - name: Run TT pre-PnR RTL tests (5 tracks, 2 DACs, Modes 5-7, digital WAV)
+        env:
+          WAVES: "0"
+        run: |
+          uv run pytest \
+            test/test_top_cocotb.py \
+            test/test_tt_cocotb.py \
+            -k "tt" \
+            --junitxml=test/results_tt_rtl.xml \
+            -v
+
       - name: Build & verify passive ADC/DAC macros & harden 2x2 analog tile
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
@@ -152,13 +163,13 @@ jobs:
           pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
           pdk_root: ${{ runner.temp }}/pdk
 
-      - name: Setup python
-        uses: actions/setup-python@v6
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - name: Install Python packages
-        run: pip install -r test/requirements.txt
+      - name: Install Python dependencies
+        run: uv sync
 
       - name: Install Icarus Verilog and libngspice0
         run: |
@@ -168,15 +179,16 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Run GL tests (4-state Icarus + max_ss/min_ff SDF + Verilator + ngspice AMS)
+      - name: Run GL tests (4-state Icarus + max_ss/min_ff SDF + Verilator + 3.3V ngspice AMS)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           AMS_NGSPICE: "1"
+          SPEF_FILE: gen/final/spef
           WAVES: "0"
         run: |
           cp tt_submission/*.v test/gate_level_netlist.v
           rm -f test/tb.vcd test/tb.fst test/results*.xml
-          GATES=yes SIM=icarus pytest \
+          GATES=yes SIM=icarus uv run pytest \
             test/test_top_cocotb.py \
             test/test_tt_cocotb.py \
             test/test_top_cocotb_extams.py \
@@ -186,18 +198,18 @@ jobs:
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
             SDF_FILE="$PWD/gen/final/sdf/max_ss_125C_3v00/tt_um_proppy_megabytebeat__max_ss_125C_3v00.sdf" \
             SDF_TIMING=max \
-            pytest test/test_top_cocotb.py \
+            uv run pytest test/test_top_cocotb.py \
             -k "tt and (reset or mixed_signal)" \
             --junitxml=test/results_gl_sdf_max.xml \
             -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
             SDF_FILE="$PWD/gen/final/sdf/min_ff_n40C_3v60/tt_um_proppy_megabytebeat__min_ff_n40C_3v60.sdf" \
             SDF_TIMING=min \
-            pytest test/test_top_cocotb.py \
+            uv run pytest test/test_top_cocotb.py \
             -k "tt and (reset or mixed_signal)" \
             --junitxml=test/results_gl_sdf_min.xml \
             -v
-          GATES=yes SIM=verilator pytest \
+          GATES=yes SIM=verilator uv run pytest \
             test/test_top_cocotb.py \
             test/test_tt_cocotb.py \
             test/test_top_cocotb_extams.py \

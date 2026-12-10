@@ -45,6 +45,12 @@ Gate-Level & SDF GL simulation:
 # Tiny Tapeout Verilator GL + 3.3 V AMS (uses test/gate_level_netlist.v by default)
 PDK_ROOT=~/.ciel GATES=yes SIM=verilator AMS_NGSPICE=1 uv run pytest test/test_top_cocotb.py test/test_tt_cocotb.py test/test_top_cocotb_extams.py -k tt -v
 
+# ISHI-KAI Verilator GL + 5.0 V AMS (with post-PnR SPEF)
+PDK_ROOT=~/.ciel GATES=yes SIM=verilator AMS_NGSPICE=1 \
+  GL_NETLIST=ishikai/final/pnl/megabytebeat_macro.pnl.v \
+  SPEF_FILE=ishikai/final/spef \
+  uv run pytest test/test_top_cocotb_extams.py -k ishikai -v
+
 # ISHI-KAI 4-state Icarus SDF GL (worst-case max corner)
 PDK_ROOT=~/.ciel GATES=yes SIM=icarus AMS_NGSPICE=0 \
   GL_NETLIST=ishikai/final/pnl/megabytebeat_macro.pnl.v \
@@ -53,12 +59,3 @@ PDK_ROOT=~/.ciel GATES=yes SIM=icarus AMS_NGSPICE=0 \
   uv run pytest test/test_top_cocotb.py -k "ishikai and (reset or mixed_signal)" -v
 ```
 
-## Tiny Tapeout `Makefile` Wrapper
-
-`test/Makefile` delegates to the converged `pytest` suite for TT while preserving `SIM`, `GATES`, `SDF_FILE`, `SDF_TIMING`, `WAVES`, `AMS_NGSPICE`, `COCOTB_TEST_FILTER`, `results.xml`, and `clean`:
-
-```sh
-make -C test
-make -C test GATES=yes SIM=verilator AMS_NGSPICE=1
-make -C test clean
-```

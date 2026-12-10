@@ -1,7 +1,63 @@
 name: test
-on: [push, workflow_dispatch]
+
+on:
+  push:
+  workflow_dispatch:
+
 jobs:
-  test:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Setup XLS (DSLX interpreter)
+        run: |
+          XLS_VERSION="v0.0.0-11264-g628b096fe"
+          curl --fail --show-error --silent -L \
+            "https://github.com/proppy/xls/releases/download/${XLS_VERSION}/xls-${XLS_VERSION}-linux-x64.tar.gz" \
+            | tar xzf - -C /tmp
+          echo "/tmp/xls-${XLS_VERSION}-linux-x64" >> "$GITHUB_PATH"
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x, tt_megabytebeat.x, ishikai_megabytebeat.x)
+        run: |
+          XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
+          for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x src/tt_megabytebeat.x ishikai/ishikai_megabytebeat.x; do
+            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
+          done
+
+      - name: Run pure-Python and shared input_sync tests
+        env:
+          WAVES: "0"
+        run: |
+          uv run pytest \
+            test/test_formulas.py \
+            test/test_lef_antenna.py \
+            test/test_monte_carlo.py \
+            test/test_input_sync_cocotb.py \
+            --junitxml=test/results_core.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "test/results*.xml"
+
+  analog:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repo
@@ -15,13 +71,10 @@ jobs:
       - name: Setup Magic
         uses: ./.github/actions/setup-magic
 
-      - name: Setup Verilator
-        uses: ./.github/actions/setup-verilator
-
-      - name: Install ngspice and libngspice0
+      - name: Install ngspice
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice libngspice0
+          sudo apt-get install -y ngspice
 
       - name: Setup GF180MCU PDK
         uses: TinyTapeout/ciel-action@v1
@@ -52,66 +105,5 @@ jobs:
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
-          uv run pytest test/test_monte_carlo.py -v
           uv run python src/dac.py --mc 50
           uv run python src/adc.py --mc 50
-
-      - name: Generate SystemVerilog for megabytebeat
-        uses: ./.github/actions/xls-action
-        with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11264-g628b096fe
-          dslx-path: src/tt_megabytebeat.x
-          dslx-top: MegaBytebeatTT
-          ir-path: src/megabytebeat.ir
-          opt-ir-path: src/megabytebeat.opt.ir
-          verilog-path: src/megabytebeat.sv
-          verilog-module-name: megabytebeat
-          verilog-reset-signal-name: reset
-          use-system-verilog: true
-          clock-period-ps: 31250000
-          delay-model: gf180mcu_3v3
-          area-model: gf180mcu_3v3
-          ffi-fallback-delay-ps: 500
-          artifact-name: xls-generated-megabytebeat
-
-      - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x, ishikai_megabytebeat.x)
-        run: |
-          XLS_STDLIB="/tmp/xls-v0.0.0-11264-g628b096fe-linux-x64/xls/dslx/stdlib"
-          for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x ishikai/ishikai_megabytebeat.x; do
-            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB" --dslx_path=src "$f"
-          done
-
-      - name: Run converged pure-Python, input_sync, and TT RTL + 3.3V AMS pytest suite
-        env:
-          PDK_ROOT: ${{ runner.temp }}/pdk
-          AMS_NGSPICE: "1"
-          WAVES: "0"
-        run: |
-          uv run pytest \
-            test/test_formulas.py \
-            test/test_lef_antenna.py \
-            test/test_input_sync_cocotb.py \
-            test/test_top_cocotb.py \
-            test/test_tt_cocotb.py \
-            test/test_top_cocotb_extams.py \
-            -k "not ishikai" \
-            --junitxml=test/results.xml \
-            -v
-
-      - name: Test Summary
-        uses: test-summary/action@v2.6
-        with:
-          paths: "test/results*.xml"
-        if: always()
-
-      - name: upload waveform and test results
-        if: success() || failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-results
-          path: |
-            test/tb.fst
-            test/tb.vcd
-            test/results*.xml
-            test/output/**
