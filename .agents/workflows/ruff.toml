@@ -1,0 +1,17 @@
+# Scoped Ruff config for Antigravity Dynamic Workflows (top-level await + injected runtime globals).
+extend = "../../pyproject.toml"
+builtins = [
+    "CONVERSATION_ID",
+    "STEP_INDEX",
+    "WORKSPACES",
+    "agent",
+    "args",
+    "log",
+    "parallel",
+    "phase",
+    "pipeline",
+    "trajectory",
+]
+
+[lint]
+extend-ignore = ["F704"]
