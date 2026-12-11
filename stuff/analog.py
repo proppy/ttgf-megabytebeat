@@ -668,7 +668,11 @@ def normalize_magic_pex_spice(
     if m_hdr is None:
         raise ValueError(f"Magic PEX output missing `.subckt {cell_name}` header")
     raw_pins = re.sub(r"\r?\n\+\s*", " ", m_hdr.group(1)).split()
-    if set(raw_pins) != set(pins):
+    raw_pin_set = set(raw_pins)
+    expected_pin_set = set(pins)
+    extra_pins = raw_pin_set - expected_pin_set
+    missing_pins = expected_pin_set - raw_pin_set
+    if extra_pins or (missing_pins and missing_pins != {"VSS"}):
         raise ValueError(
             f"Magic PEX pin mismatch on {cell_name}: "
             f"extracted={sorted(raw_pins)} vs expected={sorted(pins)}"

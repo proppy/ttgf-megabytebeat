@@ -468,3 +468,25 @@ def test_fold_parallel_fets_preserves_totals_and_pelgrom_scaling():
     assert math.isclose(float(kv["pd"]), 1.0e-6, rel_tol=1e-5)
     assert math.isclose(float(kv["ps"]), 1.3e-6, rel_tol=1e-5)
     assert "par=2" in body[2]
+
+
+def test_normalize_magic_pex_spice_implicit_vss_and_fail_closed():
+    """Verify passive macros allow implicit VSUBS->VSS substrate pin while signal mismatches fail."""
+    passive_raw = "\n".join(
+        [
+            ".subckt r2r_ladder_8bit in[0] out term",
+            "X0 in[0] out VSUBS ppolyf_u_1k_6p0 r_width=1u r_length=20u",
+            ".ends",
+            "",
+        ]
+    )
+    norm, n_res, _, _ = analog.normalize_magic_pex_spice(
+        passive_raw, "r2r_ladder_8bit", ["term", "in[0]", "out", "VSS"]
+    )
+    assert ".subckt r2r_ladder_8bit term in[0] out VSS" in norm
+    assert n_res == 1
+
+    with pytest.raises(ValueError, match="Magic PEX pin mismatch"):
+        analog.normalize_magic_pex_spice(
+            passive_raw, "r2r_ladder_8bit", ["term", "in[0]", "in[1]", "out", "VSS"]
+        )
