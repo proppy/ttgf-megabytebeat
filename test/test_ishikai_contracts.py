@@ -316,7 +316,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
                 dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
                 dy = abs((y + 1.96) - (my + yoff))
                 dist = dx + dy
-                limit = 25.0 if suf == "u_term" else 42.0
+                limit = 25.0 if suf == "u_term" else 38.0
                 assert dist < limit, f"{pref}.{suf} Z-pin dist {dist:.1f} um >= {limit} um"
 
 

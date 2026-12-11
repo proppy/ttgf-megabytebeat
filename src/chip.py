@@ -1029,9 +1029,9 @@ def plan_ishikai_placements(
         side_boundary_rows[side].add(_snap_up(my + spec.h + FP_MACRO_VERTICAL_HALO, ROW_H))
         side_boundary_rows[side].add(_snap_down(my - FP_MACRO_VERTICAL_HALO - ROW_H, ROW_H))
 
-    # Build tapcell-free driver row lists per side: 6 normal rows directly above and 2 normal rows
-    # directly below each 8-bit ladder's boundary rows (deduped per side and filtered against
-    # same-side double-density tap boundary rows so an opposite-side row can never contaminate it).
+    # Build tapcell-free driver row lists per side: 6 normal rows directly above and 3 normal rows
+    # directly below each 8-bit ladder's boundary rows (balanced 4-below / 5-above split avoids
+    # packing 6 drivers into the narrow corridor between stacked West 8-bit ADCs).
     specs_8b = [spec for spec in specs if spec.cell in cells_8b]
     side_rows: dict[str, list[tuple[float, bool, float]]] = {"W": [], "E": []}
     side_seen_ys: dict[str, set[float]] = {"W": set(), "E": set()}
@@ -1055,7 +1055,7 @@ def plan_ishikai_placements(
             tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
             side_rows[side].append((ry, is_fs, tap0))
         first_below_y = _snap_down(my - FP_MACRO_VERTICAL_HALO - ROW_H, ROW_H) - ROW_H
-        for r in range(2):
+        for r in range(3):
             ry = round(first_below_y - r * ROW_H, 2)
             if (
                 ry < bottom_boundary_y - 1e-6
