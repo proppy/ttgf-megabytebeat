@@ -9,7 +9,7 @@ description: "LibreLane/OpenROAD PnR configs, multi-clock ICG SDC constraints, p
 - **Stagger harmonic ICG domains across unbalanced CTS trees**: Never fire coincident ticks for two ICG domains derived from one master clock (`SUB_DIV` and `SUB_DIV * MAIN_DIV`) when their CTS depths differ (creates 0 ns hold windows and massive hold-buffer blowups). Stagger the slower tick to `SUB_DIV / 2` and guard it with automated SDC↔RTL contract + waveform tests checking harmonic ratio, edge-offset parity, `rst == 1` flush safety, and non-overlap.
 - **Profile PnR logs before tuning knobs**: On slowdowns or slew/SPEF failures, inspect per-step timings and `RSZ-0032` (hold buffers) / `RSZ-0038` (repair buffers) counts first (see `@.agents/workflows/pnr_triage.py`). Never bump density or repair margins on top of an undiagnosed hold-buffer blowup.
 - **GF180MCU / OpenROAD invariants**:
-  - Size against slow `DEFAULT_CORNER` (`nom_ss_125C_4v50` / `nom_ss_125C_3v30`).
+  - Size against slow `DEFAULT_CORNER` (`nom_ss_125C_4v50` / `nom_ss_125C_3v00`).
   - Never match `u_icg` in `RSZ_DONT_TOUCH_RX` (`(* keep *)` already protects it in Yosys; `dont_touch` blocks buffering `u_icg/E`).
   - Keep `/// sta-blackbox` Verilog models in standalone `.v` files (file-scoped in OpenROAD).
   - `Odb.ManualGlobalPlacement` marks stdcells `PLACED` (unfixed, movable by `NegotiationLegalizer`); stdcells that must stay locked need `FIRM` status *after* `CutRows`/`TapEndcapInsertion` (or baked inside a hard macro).

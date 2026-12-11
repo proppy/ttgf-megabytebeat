@@ -49,7 +49,7 @@ module ishikai_macro_tb (
     wire _unused = &{ua[11:4], 1'b0};
 
 `ifdef SDF_ANNOTATE
-    // SDF file existence and `(DELAYFILE` header are validated by `test/runner.py` before launch.
+    // SDF file existence and `(DELAYFILE` header are validated by `stuff/runner.py` before launch.
     string sdf_file;
     initial begin
         if (!$value$plusargs("sdf_file=%s", sdf_file)) begin

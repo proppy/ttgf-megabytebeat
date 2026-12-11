@@ -8,14 +8,21 @@ on:
       - "adc/**"
       - "dac/**"
       - "bytebeat/**"
-      - "clk_div/**"
       - "stuff/**"
       - "conftest.py"
       - "info.yaml"
       - "pyproject.toml"
       - ".github/workflows/gds.yaml"
-      - ".github/actions/**"
+      - ".github/actions/xls-action/**"
+      - ".github/actions/setup-xls/**"
+      - ".github/actions/setup-klayout/**"
+      - ".github/actions/setup-magic/**"
+      - ".github/actions/setup-verilator/**"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   gds:
@@ -29,8 +36,6 @@ jobs:
       - name: Generate SystemVerilog for megabytebeat
         uses: ./.github/actions/xls-action
         with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11384-gead16df43
           dslx-path: ttgf/tt_megabytebeat.x
           dslx-top: MegaBytebeatTT
           ir-path: gen/ttgf/megabytebeat.ir

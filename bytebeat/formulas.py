@@ -1,10 +1,10 @@
 # Copyright 2025-2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared Python reference models for the 5-track and 24-track bytebeat formulas in `src/bytebeat.x`.
+"""Shared Python reference models for the 5-track and 24-track bytebeat formulas in `bytebeat/bytebeat.x`.
 
-Imported by the converged cocotb/AMS suites (`test/test_top_cocotb.py`, `test/test_top_cocotb_extams.py`,
-`test/test_tt_cocotb.py`, `test/test_ishikai_cocotb.py`) and ISHI-KAI `d_cosim` tests
-(`test/test_ishikai_ngspice.py`) so RTL, GL, AMS, and Eurorack co-sim never drift.
+Imported by the converged cocotb/AMS suites (`stuff/top_cocotb.py`, `stuff/top_cocotb_extams.py`,
+`ttgf/test_ttgf_cocotb*.py`, `ishikai/test_ishikai_cocotb*.py`) and ISHI-KAI `d_cosim` tests
+(`ishikai/test_ishikai_ngspice.py`) so RTL, GL, AMS, and Eurorack co-sim never drift.
 """
 
 from __future__ import annotations
@@ -292,7 +292,7 @@ TRACK_NAMES_24: tuple[str, ...] = (
     "dmm_staircase",
 )
 
-# Canonical default parameter presets packed LSB-first as `{d, c, b, a}` (`u16`) matching `src/bytebeat.x`.
+# Canonical default parameter presets packed LSB-first as `{d, c, b, a}` (`u16`) matching `bytebeat/bytebeat.x`.
 DEFAULT_PARAMS_24: tuple[int, ...] = (
     0x0A2A,  # 0:  the42melody            (a=10->42, b=2,  c=10, d=0)
     0x0A0F,  # 1:  fractaltrees           (a=15->255, b=0, c=10->257, d=0)

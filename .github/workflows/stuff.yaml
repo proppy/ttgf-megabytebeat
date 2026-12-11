@@ -1,0 +1,53 @@
+name: stuff
+
+on:
+  push:
+    paths:
+      - "stuff/**"
+      - "adc/__init__.py"
+      - "adc/macro.py"
+      - "dac/__init__.py"
+      - "dac/macro.py"
+      - "conftest.py"
+      - "pyproject.toml"
+      - ".github/workflows/stuff.yaml"
+      - ".github/actions/setup-verilator/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  stuff:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run stuff unit & input_sync cocotb tests
+        env:
+          WAVES: "0"
+        run: |
+          uv run pytest stuff/ \
+            --junitxml=gen/results_stuff.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "gen/results_stuff.xml"

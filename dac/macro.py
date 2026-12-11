@@ -2,9 +2,9 @@
 """Parametric pure-passive N-bit R-2R ladder & 8-bit DAC workflow.
 
 Builds a pure-passive N-bit poly-resistor R-2R ladder from single `horiz_hres_6p0` resistor
-finger primitives (optionally with a top 1R summing branch for `adc.py`), emits collateral via
+finger primitives (optionally with a top 1R summing branch for `adc/macro.py`), emits collateral via
 `analog.emit_macro`, and verifies KLayout DRC/LVS plus multi-corner 256-code `ngspice` linearity
-with external `clkbuf_20` drivers (`src/dac_dc.spice`) across TTGF26c (3.3 V) and wafer.space (5.0 V).
+with external `clkbuf_20` drivers (`dac/dac_dc.spice`) across TTGF26c (3.3 V) and wafer.space (5.0 V).
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ except ImportError:  # pragma: no cover - layout build only needed for GDS gener
 from stuff import analog, gf180, tools
 
 DAC_DIR = Path(__file__).resolve().parent
-SRC_DIR = DAC_DIR
 REPO_ROOT = DAC_DIR.parent
 BITS = 8
 CELL_NAME = "r2r_ladder_8bit"
@@ -270,7 +269,7 @@ def simulate_dac_corners(
     def _run_corner(spec: tuple[str, str, float, float, float, float]) -> DacCornerResult:
         corner, rcorner, vdd, temp, max_dnl, max_inl = spec
         _, samples, currents = analog.run_ngspice(
-            SRC_DIR / "dac_dc.spice", spice, corner, rcorner, vdd=vdd, temp=temp
+            DAC_DIR / "dac_dc.spice", spice, corner, rcorner, vdd=vdd, temp=temp
         )
         return DacCornerResult(
             corner=corner,
@@ -327,7 +326,7 @@ def simulate_dac_mc(
             sc_override = Path(sc_tmp) / "sc_mc.spice"
             sc_override.write_text(perturbed_sc, encoding="utf-8")
             _, samples, _ = analog.run_ngspice(
-                SRC_DIR / "dac_dc.spice",
+                DAC_DIR / "dac_dc.spice",
                 spice,
                 corner,
                 rcorner,
@@ -378,9 +377,8 @@ def find_spice(explicit: Path | None = None, prefer_pex: bool = True) -> Path | 
     if env_path:
         candidates.append(Path(env_path))
     suffixes = (".pex.spice", ".spice") if prefer_pex else (".spice", ".pex.spice")
-    for base in (REPO_ROOT / "gen/dac", REPO_ROOT / "gen_tt/dac"):
-        for suf in suffixes:
-            candidates.append(base / f"{CELL_NAME}{suf}")
+    for suf in suffixes:
+        candidates.append(REPO_ROOT / "gen/dac" / f"{CELL_NAME}{suf}")
     for path in candidates:
         if path.is_file():
             return path
@@ -1143,7 +1141,9 @@ def main() -> None:
             if spice_cand.is_file():
                 explicit = spice_cand
         spice = find_spice(explicit=explicit, prefer_pex=True)
-        assert spice is not None, "Missing built DAC SPICE/PEX netlist (run dac.py first)"
+        assert spice is not None, (
+            "Missing built DAC SPICE/PEX netlist (run uv run python -m dac first)"
+        )
         # Unsigned max(|DNL|) over 255 codes includes +0.359 LSB systematic positive MSB carry
         # widening at 5.0 V (L_2R=19.80 um is trimmed for 3.3 V clkbuf_20 R_on) plus ~0.25 LSB
         # per-finger Pelgrom sigma at W=1 um. Monotonicity is gated strictly by monotonic_yield

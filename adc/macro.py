@@ -2,9 +2,9 @@
 """4-bit & 8-bit Ramp ADC passive analog macros: builds & verifies `r2r_ladder_{4,8}bit_sum`.
 
 - 4-bit (`r2r_ladder_4bit_sum`): `clkinv_12` drivers and 2-stage `aoi21_1` + `inv_1` comparator in
-  `src/sc_adc_ramp_1ch_4b.v` (instantiated from `src/adc_ramp.x` via XLS `#[extern_verilog]`).
+  `adc/sc_adc_ramp_1ch_4b.v` (instantiated from `adc/adc_ramp.x` via XLS `#[extern_verilog]`).
 - 8-bit (`r2r_ladder_8bit_sum`): `tiel` -> `clkbuf_20` + 8x (`clkinv_4` -> `clkbuf_20`) drivers
-  and 3-stage `tiel` -> `aoi21_1` -> `inv_1` -> `buf_2` comparator in `src/sc_adc_ramp_1ch_8b.v`.
+  and 3-stage `tiel` -> `aoi21_1` -> `inv_1` -> `buf_2` comparator in `adc/sc_adc_ramp_1ch_8b.v`.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ import dac
 from stuff import analog, gf180, tools
 
 ADC_DIR = Path(__file__).resolve().parent
-SRC_DIR = ADC_DIR
 REPO_ROOT = ADC_DIR.parent
 CHANNELS = 4
 BITS = 4
@@ -257,9 +256,8 @@ def find_spice(
     if env_path:
         candidates.append(Path(env_path))
     suffixes = (".pex.spice", ".spice") if prefer_pex else (".spice", ".pex.spice")
-    for base in (REPO_ROOT / "gen/adc", REPO_ROOT / "gen_tt/adc"):
-        for suf in suffixes:
-            candidates.append(base / f"{cell_name}{suf}")
+    for suf in suffixes:
+        candidates.append(REPO_ROOT / "gen/adc" / f"{cell_name}{suf}")
     for path in candidates:
         if path.is_file():
             return path
@@ -1388,7 +1386,7 @@ def simulate_adc_corners(
     def _run_corner(spec: tuple[str, str, float, float, float, float]) -> AdcCornerResult:
         corner, rcorner, vdd, temp, max_dnl, max_inl = spec
         (trips,) = analog.run_ngspice(
-            SRC_DIR / "adc_ramp.spice", spice, corner, rcorner, vdd=vdd, temp=temp
+            ADC_DIR / "adc_ramp.spice", spice, corner, rcorner, vdd=vdd, temp=temp
         )
         return AdcCornerResult(
             corner=corner,
@@ -1484,7 +1482,7 @@ def simulate_adc_mc(
                 sc_override = Path(sc_tmp) / "sc_mc.spice"
                 sc_override.write_text(perturbed_sc, encoding="utf-8")
                 (trips,) = analog.run_ngspice(
-                    SRC_DIR / "adc_ramp.spice",
+                    ADC_DIR / "adc_ramp.spice",
                     spice,
                     corner,
                     rcorner,
@@ -1723,7 +1721,7 @@ def main() -> None:
         )
         assert spice is not None, (
             f"Missing built {args.bits}-bit ADC SPICE/PEX netlist "
-            f"(run adc.py --bits {args.bits} first)"
+            f"(run uv run python -m adc --bits {args.bits} first)"
         )
         if args.bits == BITS_8:
             dnl_limit = 1.75 if args.mc_global else 1.5

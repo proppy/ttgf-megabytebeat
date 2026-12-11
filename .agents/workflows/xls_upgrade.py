@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 
-DSLX_PATH = "adc:dac:bytebeat:clk_div:ttgf:ishikai"
+DSLX_PATH = "adc:dac:bytebeat:ttgf:ishikai"
 TARGETS = [
     ("TT", "ttgf/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
     (
@@ -25,18 +25,26 @@ TARGETS = [
         "gf180mcu_5v0",
         "500",
     ),
-    ("ClkDiv250", "clk_div/clk_div.x", "ClkDiv250", "125000", "gf180mcu_5v0", ""),
+    ("ClkDiv250", "ishikai/clk_div.x", "ClkDiv250", "125000", "gf180mcu_5v0", ""),
+    ("AdcRamp8b", "adc/adc_ramp.x", "AdcRamp8b", "3125000", "gf180mcu_5v0", "500"),
 ]
 
 
 def _discover_versions() -> tuple[str, str]:
     versions: set[str] = set()
-    for wf in sorted(Path(".github/workflows").glob("*.yaml")):
-        text = wf.read_text(encoding="utf-8")
-        versions.update(re.findall(r"xls-version:\s*(\S+)", text))
-        versions.update(re.findall(r'XLS_VERSION="([^"]+)"', text))
+    scan_files = [
+        *sorted(Path(".github/workflows").glob("*.yaml")),
+        *sorted(Path(".github/actions").glob("*/action.yml")),
+    ]
+    for cfg in scan_files:
+        text = cfg.read_text(encoding="utf-8")
+        versions.update(re.findall(r"xls-version:\s*(v[0-9A-Za-z._-]+)", text))
+        versions.update(re.findall(r'XLS_VERSION="(v[0-9A-Za-z._-]+)"', text))
+        versions.update(re.findall(r"VER:-(v[0-9A-Za-z._-]+)", text))
     if not versions:
-        raise RuntimeError("No xls-version found in .github/workflows/*.yaml")
+        raise RuntimeError(
+            "No xls-version found in .github/workflows/*.yaml or .github/actions/*/action.yml"
+        )
     old_ver = sorted(versions)[-1]
 
     new_ver = str(args.get("xls_version", "")).strip()
@@ -170,9 +178,7 @@ log("Changelog highlights:", changelog)
 phase("Deterministic DSLX & IR-JIT Verification")
 stdlib_new = str(new_dir / "xls/dslx/stdlib")
 dslx_files = [
-    p
-    for d in ("adc", "clk_div", "dac", "bytebeat", "ttgf", "ishikai")
-    for p in sorted(Path(d).glob("*.x"))
+    p for d in ("adc", "dac", "bytebeat", "ttgf", "ishikai") for p in sorted(Path(d).glob("*.x"))
 ]
 for f in dslx_files:
     subprocess.run(
@@ -197,4 +203,4 @@ try:
     )
     log("IR-JIT WAV parity PASSED.")
 finally:
-    shutil.rmtree(Path("test/output"), ignore_errors=True)
+    shutil.rmtree(Path("gen/output/dslx"), ignore_errors=True)

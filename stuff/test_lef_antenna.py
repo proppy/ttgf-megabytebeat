@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests verifying LEF antenna pin properties emitted by `src/analog.py:export_lef()`."""
+"""Unit tests verifying LEF antenna pin properties emitted by `stuff/analog.py:export_lef()`."""
 
 from __future__ import annotations
 

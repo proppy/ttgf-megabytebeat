@@ -12,11 +12,14 @@ RUN apt install -y iverilog gtkwave python3 python3-pip python3-venv python3-tk 
 RUN mkdir -p /ttsetup
 RUN git clone https://github.com/TinyTapeout/tt-support-tools /ttsetup/tt-support-tools
 
-COPY test/requirements.txt /ttsetup/test_requirements.txt
+COPY pyproject.toml /ttsetup/pyproject.toml
 COPY .devcontainer/copy_tt_support_tools.sh /ttsetup
 
 RUN python -m venv /ttsetup/venv
-RUN /ttsetup/venv/bin/pip install -r /ttsetup/test_requirements.txt -r /ttsetup/tt-support-tools/requirements.txt
+RUN /ttsetup/venv/bin/pip install uv && \
+    /ttsetup/venv/bin/uv pip install --python /ttsetup/venv/bin/python \
+        -r /ttsetup/tt-support-tools/requirements.txt \
+        -r /ttsetup/pyproject.toml
 
 # Install verible (for formatting)
 RUN umask 022 && \
@@ -24,5 +27,4 @@ RUN umask 022 && \
     tar zxf - -C /usr/local --strip-components=1 && \
     chmod 755 /usr/local/bin
 
-# Install LibreLane
-RUN /ttsetup/venv/bin/pip install librelane==2.4.2
+# LibreLane==3.0.17 is installed from pyproject.toml above.

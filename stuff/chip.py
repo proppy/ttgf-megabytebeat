@@ -4,7 +4,7 @@
 Derives passive `r2r_ladder_4bit_sum` (4-bit ADC), `r2r_ladder_8bit_sum` (8-bit ADC), and
 `r2r_ladder_8bit` (DAC) macro anchors plus disjoint, tapcell-free `clkbuf_20` driver and
 comparator placements directly from XLS-generated Verilog and target pin/floorplan geometry,
-eliminating hand-maintained coordinates from `src/config.json` and `ishikai/config.yaml`.
+eliminating hand-maintained coordinates from `ttgf/config.json` and `ishikai/config.yaml`.
 """
 
 from __future__ import annotations

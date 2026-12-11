@@ -14,10 +14,12 @@ mc_runs = str(args.get("mc", "")).strip()
 MACRO_CMDS: list[tuple[str, list[list[str]]]] = [
     ("r2r_ladder_8bit", [["uv", "run", "python", "-m", "dac"]]),
     ("r2r_ladder_4bit_sum", [["uv", "run", "python", "-m", "adc"]]),
+    ("r2r_ladder_8bit_sum", [["uv", "run", "python", "-m", "adc", "--bits", "8"]]),
 ]
 if mc_runs:
     MACRO_CMDS[0][1].append(["uv", "run", "python", "-m", "dac", "--mc", mc_runs])
     MACRO_CMDS[1][1].append(["uv", "run", "python", "-m", "adc", "--mc", mc_runs])
+    MACRO_CMDS[2][1].append(["uv", "run", "python", "-m", "adc", "--bits", "8", "--mc", mc_runs])
 if spef_dir and Path(spef_dir).exists():
     MACRO_CMDS[0][1].append(
         [
@@ -35,6 +37,23 @@ if spef_dir and Path(spef_dir).exists():
         ]
     )
     MACRO_CMDS[1][1].append(["uv", "run", "python", "-m", "adc", "--check-spef", spef_dir])
+    MACRO_CMDS[2][1].append(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "adc",
+            "--bits",
+            "8",
+            "--check-spef",
+            spef_dir,
+            "--channels",
+            "4",
+            "--in-nets",
+            "ua[12],ua[13],ua[14],ua[15]",
+        ]
+    )
 
 
 async def _run_macro(macro: str, cmds: list[list[str]]) -> dict:

@@ -1,0 +1,68 @@
+name: Setup XLS
+description: Install and cache proppy/xls release binaries and libxls.so (DSLX interpreter, IR-JIT, codegen).
+
+inputs:
+  xls-repo:
+    description: GitHub repository (owner/repo) providing XLS release tarballs.
+    required: false
+    default: ""
+  xls-version:
+    description: XLS release tag (defaults to repo-pinned release).
+    required: false
+    default: ""
+
+outputs:
+  xls-dir:
+    description: Path to extracted XLS toolchain directory.
+    value: ${{ steps.install.outputs.xls-dir }}
+  stdlib-path:
+    description: Path to XLS DSLX standard library.
+    value: ${{ steps.install.outputs.stdlib-path }}
+  libxls-path:
+    description: Path to bundled libxls.so for IR-JIT ctypes tests.
+    value: ${{ steps.install.outputs.libxls-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve XLS release coordinates
+      id: resolve
+      shell: bash
+      run: |
+        REPO="${{ inputs.xls-repo }}"
+        VER="${{ inputs.xls-version }}"
+        REPO="${REPO:-proppy/xls}"
+        VER="${VER:-v0.0.0-11384-gead16df43}"
+        echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
+        echo "version=${VER}" >> "$GITHUB_OUTPUT"
+        echo "dir=${RUNNER_TEMP}/xls-${VER}-linux-x64" >> "$GITHUB_OUTPUT"
+
+    - name: Cache XLS ${{ steps.resolve.outputs.version }}
+      id: cache-xls
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.resolve.outputs.dir }}
+        key: xls-${{ runner.os }}-${{ steps.resolve.outputs.repo }}-${{ steps.resolve.outputs.version }}
+
+    - name: Install XLS ${{ steps.resolve.outputs.version }}
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        REPO="${{ steps.resolve.outputs.repo }}"
+        VER="${{ steps.resolve.outputs.version }}"
+        XLS_DIR="${{ steps.resolve.outputs.dir }}"
+        if [ ! -x "${XLS_DIR}/interpreter_main" ]; then
+          curl --fail --show-error --silent --retry 3 --retry-delay 5 -L \
+            "https://github.com/${REPO}/releases/download/${VER}/xls-${VER}-linux-x64.tar.gz" \
+            | tar xzf - -C "${RUNNER_TEMP}"
+        fi
+        STDLIB="${XLS_DIR}/xls/dslx/stdlib"
+        LIBXLS="${XLS_DIR}/lib/libxls.so"
+        echo "${XLS_DIR}" >> "$GITHUB_PATH"
+        echo "XLS_DIR=${XLS_DIR}" >> "$GITHUB_ENV"
+        echo "XLS_STDLIB_PATH=${STDLIB}" >> "$GITHUB_ENV"
+        echo "LIBXLS_PATH=${LIBXLS}" >> "$GITHUB_ENV"
+        echo "xls-dir=${XLS_DIR}" >> "$GITHUB_OUTPUT"
+        echo "stdlib-path=${STDLIB}" >> "$GITHUB_OUTPUT"
+        echo "libxls-path=${LIBXLS}" >> "$GITHUB_OUTPUT"

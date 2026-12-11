@@ -2,8 +2,8 @@
 `timescale 1ns / 1ps
 
 /* This testbench instantiates the module and exposes digital + analog DAC wires
-   that can be driven / tested by `test_top_cocotb.py`, `test_tt_cocotb.py`, and
-   `test_top_cocotb_extams.py`.
+   that can be driven / tested by `ttgf/test_ttgf_cocotb.py` and
+   `ttgf/test_ttgf_cocotb_extams.py`.
 */
 module tb ();
 
@@ -53,7 +53,7 @@ module tb ();
   );
 
 `ifdef SDF_ANNOTATE
-  // SDF file existence and `(DELAYFILE` header are validated by `test/runner.py` before launch.
+  // SDF file existence and `(DELAYFILE` header are validated by `stuff/runner.py` before launch.
   string sdf_file;
   initial begin
     if (!$value$plusargs("sdf_file=%s", sdf_file)) begin

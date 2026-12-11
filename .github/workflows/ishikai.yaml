@@ -7,13 +7,20 @@ on:
       - "adc/**"
       - "dac/**"
       - "bytebeat/**"
-      - "clk_div/**"
       - "stuff/**"
       - "conftest.py"
       - "pyproject.toml"
       - ".github/workflows/ishikai.yaml"
-      - ".github/actions/**"
+      - ".github/actions/xls-action/**"
+      - ".github/actions/setup-xls/**"
+      - ".github/actions/setup-klayout/**"
+      - ".github/actions/setup-magic/**"
+      - ".github/actions/setup-verilator/**"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   macro:
@@ -27,8 +34,6 @@ jobs:
       - name: Generate Verilog for megabytebeat
         uses: ./.github/actions/xls-action
         with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11384-gead16df43
           dslx-path: ishikai/ishikai_megabytebeat.x
           dslx-top: MegaBytebeatIshikai
           ir-path: gen/ishikai/megabytebeat.ir
@@ -46,9 +51,7 @@ jobs:
       - name: Generate Verilog for clk_div
         uses: ./.github/actions/xls-action
         with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11384-gead16df43
-          dslx-path: clk_div/clk_div.x
+          dslx-path: ishikai/clk_div.x
           dslx-top: ClkDiv250
           ir-path: gen/ishikai/clk_div.ir
           opt-ir-path: gen/ishikai/clk_div.opt.ir
@@ -64,8 +67,6 @@ jobs:
       - name: Generate Verilog for adc_ramp_8b
         uses: ./.github/actions/xls-action
         with:
-          xls-repo: proppy/xls
-          xls-version: v0.0.0-11384-gead16df43
           dslx-path: adc/adc_ramp.x
           dslx-top: AdcRamp8b
           ir-path: gen/ishikai/adc_ramp_8b.ir

@@ -10,6 +10,10 @@ on:
       - ".github/workflows/docs.yaml"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   docs:
     runs-on: ubuntu-24.04

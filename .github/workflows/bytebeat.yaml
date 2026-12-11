@@ -1,0 +1,62 @@
+name: bytebeat
+
+on:
+  push:
+    paths:
+      - "bytebeat/**"
+      - "adc/adc_ramp.x"
+      - "dac/dac.x"
+      - "stuff/__init__.py"
+      - "stuff/wav.py"
+      - "conftest.py"
+      - "pyproject.toml"
+      - ".github/workflows/bytebeat.yaml"
+      - ".github/actions/setup-xls/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  bytebeat:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup XLS
+        uses: ./.github/actions/setup-xls
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run bytebeat DSLX tests (interpreter + JIT)
+        run: |
+          DSLX_PATH="adc:dac:bytebeat:ttgf:ishikai"
+          for f in bytebeat/bytebeat.x bytebeat/megabytebeat.x; do
+            echo "=== Testing $f ==="
+            interpreter_main --compare=jit \
+              --dslx_stdlib_path="$XLS_STDLIB_PATH" \
+              --dslx_path="$DSLX_PATH" \
+              "$f"
+          done
+
+      - name: Run bytebeat pytest & XLS IR-JIT WAV parity tests
+        run: |
+          uv run pytest bytebeat/ \
+            --junitxml=gen/results_bytebeat.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "gen/results_bytebeat.xml"
