@@ -1,0 +1,38 @@
+name: adc
+
+on:
+  push:
+    paths:
+      - "adc/**"
+      - "stuff/analog.py"
+      - "stuff/gf180.py"
+      - "stuff/tools.py"
+      - "pyproject.toml"
+      - ".github/workflows/adc.yaml"
+      - ".github/actions/setup-analog-env/**"
+      - ".github/actions/setup-klayout/**"
+      - ".github/actions/setup-magic/**"
+  workflow_dispatch:
+
+jobs:
+  adc:
+    name: adc_${{ matrix.bits }}b
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [4, 8]
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup analog toolchain & GF180MCU PDK
+        uses: ./.github/actions/setup-analog-env
+
+      - name: Verify ${{ matrix.bits }}-bit Ramp ADC (DRC, LVS, Magic PEX, PVT ngspice, render)
+        run: uv run python -m adc --bits ${{ matrix.bits }}
+
+      - name: Verify ${{ matrix.bits }}-bit Ramp ADC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)
+        run: uv run python -m adc --bits ${{ matrix.bits }} --mc 50

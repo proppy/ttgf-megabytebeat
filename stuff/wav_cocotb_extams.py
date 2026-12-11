@@ -1,11 +1,11 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Lowering-integrity analog AMS WAV tests (`model <-> ams`, `libngspice0`, `AMS_NGSPICE=1`).
+"""Shared lowering-integrity analog AMS WAV testbase (`model <-> ams`, `libngspice0`, `AMS_NGSPICE=1`).
 
-Parameterized over `tt` (3.3 V / 5 tracks / 2 DACs) and `ishikai` (5.0 V / 24 tracks / 8 DACs):
-  - `test_wav_ams[tt|ishikai]` measures a monotonic 256-code BSIM3v3 DC LUT on Magic-extracted
-    `r2r_ladder_8bit.pex.spice` + post-PnR SPEF, renders 8-bit & 16-bit AMS WAVs into
-    `test/output/<variant>/`, and asserts bit-exact 8-bit parity with `test/formulas.py`.
+Instantiated per target in `ttgf/test_ttgf_cocotb_extams.py` and `ishikai/test_ishikai_cocotb_extams.py`.
+Measures a monotonic 256-code BSIM3v3 DC LUT on Magic-extracted `r2r_ladder_8bit.pex.spice` +
+post-PnR SPEF, renders 8-bit & 16-bit AMS WAVs into `gen/output/<variant>/`, and asserts bit-exact
+8-bit parity with `bytebeat/formulas.py`.
 """
 
 from __future__ import annotations
@@ -15,15 +15,13 @@ import math
 import os
 
 import cocotb
-import pytest
 
 from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24
 from stuff.analog_model import DacAmsBridge
 from stuff.harness import TopDutAdapter, capture_wav_tracks, current_variant
 from stuff.runner import (
     INIT_PARAMS,
-    TEST_DIR,
-    VARIANT_NAMES,
+    OUTPUT_DIR,
     VARIANTS,
     is_gates_mode,
     resolve_variant_spef,
@@ -31,8 +29,6 @@ from stuff.runner import (
     sim_suffix,
 )
 from stuff.wav import SAMPLE_RATE, write_wav, write_wav_16bit
-
-pytestmark = [pytest.mark.cocotb, pytest.mark.cocotb_extams]
 
 
 @cocotb.test()
@@ -69,7 +65,7 @@ async def cocotb_wav_ams(dut):
         for idx in range(variant.n_tracks):
             golden[idx].append(vals[idx])
 
-    out_dir = TEST_DIR / "output" / variant.name
+    out_dir = OUTPUT_DIR / variant.name
     lsb = ams.vdd / 256.0
     max_ams_err_lsb = 0.0
     sum_sq_err_lsb = 0.0
@@ -105,8 +101,7 @@ async def cocotb_wav_ams(dut):
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_wav_ams(variant: str) -> None:
+def run_wav_ams(variant: str) -> None:
     """Render and golden-verify 8-bit & 16-bit AMS WAVs at variant VDD (+ optional SPEF)."""
     cfg = VARIANTS[variant]
     sim = os.environ.get("SIM", "verilator").strip() or "verilator"
@@ -115,7 +110,7 @@ def test_wav_ams(variant: str) -> None:
     num_samples = int(os.environ.get("NUM_SAMPLES", str(default_samples)))
     run_cocotb_test(
         variant,
-        test_module="test_wav_cocotb_extams",
+        test_module="stuff.wav_cocotb_extams",
         test_filter="cocotb_wav_ams",
         min_tests=1,
         extra_env={"AMS_NGSPICE": "1", "WAV_NUM_SAMPLES": str(num_samples)},

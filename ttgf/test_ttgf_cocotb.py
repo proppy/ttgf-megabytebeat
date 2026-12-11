@@ -25,6 +25,12 @@ from stuff.runner import (
     pack_tt_ui,
     run_cocotb_test,
 )
+from stuff.top_cocotb import (
+    run_end_to_end_mixed_signal,
+    run_reset_and_standby,
+    run_transport,
+)
+from stuff.wav_cocotb import run_wav
 
 pytestmark = pytest.mark.cocotb
 
@@ -173,41 +179,61 @@ async def cocotb_ui_dac_mux(dut):
         adapter.adc.stop()
 
 
-def test_tt_mode5_preset_adc_bypass() -> None:
+def test_ttgf_reset_and_standby() -> None:
+    """Verify `rst_n=0` and `ena=0` standby power-gating clamps for Tiny Tapeout."""
+    run_reset_and_standby("tt")
+
+
+def test_ttgf_end_to_end_mixed_signal() -> None:
+    """Verify end-to-end digital mixed-signal sweep, CV toggles, standby & reset for Tiny Tapeout."""
+    run_end_to_end_mixed_signal("tt")
+
+
+def test_ttgf_transport() -> None:
+    """Verify all 4 transport control tests (`step_mode`, `step_in`, `t_reset`) for Tiny Tapeout."""
+    run_transport("tt")
+
+
+def test_ttgf_mode5_preset_adc_bypass() -> None:
     """Verify TT Mode 5 (`ui_in[4:2]=5`) preset `0x0a2a` bypass & live recovery."""
     run_cocotb_test(
         "tt",
-        test_module="ttgf.test_tt_cocotb",
+        test_module="ttgf.test_ttgf_cocotb",
         test_filter="cocotb_mode5_preset_adc_bypass",
         min_tests=1,
     )
 
 
-def test_tt_mode6_dac_characterization() -> None:
+def test_ttgf_mode6_dac_characterization() -> None:
     """Verify TT Mode 6 (`ui_in[4:2]=6`) direct `uio_in` -> DAC0/DAC1 characterization."""
     run_cocotb_test(
         "tt",
-        test_module="ttgf.test_tt_cocotb",
+        test_module="ttgf.test_ttgf_cocotb",
         test_filter="cocotb_mode6_dac_characterization",
         min_tests=1,
     )
 
 
-def test_tt_mode7_adc_and_loopback_characterization() -> None:
+def test_ttgf_mode7_adc_and_loopback_characterization() -> None:
     """Verify TT Mode 7 (`ui_in[4:2]=7`) 16-bit ADC readout & ADC->DAC loopback."""
     run_cocotb_test(
         "tt",
-        test_module="ttgf.test_tt_cocotb",
+        test_module="ttgf.test_ttgf_cocotb",
         test_filter="cocotb_mode7_adc_and_loopback_characterization",
         min_tests=1,
     )
 
 
-def test_tt_ui_dac_mux() -> None:
+def test_ttgf_ui_dac_mux() -> None:
     """Verify all 25 independent TT `ui_in[4:2]`/`ui_in[7:5]` 2-DAC mux combinations & `uo_out` parity."""
     run_cocotb_test(
         "tt",
-        test_module="ttgf.test_tt_cocotb",
+        test_module="ttgf.test_ttgf_cocotb",
         test_filter="cocotb_ui_dac_mux",
         min_tests=1,
     )
+
+
+def test_ttgf_wav() -> None:
+    """Render and golden-verify 5-track digital 8 kHz WAVs + `uo_out` parity for Tiny Tapeout."""
+    run_wav("tt")

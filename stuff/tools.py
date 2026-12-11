@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterable
 from dataclasses import dataclass
 import os
@@ -170,12 +171,27 @@ def check_librelane_container_tools(
     ]
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--tools",
+        default="",
+        help="Comma-separated subset of tools to check (default: all pinned tools)",
+    )
+    parser.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Skip pulling/querying the LibreLane Docker image (native checks only)",
+    )
+    args = parser.parse_args(argv)
+    tools = [t.strip() for t in args.tools.split(",") if t.strip()] or None
+
     checks: list[ToolVersionCheck] = [
         check_librelane_package_version(),
-        *check_native_tools(),
-        *check_librelane_container_tools(),
+        *check_native_tools(tools=tools),
     ]
+    if not args.no_docker:
+        checks.extend(check_librelane_container_tools(tools=tools))
 
     for c in checks:
         status = "OK" if c.ok else "MISMATCH"

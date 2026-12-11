@@ -1,38 +1,27 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Parametric `cocotbext-ams` (`libngspice0`, `AMS_NGSPICE=1`) suite across `tt` (3.3 V) & `ishikai` (5.0 V).
+"""Shared `cocotbext-ams` (`libngspice0`, `AMS_NGSPICE=1`) testbase across `tt` (3.3 V) & `ishikai` (5.0 V).
 
-Enforces live `libngspice0` co-simulation with zero silent skips:
-  - `test_mixed_signal_ams_end_to_end[tt|ishikai]` (4ch ADC + Nch DAC + `analog_vcd`)
-  - `test_dac_ams_dc_vs_tran[tt|ishikai]` (256-code monotonic DC LUT vs 3 live transient windows)
-  - `test_dac_ams_pvt[tt|ishikai]` (3.3 V TT corners / 5.0 V ISHI-KAI corners + 127/128 MSB carry)
-  - `test_adc_ams_pvt[tt|ishikai]` (15-trip DNL/INL + live 2-sweep transient across PVT corners)
+Instantiated per target in `ttgf/test_ttgf_cocotb_extams.py` and `ishikai/test_ishikai_cocotb_extams.py`.
+Enforces live `libngspice0` co-simulation with zero silent skips.
 """
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
-import sys
 
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
-import pytest
 
-TEST_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TEST_DIR.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from bytebeat.formulas import eval_tracks_24  # noqa: E402
-from stuff import analog  # noqa: E402
-from stuff.analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge  # noqa: E402
-from stuff.harness import TopDutAdapter, current_variant  # noqa: E402
-from stuff.runner import (  # noqa: E402
+from bytebeat.formulas import eval_tracks_24
+from stuff import analog
+from stuff.analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge
+from stuff.harness import TopDutAdapter, current_variant
+from stuff.runner import (
     CORE_PERIOD_PS,
     INIT_PARAMS,
+    OUTPUT_DIR,
     SAMPLE_TICKS,
-    VARIANT_NAMES,
     VARIANTS,
     pack_tt_ui,
     resolve_variant_spef,
@@ -40,8 +29,6 @@ from stuff.runner import (  # noqa: E402
     side_dacs,
     sim_suffix,
 )
-
-pytestmark = [pytest.mark.cocotb, pytest.mark.cocotb_extams]
 
 _DAC_DC_LUTS: dict[tuple[float, str, str, float | None, str, bool, int], list[list[float]]] = {}
 _ADC_TRIPS: dict[tuple[float, str, str, float | None, str, bool], list[float]] = {}
@@ -136,7 +123,7 @@ async def cocotb_mixed_signal_ams_end_to_end(dut):
         f"[{variant.name}] AMS_NGSPICE=1 required: AdcAmsBridge/DacAmsBridge returned None"
     )
     mixed_ams = MixedSignalAmsBridge(dut, adc_ams, dac_ams)
-    analog_vcd = TEST_DIR / "output" / variant.name / f"analog_{suffix}_{sim_name}.vcd"
+    analog_vcd = OUTPUT_DIR / variant.name / f"analog_{suffix}_{sim_name}.vcd"
 
     adc_trips = _get_adc_trip_points(adc_ams)
     dac_luts = _get_dac_dc_luts(dac_ams)
@@ -649,50 +636,46 @@ async def cocotb_adc_ams_pvt(
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_mixed_signal_ams_end_to_end(variant: str) -> None:
+def run_mixed_signal_ams_end_to_end(variant: str) -> None:
     """Run live `MixedSignalAmsBridge` end-to-end sweep + clamps + `analog_vcd` for `variant`."""
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb_extams",
+        test_module="stuff.top_cocotb_extams",
         test_filter="cocotb_mixed_signal_ams_end_to_end",
         min_tests=1,
         extra_env={"AMS_NGSPICE": "1"},
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_dac_ams_dc_vs_tran(variant: str) -> None:
+def run_dac_ams_dc_vs_tran(variant: str) -> None:
     """Verify 256-code BSIM3v3 DC LUT vs live transient across 3 windows for `variant`."""
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb_extams",
+        test_module="stuff.top_cocotb_extams",
         test_filter="cocotb_dac_ams_dc_vs_tran",
         min_tests=3,
         extra_env={"AMS_NGSPICE": "1"},
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_dac_ams_pvt(variant: str) -> None:
+def run_dac_ams_pvt(variant: str) -> None:
     """Verify DAC transient settling & 127<->128 MSB carry across PVT corners for `variant`."""
     n_corners = len(VARIANTS[variant].dac_pvt_corners)
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb_extams",
+        test_module="stuff.top_cocotb_extams",
         test_filter="cocotb_dac_ams_pvt",
         min_tests=n_corners,
         extra_env={"AMS_NGSPICE": "1"},
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_adc_ams_pvt(variant: str) -> None:
+def run_adc_ams_pvt(variant: str) -> None:
     """Verify 4x ramp ADC trip linearity & live 2-sweep transient across PVT corners for `variant`."""
     n_corners = len(VARIANTS[variant].adc_pvt_corners)
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb_extams",
+        test_module="stuff.top_cocotb_extams",
         test_filter="cocotb_adc_ams_pvt",
         min_tests=n_corners,
         extra_env={"AMS_NGSPICE": "1"},

@@ -19,6 +19,12 @@ import pytest
 from bytebeat.formulas import eval_tracks_24_adc8b, select_side_dacs
 from stuff.harness import TransportHarness
 from stuff.runner import VARIANTS, run_cocotb_test
+from stuff.top_cocotb import (
+    run_end_to_end_mixed_signal,
+    run_reset_and_standby,
+    run_transport,
+)
+from stuff.wav_cocotb import run_wav
 
 pytestmark = pytest.mark.cocotb
 
@@ -343,6 +349,21 @@ async def cocotb_adc8b_dynamic_mode_switch_and_ena_flush(dut):
         assert h.adc8.ladder_codes() == [0] * 4
 
 
+def test_ishikai_reset_and_standby() -> None:
+    """Verify `rst_n=0` and `ena=0` standby power-gating clamps for ISHI-KAI."""
+    run_reset_and_standby("ishikai")
+
+
+def test_ishikai_end_to_end_mixed_signal() -> None:
+    """Verify end-to-end digital mixed-signal sweep, CV toggles, standby & reset for ISHI-KAI."""
+    run_end_to_end_mixed_signal("ishikai")
+
+
+def test_ishikai_transport() -> None:
+    """Verify all 4 transport control tests (`step_mode`, `step_in`, `t_reset`) for ISHI-KAI."""
+    run_transport("ishikai")
+
+
 def test_ishikai_ties_and_div250() -> None:
     """Verify ISHI-KAI tie outputs, `/25`+`/250` half-phase clock gates, quiet/active/flush & sync clear."""
     run_cocotb_test(
@@ -374,3 +395,8 @@ def test_ishikai_adc8b() -> None:
         test_filter="cocotb_adc8b_",
         min_tests=5,
     )
+
+
+def test_ishikai_wav() -> None:
+    """Render and golden-verify 24-track digital 8 kHz WAVs for ISHI-KAI."""
+    run_wav("ishikai")
