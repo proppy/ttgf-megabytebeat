@@ -116,7 +116,12 @@ async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) ->
 
 
 def _norm_sv(text: str) -> str:
-    return re.sub(r"__\d+\b", "__N", text)
+    seen: dict[str, str] = {}
+    return re.sub(
+        r"__\d+\b",
+        lambda m: seen.setdefault(m.group(0), f"__{len(seen)}"),
+        text,
+    )
 
 
 async def _benchmark_target(

@@ -12,6 +12,5 @@ description: "LibreLane/OpenROAD PnR configs, multi-clock ICG SDC constraints, p
 - **GF180MCU / OpenROAD invariants**:
   - Size against slow `DEFAULT_CORNER` (`nom_ss_125C_4v50` / `nom_ss_125C_3v30`).
   - Never match `u_icg` in `RSZ_DONT_TOUCH_RX` (`(* keep *)` already protects it in Yosys; `dont_touch` blocks buffering `u_icg/E`).
-  - Pin both analog comparator `u_cmp` and its driven `u_post` inverter near the macro bay; keep below-ladder driver bays for low `term_drv R`.
   - Keep `/// sta-blackbox` Verilog models in standalone `.v` files (file-scoped in OpenROAD).
   - Comment non-obvious config overrides (`meta.substituting_steps`, `EXTRA_EXCLUDED_CELLS`, `LAYERS_RC` units, `MAX_CAPACITANCE_CONSTRAINT`), and keep unrelated placement fixes in separate PRs.

@@ -76,9 +76,10 @@ def _profile_log(job_id: str, job_url: str) -> dict:
         if "max_slew" in line.lower() or "max_cap" in line.lower() or "VIOLATED" in line:
             if m := re.search(r"((?:nom|min|max)_[a-z]{2}_n?\d+C_\dv\d+)", line):
                 violated_corners.add(m.group(1))
-        if "SPEF" in line and ("FAIL" in line or "violation" in line.lower() or "Ohm" in line):
-            if "FAIL" in line or "violation" in line.lower():
-                spef_violations.append(line[-200:])
+        if "spef" in line.lower() and (
+            "fail" in line.lower() or "violation" in line.lower() or ">=" in line
+        ):
+            spef_violations.append(line[-200:])
         if re.search(r"\[ERROR|##\[error\]|Traceback|AssertionError|VIOLATION", line):
             error_lines.append(line[-200:])
 
