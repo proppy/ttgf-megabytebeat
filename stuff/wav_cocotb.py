@@ -1,10 +1,10 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Lowering-integrity digital WAV tests (`model <-> sv` RTL and `model <-> gl` post-PnR).
+"""Shared lowering-integrity digital WAV cocotb testbase (`model <-> sv` RTL and `model <-> gl` post-PnR).
 
-Parameterized over all chip/macro variants (`tt` 5 tracks + `uo_out`; `ishikai` 24 tracks + DMM):
-  - `test_wav[tt|ishikai]` writes `test/output/<variant>/<track>_{sim,glsim}_dac.wav` and asserts
-    bit-exact `filecmp` parity against Python reference golden WAVs (`test/formulas.py`).
+Instantiated per target in `ttgf/test_ttgf_cocotb.py` and `ishikai/test_ishikai_cocotb.py`.
+Writes `gen/output/<variant>/<track>_{sim,glsim}_dac.wav` and asserts bit-exact `filecmp`
+parity against Python reference golden WAVs (`bytebeat/formulas.py`).
 """
 
 from __future__ import annotations
@@ -13,22 +13,18 @@ import filecmp
 import os
 
 import cocotb
-import pytest
 
 from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24
 from stuff.harness import TopDutAdapter, capture_wav_tracks, current_variant
 from stuff.runner import (
     INIT_PARAMS,
-    TEST_DIR,
-    VARIANT_NAMES,
+    OUTPUT_DIR,
     VARIANTS,
     is_gates_mode,
     run_cocotb_test,
     sim_suffix,
 )
 from stuff.wav import SAMPLE_RATE, write_wav
-
-pytestmark = pytest.mark.cocotb
 
 
 @cocotb.test()
@@ -48,7 +44,7 @@ async def cocotb_render_and_verify_wav(dut):
         for idx in range(variant.n_tracks):
             golden[idx].append(vals[idx])
 
-    out_dir = TEST_DIR / "output" / variant.name
+    out_dir = OUTPUT_DIR / variant.name
     for idx in range(variant.n_tracks):
         stem = f"{idx:02d}_{TRACK_NAMES_24[idx]}"
         golden_wav = out_dir / f"{stem}_golden.wav"
@@ -76,8 +72,7 @@ async def cocotb_render_and_verify_wav(dut):
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_wav(variant: str) -> None:
+def run_wav(variant: str) -> None:
     """Render and golden-verify digital 8 kHz WAVs for every track of `variant`."""
     cfg = VARIANTS[variant]
     sim = os.environ.get("SIM", "verilator").strip() or "verilator"
@@ -86,7 +81,7 @@ def test_wav(variant: str) -> None:
     num_samples = int(os.environ.get("NUM_SAMPLES", str(default_samples)))
     run_cocotb_test(
         variant,
-        test_module="test_wav_cocotb",
+        test_module="stuff.wav_cocotb",
         test_filter="cocotb_render_and_verify_wav",
         min_tests=1,
         extra_env={"WAV_NUM_SAMPLES": str(num_samples)},

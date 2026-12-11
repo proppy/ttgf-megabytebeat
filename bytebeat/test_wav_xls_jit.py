@@ -22,7 +22,7 @@ import pytest
 
 BYTEBEAT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BYTEBEAT_DIR.parent
-TEST_DIR = REPO_ROOT / "test"
+OUTPUT_DIR = REPO_ROOT / "gen" / "output"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -351,7 +351,7 @@ def test_wav_xls_jit_default_tracks(bytebeat_jit: _XlsBytebeatJit) -> None:
         for idx, val in enumerate(vals):
             golden[idx].append(val)
 
-    out_dir = TEST_DIR / "output" / "dslx"
+    out_dir = OUTPUT_DIR / "dslx"
     for idx in range(24):
         stem = f"{idx:02d}_{TRACK_NAMES_24[idx]}"
         golden_wav = out_dir / f"{stem}_golden.wav"

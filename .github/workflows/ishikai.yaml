@@ -9,7 +9,7 @@ on:
       - "bytebeat/**"
       - "clk_div/**"
       - "stuff/**"
-      - "test/**"
+      - "conftest.py"
       - "pyproject.toml"
       - ".github/workflows/ishikai.yaml"
       - ".github/actions/**"
@@ -120,12 +120,8 @@ jobs:
         env:
           WAVES: "0"
         run: |
-          uv run pytest \
-            test/test_top_cocotb.py \
-            ishikai/test_ishikai_cocotb.py \
-            test/test_wav_cocotb.py \
-            -k "ishikai" \
-            --junitxml=test/results_ishikai_rtl.xml \
+          uv run pytest ishikai/test_ishikai_cocotb.py \
+            --junitxml=gen/results_ishikai_rtl.xml \
             -v
 
       - name: Run ISHI-KAI SDC, SPEF, placement & co-sim contract tests
@@ -247,12 +243,8 @@ jobs:
           WAVES: "0"
           GL_NETLIST: ishikai/final/nl/megabytebeat_macro.nl.v
         run: |
-          uv run pytest \
-            test/test_top_cocotb.py \
-            ishikai/test_ishikai_cocotb.py \
-            test/test_wav_cocotb.py \
-            -k "ishikai" \
-            --junitxml=test/results_ishikai_gl_verilator.xml \
+          uv run pytest ishikai/test_ishikai_cocotb.py \
+            --junitxml=gen/results_ishikai_gl_verilator.xml \
             -v
 
       - name: Run ISHI-KAI post-PnR 4-state Icarus GL & SDF GL (megabytebeat_macro.pnl.v, max_ss & min_ff)
@@ -264,30 +256,28 @@ jobs:
           WAVES: "0"
           GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
         run: |
-          uv run pytest \
-            test/test_top_cocotb.py \
-            ishikai/test_ishikai_cocotb.py \
-            -k "ishikai and (reset or mixed_signal or ties_and_div250)" \
-            --junitxml=test/results_ishikai_gl_icarus.xml \
+          uv run pytest ishikai/test_ishikai_cocotb.py \
+            -k "reset or mixed_signal or ties_and_div250" \
+            --junitxml=gen/results_ishikai_gl_icarus.xml \
             -v
           SDF_FILE="$PWD/ishikai/final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf" \
             SDF_TIMING=max \
-            uv run pytest test/test_top_cocotb.py \
-            -k "ishikai and (reset or mixed_signal)" \
-            --junitxml=test/results_ishikai_sdf_max.xml \
+            uv run pytest ishikai/test_ishikai_cocotb.py \
+            -k "reset or mixed_signal" \
+            --junitxml=gen/results_ishikai_sdf_max.xml \
             -v
           SDF_FILE="$PWD/ishikai/final/sdf/min_ff_n40C_5v50/megabytebeat_macro__min_ff_n40C_5v50.sdf" \
             SDF_TIMING=min \
-            uv run pytest test/test_top_cocotb.py \
-            -k "ishikai and (reset or mixed_signal)" \
-            --junitxml=test/results_ishikai_sdf_min.xml \
+            uv run pytest ishikai/test_ishikai_cocotb.py \
+            -k "reset or mixed_signal" \
+            --junitxml=gen/results_ishikai_sdf_min.xml \
             -v
 
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
         with:
-          paths: "test/results*.xml"
+          paths: "gen/results*.xml"
 
   ams_test:
     needs: macro
@@ -336,11 +326,8 @@ jobs:
           SPEF_FILE: ishikai/final/spef
           WAVES: "0"
         run: |
-          uv run pytest \
-            test/test_top_cocotb_extams.py \
-            test/test_wav_cocotb_extams.py \
-            -k "ishikai" \
-            --junitxml=test/results_ishikai_ams.xml \
+          uv run pytest ishikai/test_ishikai_cocotb_extams.py \
+            --junitxml=gen/results_ishikai_ams.xml \
             -v
 
       - name: Upload ISHI-KAI WAV verification outputs
@@ -348,13 +335,13 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ishikai-wav-outputs
-          path: test/output/ishikai
+          path: gen/output/ishikai
 
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
         with:
-          paths: "test/results*.xml"
+          paths: "gen/results*.xml"
 
   cosim_test:
     needs: macro
@@ -403,11 +390,11 @@ jobs:
           COSIM_ADC8_IN_NETS: ua[12],ua[13],ua[14],ua[15]
         run: |
           uv run pytest ishikai/test_ishikai_ngspice.py \
-            --junitxml=test/results_ishikai_ngspice.xml \
+            --junitxml=gen/results_ishikai_ngspice.xml \
             -v
 
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
         with:
-          paths: "test/results*.xml"
+          paths: "gen/results*.xml"

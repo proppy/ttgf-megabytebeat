@@ -10,7 +10,7 @@ on:
       - "bytebeat/**"
       - "clk_div/**"
       - "stuff/**"
-      - "test/**"
+      - "conftest.py"
       - "info.yaml"
       - "pyproject.toml"
       - ".github/workflows/gds.yaml"
@@ -78,12 +78,8 @@ jobs:
         env:
           WAVES: "0"
         run: |
-          uv run pytest \
-            test/test_top_cocotb.py \
-            ttgf/test_tt_cocotb.py \
-            test/test_wav_cocotb.py \
-            -k "tt" \
-            --junitxml=test/results_tt_rtl.xml \
+          uv run pytest ttgf/test_ttgf_cocotb.py \
+            --junitxml=gen/results_tt_rtl.xml \
             -v
 
       - name: Build & verify passive ADC/DAC macros & harden 2x2 analog tile
@@ -199,37 +195,31 @@ jobs:
           SPEF_FILE: gen/final/spef
           WAVES: "0"
         run: |
-          cp tt_submission/*.v test/gate_level_netlist.v
-          rm -f test/tb.vcd test/tb.fst test/results*.xml
+          mkdir -p gen/ttgf
+          cp tt_submission/*.v gen/ttgf/gate_level_netlist.v
+          rm -f gen/tb.vcd gen/tb.fst gen/results*.xml
           GATES=yes SIM=icarus uv run pytest \
-            test/test_top_cocotb.py \
-            ttgf/test_tt_cocotb.py \
-            test/test_top_cocotb_extams.py \
-            -k "tt and (reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux)" \
-            --junitxml=test/results_gl_icarus.xml \
+            ttgf/test_ttgf_cocotb.py \
+            ttgf/test_ttgf_cocotb_extams.py \
+            -k "reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux" \
+            --junitxml=gen/results_gl_icarus.xml \
             -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
             SDF_FILE="$PWD/gen/final/sdf/max_ss_125C_3v00/tt_um_proppy_megabytebeat__max_ss_125C_3v00.sdf" \
             SDF_TIMING=max \
-            uv run pytest test/test_top_cocotb.py \
-            -k "tt and (reset or mixed_signal)" \
-            --junitxml=test/results_gl_sdf_max.xml \
+            uv run pytest ttgf/test_ttgf_cocotb.py \
+            -k "reset or mixed_signal" \
+            --junitxml=gen/results_gl_sdf_max.xml \
             -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
             SDF_FILE="$PWD/gen/final/sdf/min_ff_n40C_3v60/tt_um_proppy_megabytebeat__min_ff_n40C_3v60.sdf" \
             SDF_TIMING=min \
-            uv run pytest test/test_top_cocotb.py \
-            -k "tt and (reset or mixed_signal)" \
-            --junitxml=test/results_gl_sdf_min.xml \
+            uv run pytest ttgf/test_ttgf_cocotb.py \
+            -k "reset or mixed_signal" \
+            --junitxml=gen/results_gl_sdf_min.xml \
             -v
-          GATES=yes SIM=verilator uv run pytest \
-            test/test_top_cocotb.py \
-            ttgf/test_tt_cocotb.py \
-            test/test_wav_cocotb.py \
-            test/test_top_cocotb_extams.py \
-            test/test_wav_cocotb_extams.py \
-            -k "tt" \
-            --junitxml=test/results.xml \
+          GATES=yes SIM=verilator uv run pytest ttgf/ \
+            --junitxml=gen/results.xml \
             -v
 
       - name: Upload Waveform and Test Results
@@ -238,16 +228,16 @@ jobs:
         with:
           name: gatelevel_test_results
           path: |
-            test/tb.vcd
-            test/tb.fst
-            test/results*.xml
-            test/output/**
+            gen/tb.vcd
+            gen/tb.fst
+            gen/results*.xml
+            gen/output/**
 
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
         with:
-          paths: test/results*.xml
+          paths: gen/results*.xml
 
   viewer:
     needs: gds

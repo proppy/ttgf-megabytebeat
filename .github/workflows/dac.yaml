@@ -1,0 +1,33 @@
+name: dac
+
+on:
+  push:
+    paths:
+      - "dac/**"
+      - "stuff/analog.py"
+      - "stuff/gf180.py"
+      - "stuff/tools.py"
+      - "pyproject.toml"
+      - ".github/workflows/dac.yaml"
+      - ".github/actions/setup-analog-env/**"
+      - ".github/actions/setup-klayout/**"
+      - ".github/actions/setup-magic/**"
+  workflow_dispatch:
+
+jobs:
+  dac:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup analog toolchain & GF180MCU PDK
+        uses: ./.github/actions/setup-analog-env
+
+      - name: Verify 8-bit R-2R DAC (DRC, LVS, Magic PEX, PVT ngspice, render)
+        run: uv run python -m dac
+
+      - name: Verify 8-bit R-2R DAC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)
+        run: uv run python -m dac --mc 50

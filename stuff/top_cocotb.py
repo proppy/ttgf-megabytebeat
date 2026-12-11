@@ -1,34 +1,28 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Parametric top-level cocotb + pytest suite spanning all chip/macro variants (`tt` & `ishikai`).
+"""Shared top-level cocotb testbase spanning all chip/macro variants (`tt` & `ishikai`).
 
+Instantiated per target in `ttgf/test_ttgf_cocotb.py` and `ishikai/test_ishikai_cocotb.py`.
 Supports RTL (Verilator/Icarus), post-PnR Gate-Level (Verilator/Icarus), and post-PnR SDF GL
-(Icarus `-gspecify -DSDF_ANNOTATE` at `max`/`min` corners):
-  - `test_reset_and_standby[tt|ishikai]`
-  - `test_end_to_end_mixed_signal[tt|ishikai]` (uses focused 12-core-tick window on ISHI-KAI SDF GL)
-  - `test_transport[tt|ishikai]` (step_mode freeze, short pulse, held-HIGH single edge, t_reset)
+(Icarus `-gspecify -DSDF_ANNOTATE` at `max`/`min` corners).
 """
 
 from __future__ import annotations
 
 import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
-import pytest
 
 from bytebeat.formulas import eval_tracks_24
 from stuff.harness import TopDutAdapter, TransportHarness, current_variant
 from stuff.runner import (
     INIT_PARAMS,
     SAMPLE_TICKS,
-    VARIANT_NAMES,
     VariantConfig,
     is_sdf_mode,
     pack_tt_ui,
     run_cocotb_test,
     side_dacs,
 )
-
-pytestmark = pytest.mark.cocotb
 
 
 @cocotb.test()
@@ -332,34 +326,31 @@ async def cocotb_t_reset_pulse_and_hold(dut):
         assert tr.t == 2
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_reset_and_standby(variant: str) -> None:
+def run_reset_and_standby(variant: str) -> None:
     """Verify `rst_n=0` and `ena=0` standby power-gating clamps for `variant`."""
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb",
+        test_module="stuff.top_cocotb",
         test_filter="cocotb_reset_and_standby",
         min_tests=1,
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_end_to_end_mixed_signal(variant: str) -> None:
+def run_end_to_end_mixed_signal(variant: str) -> None:
     """Verify end-to-end digital mixed-signal sweep, CV toggles, standby & reset for `variant`."""
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb",
+        test_module="stuff.top_cocotb",
         test_filter="cocotb_end_to_end_mixed_signal",
         min_tests=1,
     )
 
 
-@pytest.mark.parametrize("variant", VARIANT_NAMES)
-def test_transport(variant: str) -> None:
+def run_transport(variant: str) -> None:
     """Verify all 4 transport control tests (`step_mode`, `step_in`, `t_reset`) for `variant`."""
     run_cocotb_test(
         variant,
-        test_module="test_top_cocotb",
+        test_module="stuff.top_cocotb",
         test_filter=(
             "cocotb_(step_mode_freeze|step_in_short_pulse|"
             "step_in_held_high_single_edge|t_reset_pulse_and_hold)"

@@ -17,11 +17,7 @@ src/*.sched
 src/*.delay
 ishikai/final/
 ishikai/bundle/
-test/sim_build
 **/__pycache__/
-test/results*.xml
-test/output/
-test/gate_level_netlist.v
 .agents/teamwork/
 *~
 env/

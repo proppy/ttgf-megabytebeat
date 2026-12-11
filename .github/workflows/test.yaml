@@ -8,12 +8,12 @@ on:
       - "bytebeat/**"
       - "clk_div/**"
       - "stuff/**"
-      - "ttgf/**"
-      - "ishikai/**"
-      - "test/**"
+      - "ttgf/*.x"
+      - "ishikai/*.x"
+      - "conftest.py"
       - "pyproject.toml"
       - ".github/workflows/test.yaml"
-      - ".github/actions/**"
+      - ".github/actions/setup-verilator/**"
   workflow_dispatch:
 
 jobs:
@@ -61,11 +61,11 @@ jobs:
             bytebeat/ \
             stuff/ \
             clk_div/ \
-            --junitxml=test/results_core.xml \
+            --junitxml=gen/results_core.xml \
             -v
 
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6
         with:
-          paths: "test/results*.xml"
+          paths: "gen/results*.xml"

@@ -1,0 +1,41 @@
+name: Setup GF180MCU Analog Env
+description: Installs KLayout, Magic, ngspice, GF180MCU PDK, uv/Python 3.12, and verifies tool versions.
+
+runs:
+  using: composite
+  steps:
+    - name: Setup KLayout
+      uses: ./.github/actions/setup-klayout
+
+    - name: Setup Magic
+      uses: ./.github/actions/setup-magic
+
+    - name: Install ngspice
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ngspice
+
+    - name: Setup GF180MCU PDK
+      uses: TinyTapeout/ciel-action@v1
+      with:
+        pdk_name: gf180mcuD
+        pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+        pdk_root: ${{ runner.temp }}/pdk
+
+    - name: Export PDK_ROOT
+      shell: bash
+      run: echo "PDK_ROOT=${{ runner.temp }}/pdk" >> "$GITHUB_ENV"
+
+    - name: Setup uv & Python 3.12
+      uses: astral-sh/setup-uv@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install Python dependencies
+      shell: bash
+      run: uv sync
+
+    - name: Verify native tool versions match LibreLane
+      shell: bash
+      run: uv run python -m stuff.tools

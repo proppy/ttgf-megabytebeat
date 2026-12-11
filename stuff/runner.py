@@ -25,7 +25,9 @@ DAC_DIR = REPO_ROOT / "dac"
 CLK_DIV_DIR = REPO_ROOT / "clk_div"
 TTGF_DIR = REPO_ROOT / "ttgf"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
-TEST_DIR = REPO_ROOT / "test"
+GEN_DIR = REPO_ROOT / "gen"
+SIM_BUILD_DIR = GEN_DIR / "sim_build"
+OUTPUT_DIR = GEN_DIR / "output"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -93,7 +95,7 @@ VARIANTS: dict[str, VariantConfig] = {
         dac_out_nets=("ua[4]", "ua[5]"),
         rtl_env="TT_CORE_RTL",
         rtl_default=REPO_ROOT / "gen/ttgf/megabytebeat.sv",
-        gl_netlist_default=TEST_DIR / "gate_level_netlist.v",
+        gl_netlist_default=GEN_DIR / "ttgf/gate_level_netlist.v",
         gl_netlist_nl_default=None,
         spef_default=REPO_ROOT / "gen/final/spef",
         wav_samples_rtl_verilator=8 * SAMPLE_RATE,
@@ -448,7 +450,7 @@ def ensure_sim_build(
         mode = "rtl"
     if waves:
         mode = f"{mode}_waves"
-    build_dir = TEST_DIR / "sim_build" / f"{variant.name}_{sim}_{mode}"
+    build_dir = SIM_BUILD_DIR / f"{variant.name}_{sim}_{mode}"
 
     defines: dict[str, object] = {"SIM": 1}
     build_args: list[str] = []
@@ -556,9 +558,9 @@ def run_cocotb_test(
     if sim == "verilator" and waves:
         ext = "fst" if Path("/usr/include/lz4.h").is_file() else "vcd"
         trace_name = f"tb.{ext}" if variant.name == "tt" else f"tb_{variant.name}.{ext}"
-        test_args.extend(["--trace-file", str(TEST_DIR / trace_name)])
+        test_args.extend(["--trace-file", str(GEN_DIR / trace_name)])
 
-    py_entries = [str(REPO_ROOT), str(TEST_DIR)]
+    py_entries = [str(REPO_ROOT)]
     if os.environ.get("PYTHONPATH"):
         py_entries.append(os.environ["PYTHONPATH"])
     env: dict[str, str] = {
