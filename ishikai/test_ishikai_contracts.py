@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import shutil
@@ -22,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import adc  # noqa: E402
 import dac  # noqa: E402
+from ishikai import stage_bundle  # noqa: E402
 from stuff import analog, analog_model, chip  # noqa: E402
 
 
@@ -495,3 +497,307 @@ def test_analog_model_4b_vs_8b_disambiguation_and_sweep() -> None:
                     vals[ch] = step
                     done[ch] = True
         assert vals == [target, 255 - target, (target + 37) & 0xFF, 0]
+
+
+# ---------------------------------------------------------------------------
+# 4. Calibrated Static IR-Drop (`VSRC_LOC_FILES`), Signoff Gates & Decap Fill
+# ---------------------------------------------------------------------------
+
+
+def _parse_vsrc_csv(loc_path: Path) -> list[tuple[float, float, float, float]]:
+    """Parse OpenROAD PSM `.loc` strictly (exactly 4 floats per line, zero comments/blank lines)."""
+    raw_lines = loc_path.read_text(encoding="utf-8").splitlines()
+    assert raw_lines, f"Empty VSRC file: {loc_path}"
+    rows: list[tuple[float, float, float, float]] = []
+    for line in raw_lines:
+        parts = line.split(",")
+        assert len(parts) == 4, f"Expected 4 CSV fields in {loc_path.name}, got: {line!r}"
+        rows.append((float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])))
+    return rows
+
+
+def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
+    """Verify ISHI-KAI emits perimeter-ring-only `VSRC_LOC_FILES` matching `VDD_BB`/`VSS` geometry."""
+    core_stub = tmp_path / "megabytebeat.v"
+    core_stub.write_text(
+        "\n".join(
+            [
+                "module megabytebeat;",
+                *(f"  sc_adc_ramp_1ch_4b adc4_{i}_inst ();" for i in range(4)),
+                *(f"  sc_r2r_dac_8bit dac8_{i}_inst ();" for i in range(8)),
+                "endmodule",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    adc8_stub = tmp_path / "adc_ramp_8b.v"
+    adc8_stub.write_text(
+        "\n".join(
+            [
+                "module adc_ramp_8b;",
+                *(f"  sc_adc_ramp_1ch_8b adc8_{i}_inst ();" for i in range(4)),
+                "endmodule",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_cfg = chip.generate_config(
+        target="ishikai",
+        verilog_path=core_stub,
+        out_path=tmp_path / "gen" / "ishikai_config.yaml",
+        adc8_verilog_path=adc8_stub,
+    )
+    emitted = yaml.safe_load(out_cfg.read_text(encoding="utf-8"))
+    vsrc = emitted["VSRC_LOC_FILES"]
+    assert list(vsrc.keys()) == ["VDD_BB", "VSS"], (
+        "VDD_BB must precede VSS for LibreLane ir__drop metrics"
+    )
+
+    die_x0, die_y0, die_x1, die_y1 = emitted["DIE_AREA"]
+    core_x0, core_y0, core_x1, core_y1 = emitted["CORE_AREA"]
+
+    vdd_pts = _parse_vsrc_csv(out_cfg.parent / vsrc["VDD_BB"].removeprefix("dir::"))
+    vss_pts = _parse_vsrc_csv(out_cfg.parent / vsrc["VSS"].removeprefix("dir::"))
+    assert len(vdd_pts) == 16 and len(vss_pts) == 16
+
+    # Exact slow-corner voltage parity (`DEFAULT_CORNER: nom_ss_125C_4v50`)
+    assert {v for _, _, _, v in vdd_pts} == {4.5}
+    assert {v for _, _, _, v in vss_pts} == {0.0}
+
+    # Every VSRC box must sit strictly inside DIE_AREA and OUTSIDE CORE_AREA (zero interior sources)
+    for label, pts in (("VDD_BB", vdd_pts), ("VSS", vss_pts)):
+        for x, y, sz, _ in pts:
+            assert sz == 8.0
+            assert die_x0 <= x - sz / 2 and x + sz / 2 <= die_x1, f"{label} X OOB: ({x}, {y})"
+            assert die_y0 <= y - sz / 2 and y + sz / 2 <= die_y1, f"{label} Y OOB: ({x}, {y})"
+            in_core = (core_x0 < x < core_x1) and (core_y0 < y < core_y1)
+            assert not in_core, (
+                f"{label} VSRC ({x}, {y}) must lie on perimeter ring, not inside CORE_AREA"
+            )
+
+    # Zero overlap between VDD_BB inner-ring boxes and VSS outer-ring boxes
+    for x1, y1, s1, _ in vdd_pts:
+        for x2, y2, s2, _ in vss_pts:
+            overlap = (abs(x1 - x2) < 0.5 * (s1 + s2)) and (abs(y1 - y2) < 0.5 * (s1 + s2))
+            assert not overlap, f"VDD_BB ({x1},{y1}) overlaps VSS ({x2},{y2})"
+
+
+def test_tinytapeout_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
+    """Verify TTGF26c emits top/bottom-only Metal4 stripe entry points for all 18 VPWR/VGND pairs."""
+    # Minimal DEF template reproducing exact tt_analog_2x2.def geometry (81 rows, 711.2 x 325.36 um)
+    def_lines = [
+        "VERSION 5.8 ;",
+        "UNITS DISTANCE MICRONS 2000 ;",
+        "DIEAREA ( 0 0 ) ( 1422400 650720 ) ;",
+        *(
+            f"ROW ROW_{i} GF018hv5v_green_sc7 6720 {7840 + i * 7840} {'FS' if i % 2 else 'N'} "
+            "DO 1258 BY 1 STEP 1120 0 ;"
+            for i in range(81)
+        ),
+        "PINS 8 ;",
+        *(
+            f"  - ua[{k}] + NET ua[{k}] + DIRECTION INOUT + USE SIGNAL "
+            f"+ PORT + LAYER Metal4 ( -3000 -1000 ) ( 3000 1000 ) "
+            f"+ PLACED ( {654640 - k * 87360} 1000 ) N ;"
+            for k in range(8)
+        ),
+        "END PINS",
+        "END DESIGN",
+    ]
+    def_tmpl = tmp_path / "tt_analog_2x2.def"
+    def_tmpl.write_text("\n".join(def_lines), encoding="utf-8")
+
+    tt_cfg = json.loads(
+        (REPO_ROOT / "ttgf/config.json").read_text(encoding="utf-8"),
+        object_pairs_hook=lambda pairs: {k: v for k, v in pairs if k != "//"},
+    )
+    vsrc_by_net = chip.plan_tinytapeout_vsrc_locations(tt_cfg, def_tmpl)
+    assert list(vsrc_by_net.keys()) == ["VPWR", "VGND"]
+    vpwr_pts = vsrc_by_net["VPWR"]
+    vgnd_pts = vsrc_by_net["VGND"]
+    assert len(vpwr_pts) == 36 and len(vgnd_pts) == 36  # 18 stripe pairs x (bottom + top)
+
+    # Exact slow-corner voltage parity (`DEFAULT_CORNER: nom_ss_125C_3v00`)
+    assert {v for _, _, _, v in vpwr_pts} == {3.0}
+    assert {v for _, _, _, v in vgnd_pts} == {0.0}
+
+    # Strictly at bottom (3.62 um) and top (321.74 um) Metal4 stripe endpoints, matching TT LEF
+    assert {y for _, y, _, _ in vpwr_pts} == {3.62, 321.74}
+    assert {y for _, y, _, _ in vgnd_pts} == {3.62, 321.74}
+    vpwr_xs = sorted({x for x, _, _, _ in vpwr_pts})
+    vgnd_xs = sorted({x for x, _, _, _ in vgnd_pts})
+    assert vpwr_xs[0] == 19.68 and vpwr_xs[-1] == 680.47
+    assert vgnd_xs[0] == 22.98 and vgnd_xs[-1] == 683.77
+
+    # Zero overlap between VPWR and VGND boxes (2.0 um boxes on 3.30 um pitch)
+    for x1, y1, s1, _ in vpwr_pts:
+        for x2, y2, s2, _ in vgnd_pts:
+            overlap = (abs(x1 - x2) < 0.5 * (s1 + s2)) and (abs(y1 - y2) < 0.5 * (s1 + s2))
+            assert not overlap, f"VPWR ({x1},{y1}) overlaps VGND ({x2},{y2})"
+
+
+def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
+    """Verify `stage_bundle` stages `.loc` files and fails closed on static IR-drop or decap violations."""
+    fake_repo = tmp_path / "repo"
+    for rel_src, _ in stage_bundle.REQUIRED_SRC_FILES:
+        p = fake_repo / rel_src
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("// stub\n", encoding="utf-8")
+    for rel_macro in stage_bundle.REQUIRED_MACRO_FILES:
+        p = fake_repo / "gen" / rel_macro
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("stub\n", encoding="utf-8")
+    for fname in (
+        "megabytebeat_macro.sv",
+        "megabytebeat_macro.sdc",
+        "pin_order.cfg",
+        "pdn_cfg.tcl",
+    ):
+        shutil.copy2(ISHIKAI_DIR / fname, fake_repo / "ishikai" / fname)
+
+    cfg_dir = fake_repo / "gen"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "pdn_cfg.tcl").write_text('setPlacementStatus "FIRM"\n', encoding="utf-8")
+    (cfg_dir / "vsrc_vdd_bb.loc").write_text("22.240,23.360,8.000,4.500\n", encoding="utf-8")
+    (cfg_dir / "vsrc_vss.loc").write_text("12.240,13.360,8.000,0.000\n", encoding="utf-8")
+    cfg_path = cfg_dir / "ishikai_config.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "DESIGN_NAME: megabytebeat_macro",
+                "PDN_CFG: dir::pdn_cfg.tcl",
+                "VSRC_LOC_FILES:",
+                "  VDD_BB: dir::vsrc_vdd_bb.loc",
+                "  VSS: dir::vsrc_vss.loc",
+                "MACROS:",
+                "  r2r_ladder_8bit:",
+                "    instances: {}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    final_dir = tmp_path / "final"
+    for rel in (
+        "def/megabytebeat_macro.def",
+        "gds/megabytebeat_macro.gds",
+        "lef/megabytebeat_macro.lef",
+        "nl/megabytebeat_macro.nl.v",
+        "sdc/megabytebeat_macro.sdc",
+        "spice/megabytebeat_macro.spice",
+        "vh/megabytebeat_macro.vh",
+        "metrics.csv",
+        *(
+            f"lib/{corner}/megabytebeat_macro__{corner}.lib"
+            for corner in stage_bundle.REQUIRED_LIB_CORNERS
+        ),
+    ):
+        p = final_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("stub\n", encoding="utf-8")
+
+    # 2,000 fillcap_64 = 32,000 fillcap_4 units = 165.8 pF (>= 150 pF minimum gate)
+    pnl_path = final_dir / "pnl/megabytebeat_macro.pnl.v"
+    pnl_path.parent.mkdir(parents=True, exist_ok=True)
+    pnl_path.write_text(
+        "\n".join(f"  gf180mcu_fd_sc_mcu7t5v0__fillcap_64 FILL_{i} ();" for i in range(2000)),
+        encoding="utf-8",
+    )
+
+    good_metrics = {
+        "flow__errors__count": 0,
+        "route__drc_errors": 0,
+        "design__xor_difference__count": 0,
+        "magic__drc_error__count": 0,
+        "klayout__drc_error__count": 0,
+        "design__lvs_error__count": 0,
+        "route__antenna_violation__count": 0,
+        "timing__setup__wns": 0.0,
+        "timing__hold__wns": 0.0,
+        "design__max_slew_violation__count": 0,
+        "design__max_cap_violation__count": 0,
+        "ir__drop__worst": 0.042,
+        "ir__drop__avg": 0.011,
+        "design_powergrid__drop__worst__net:VDD_BB": 0.042,
+        "design_powergrid__drop__average__net:VDD_BB__corner:nom_ss_125C_4v50": 0.011,
+        "design_powergrid__drop__worst__net:VSS": 0.038,
+        "design_powergrid__drop__average__net:VSS__corner:nom_ss_125C_4v50": 0.010,
+    }
+    (final_dir / "metrics.json").write_text(json.dumps(good_metrics), encoding="utf-8")
+
+    bundle_out = tmp_path / "bundle"
+    staged = stage_bundle.stage_bundle(fake_repo, final_dir, bundle_out, config_path=cfg_path)
+    assert (bundle_out / "vsrc_vdd_bb.loc").is_file()
+    assert (bundle_out / "vsrc_vss.loc").is_file()
+    assert staged["ishikai__onchip_decap_pf"] >= 150.0
+    summary = stage_bundle.format_summary(staged)
+    assert "Static IR Drop (calibrated VSRC)" in summary
+    assert "42.00" in summary and "38.00" in summary
+    assert "On-Chip Decap" in summary
+
+    # Fail closed on excessive VDD_BB static IR drop (> 225 mV)
+    bad_ir = dict(
+        good_metrics, **{"ir__drop__worst": 0.30, "design_powergrid__drop__worst__net:VDD_BB": 0.30}
+    )
+    (final_dir / "metrics.json").write_text(json.dumps(bad_ir), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ir__drop__worst"):
+        stage_bundle.stage_bundle(
+            fake_repo, final_dir, tmp_path / "bundle_bad_ir", config_path=cfg_path
+        )
+
+    # Fail closed on excessive VSS ground bounce (> 225 mV)
+    bad_vss = dict(good_metrics, **{"design_powergrid__drop__worst__net:VSS": 0.25})
+    (final_dir / "metrics.json").write_text(json.dumps(bad_vss), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="drop__worst__net:VSS"):
+        stage_bundle.stage_bundle(
+            fake_repo, final_dir, tmp_path / "bundle_bad_vss", config_path=cfg_path
+        )
+
+    # Fail closed on missing/degenerate 0 V IR drop
+    zero_ir = dict(good_metrics, **{"ir__drop__worst": 0.0})
+    (final_dir / "metrics.json").write_text(json.dumps(zero_ir), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ir__drop__worst"):
+        stage_bundle.stage_bundle(
+            fake_repo, final_dir, tmp_path / "bundle_zero_ir", config_path=cfg_path
+        )
+
+    # Fail closed on insufficient on-chip fillcap decap (< 150 pF)
+    (final_dir / "metrics.json").write_text(json.dumps(good_metrics), encoding="utf-8")
+    pnl_path.write_text("  gf180mcu_fd_sc_mcu7t5v0__fillcap_4 FILL_0 ();\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="onchip_decap_pf"):
+        stage_bundle.stage_bundle(
+            fake_repo, final_dir, tmp_path / "bundle_low_decap", config_path=cfg_path
+        )
+
+
+def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
+    """Verify `fillcap_{4..64}` unit-weight capacitance calculation and calibrated PDN profiles."""
+    pnl = tmp_path / "sample.pnl.v"
+    pnl.write_text(
+        "\n".join(
+            [
+                "gf180mcu_fd_sc_mcu7t5v0__fillcap_4 f4 ();",
+                "gf180mcu_fd_sc_mcu7t5v0__fillcap_8 f8 ();",
+                "gf180mcu_fd_sc_mcu7t5v0__fillcap_16 f16 ();",
+                "gf180mcu_fd_sc_mcu7t5v0__fillcap_32 f32 ();",
+                "gf180mcu_fd_sc_mcu7t5v0__fillcap_64 f64 ();",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    counts, c_pf = chip.parse_netlist_fillcap_decap_pf(pnl)
+    assert counts == {
+        "fillcap_4": 1,
+        "fillcap_8": 1,
+        "fillcap_16": 1,
+        "fillcap_32": 1,
+        "fillcap_64": 1,
+    }
+    expected_pf = (1 + 2 + 4 + 8 + 16) * chip.FILLCAP_4_CAP_FF * 1e-3
+    assert c_pf == pytest.approx(expected_pf, rel=1e-6)
+
+    ish = chip.calibrated_pdn_profile("ishikai")
+    tt = chip.calibrated_pdn_profile("tinytapeout")
+    assert ish["vdd_v"] == 5.0 and ish["r_per_rail_ohm"] < tt["r_per_rail_ohm"]
+    assert tt["vdd_v"] == 3.3 and tt["min_decap_pf"] < ish["min_decap_pf"]

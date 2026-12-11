@@ -114,11 +114,25 @@ jobs:
           uv run python -m adc --check-spef gen/final/spef
           uv run python -c '
           import json
+          from pathlib import Path
+          from stuff import chip
+          cfg = json.load(open("gen/tt_config.json"))
+          vsrc = cfg.get("VSRC_LOC_FILES") or {}
+          assert set(vsrc) == {"VPWR", "VGND"}, f"Missing VSRC_LOC_FILES: {vsrc}"
           m = json.load(open("gen/final/metrics.json"))
           for p in ("design__max_slew_violation__count", "design__max_cap_violation__count"):
               vals = {k: v for k, v in m.items() if (k == p or k.startswith(p + "__corner:")) and v is not None}
               assert vals and max(vals.values()) == 0, f"{p} non-zero: {vals}"
               print(f"{p}: 0 across {len(vals)} entries")
+          ir_failures = chip.validate_ir_drop_metrics(m, nets=("VPWR", "VGND"), max_drop_v=0.15)
+          assert not ir_failures, "; ".join(ir_failures)
+          vpwr_drop = chip.get_net_ir_drop_worst(m, "VPWR")
+          vgnd_drop = chip.get_net_ir_drop_worst(m, "VGND")
+          print(f"Static IR drop (calibrated VSRC): VPWR={vpwr_drop * 1e3:.3f} mV, VGND={vgnd_drop * 1e3:.3f} mV")
+          _, decap_pf = chip.parse_netlist_fillcap_decap_pf(Path("gen/final/pnl/tt_um_proppy_megabytebeat.pnl.v"))
+          min_decap = chip.calibrated_pdn_profile("tinytapeout")["min_decap_pf"]
+          assert decap_pf >= min_decap, f"TT on-chip decap {decap_pf:.2f} pF < {min_decap:.1f} pF"
+          print(f"On-chip fillcap decap: {decap_pf:.2f} pF (>= {min_decap:.1f} pF)")
           '
 
       - name: Upload passive ADC/DAC SPICE, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS co-sim & SDF sim

@@ -1277,3 +1277,296 @@ def test_adc8b_standalone_bytebeat_waveform(cosim_run_8b_synth: CosimRun):
     assert max_err_lsb < 1.0, (
         f"Mode 01 analog DAC error {max_err_lsb:.3f} LSB >= 1.0 LSB ({worst_info})"
     )
+
+
+# =============================================================================
+# Calibrated Dynamic Simultaneous-Switching Droop & Decap Adequacy (Issue #53)
+# =============================================================================
+
+
+def _scale_folded_subckt(folded_text: str, short_name: str, scale: int, new_name: str) -> str:
+    """Clone a folded GF180MCU stdcell subcircuit with every FET multiplicity multiplied by `scale`."""
+    full_name = f"{gf180.SC_LIB}__{short_name}"
+    m = re.search(
+        rf"(^\.subckt\s+{re.escape(full_name)}\b.*?^\.ends[^\n]*)",
+        folded_text,
+        flags=re.M | re.S | re.I,
+    )
+    if m is None:
+        raise RuntimeError(f"Missing folded stdcell `{full_name}`")
+    lines = m.group(1).splitlines()
+    out = [lines[0].replace(full_name, new_name, 1)]
+    for ln in lines[1:-1]:
+        if re.search(r"\bm=(\d+)", ln):
+            ln = re.sub(r"\bm=(\d+)", lambda mm: f"m={int(mm.group(1)) * scale}", ln)
+        elif ln.strip().upper().startswith("X"):
+            ln = f"{ln} m={scale}"
+        out.append(ln)
+    out.append(f".ends {new_name}")
+    return "\n".join(out)
+
+
+def _resolve_ishikai_decap_pf() -> tuple[float, Path | None]:
+    """Read actual post-PnR `fillcap_*` decap from `megabytebeat_macro.pnl.v` if available."""
+    for cand in (
+        REPO_ROOT / "ishikai/final/pnl/megabytebeat_macro.pnl.v",
+        REPO_ROOT / "ishikai/bundle/final/pnl/megabytebeat_macro.pnl.v",
+    ):
+        if cand.is_file():
+            _, decap_pf = chip.parse_netlist_fillcap_decap_pf(cand)
+            return decap_pf, cand
+    return chip.calibrated_pdn_profile("ishikai")["default_decap_pf"], None
+
+
+@dataclass(frozen=True)
+class DynamicDroopSummary:
+    """Measured worst-case FF/-40C simultaneous switching currents, droop, and settling."""
+
+    ishikai_decap_pf: float
+    ishikai_decap_source: Path | None
+    tt_decap_pf: float
+    meas: dict[str, float]
+
+
+def _parse_ngspice_meas(stdout: str) -> dict[str, float]:
+    """Parse `name = value` lines emitted by ngspice `meas tran` statements."""
+    parsed: dict[str, float] = {}
+    for line in stdout.splitlines():
+        m = re.match(
+            r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", line
+        )
+        if m:
+            parsed[m.group(1)] = float(m.group(2))
+    return parsed
+
+
+@pytest.fixture(scope="module")
+def dynamic_droop_run(tmp_path_factory: pytest.TempPathFactory) -> DynamicDroopSummary:
+    """Run calibrated FF/-40C simultaneous switching droop transient for ISHI-KAI and TTGF26c."""
+    work_dir = tmp_path_factory.mktemp("dynamic_droop")
+    ish_prof = chip.calibrated_pdn_profile("ishikai")
+    tt_prof = chip.calibrated_pdn_profile("tinytapeout")
+    ish_decap_pf, ish_src = _resolve_ishikai_decap_pf()
+    tt_decap_pf = tt_prof["default_decap_pf"]
+
+    sc_folded = _write_folded_sc_spice(work_dir)
+    folded_txt = sc_folded.read_text(encoding="utf-8")
+    n_ish_buf = int(ish_prof["n_clkbuf20_gclk"])
+    n_ish_inv = int(ish_prof["n_clkinv12_gclk"])
+    n_ish_adc8 = int(ish_prof["n_clkbuf20_adc8"])
+    n_tt_buf = int(tt_prof["n_clkbuf20_gclk"])
+    n_tt_inv = int(tt_prof["n_clkinv12_gclk"])
+
+    scaled_blocks = [
+        _scale_folded_subckt(folded_txt, "clkbuf_20", n_ish_buf, f"clkbuf_20_x{n_ish_buf}"),
+        _scale_folded_subckt(folded_txt, "clkbuf_20", n_ish_adc8, f"clkbuf_20_x{n_ish_adc8}"),
+        _scale_folded_subckt(folded_txt, "clkbuf_20", n_tt_buf, f"clkbuf_20_x{n_tt_buf}"),
+        _scale_folded_subckt(folded_txt, "clkinv_12", n_ish_inv, f"clkinv_12_x{n_ish_inv}"),
+    ]
+    if n_tt_inv != n_ish_inv:
+        scaled_blocks.append(
+            _scale_folded_subckt(folded_txt, "clkinv_12", n_tt_inv, f"clkinv_12_x{n_tt_inv}")
+        )
+    sc_folded.write_text(folded_txt + "\n\n" + "\n\n".join(scaled_blocks) + "\n", encoding="utf-8")
+
+    env_text = analog.ngspice_env(
+        corner="ff",
+        rcorner="res_ff",
+        includes=[],
+        sc_spice_override=sc_folded,
+    )
+    (work_dir / "env_droop.spice").write_text(env_text, encoding="utf-8")
+    num_threads = min(os.cpu_count() or 2, 4)
+    (work_dir / ".spiceinit").write_text(f"set num_threads={num_threads}\n", encoding="utf-8")
+
+    deck = work_dir / "dynamic_droop.spice"
+    deck.write_text(
+        f"""\
+* Calibrated FF/-40C Simultaneous-Switching Droop & Decap Adequacy (ISHI-KAI + TTGF26c)
+.temp -40
+.option klu method=trap reltol=1e-3 vntol=1e-4
+.include env_droop.spice
+
+* 1) ISHI-KAI 5.0 V gclk worst-case: {n_ish_buf}x clkbuf_20 (8 DACs) + {n_ish_inv}x clkinv_12 (4x 4b ADCs)
+V_ISH_SUP vdd5_pkg 0 {ish_prof["vdd_v"]:.2f}
+V_ISH_GND vss5_pkg 0 0.0
+L_ISH_VDD vdd5_pkg vdd5_r {ish_prof["l_per_rail_nh"]:.2f}n
+R_ISH_VDD vdd5_r vdd5_core {ish_prof["r_per_rail_ohm"]:.3f}
+L_ISH_VSS vss5_pkg vss5_r {ish_prof["l_per_rail_nh"]:.2f}n
+R_ISH_VSS vss5_r vss5_core {ish_prof["r_per_rail_ohm"]:.3f}
+C_ISH_DEC vdd5_core vss5_core {ish_decap_pf:.2f}p
+
+VS_ISH_DRV vdd5_core vdd5_drv 0
+VIN_ISH_B in5_b vss5_core PULSE(0 {ish_prof["vdd_v"]:.2f} 5n 0.5n 0.5n 500n 1u)
+VIN_ISH_I in5_i vss5_core PULSE({ish_prof["vdd_v"]:.2f} 0 5n 0.5n 0.5n 500n 1u)
+X_ISH_B in5_b out5_b vdd5_drv vdd5_drv vss5_core vss5_core clkbuf_20_x{n_ish_buf}
+R_ISH_LB out5_b vss5_core {20000.0 / n_ish_buf:.3f}
+C_ISH_LB out5_b vss5_core {50.0 * n_ish_buf:.1f}f
+X_ISH_I in5_i out5_i vdd5_drv vdd5_drv vss5_core vss5_core clkinv_12_x{n_ish_inv}
+R_ISH_LI out5_i vss5_core {10000.0 / n_ish_inv:.3f}
+C_ISH_LI out5_i vss5_core {50.0 * n_ish_inv:.1f}f
+
+* 2) ISHI-KAI 5.0 V gclk_adc worst-case: {n_ish_adc8}x clkbuf_20 (4x 8b ADCs, staggered from gclk)
+V_ADC8_SUP vdd8_pkg 0 {ish_prof["vdd_v"]:.2f}
+V_ADC8_GND vss8_pkg 0 0.0
+L_ADC8_VDD vdd8_pkg vdd8_r {ish_prof["l_per_rail_nh"]:.2f}n
+R_ADC8_VDD vdd8_r vdd8_core {ish_prof["r_per_rail_ohm"]:.3f}
+L_ADC8_VSS vss8_pkg vss8_r {ish_prof["l_per_rail_nh"]:.2f}n
+R_ADC8_VSS vss8_r vss8_core {ish_prof["r_per_rail_ohm"]:.3f}
+C_ADC8_DEC vdd8_core vss8_core {ish_decap_pf:.2f}p
+
+VS_ADC8_DRV vdd8_core vdd8_drv 0
+VIN_ADC8 in8_b vss8_core PULSE(0 {ish_prof["vdd_v"]:.2f} 5n 0.5n 0.5n 500n 1u)
+X_ADC8_B in8_b out8_b vdd8_drv vdd8_drv vss8_core vss8_core clkbuf_20_x{n_ish_adc8}
+R_ADC8_LB out8_b vss8_core {20000.0 / n_ish_adc8:.3f}
+C_ADC8_LB out8_b vss8_core {50.0 * n_ish_adc8:.1f}f
+
+* 3) Tiny Tapeout TTGF26c 3.3 V single-layer M4: {n_tt_buf}x clkbuf_20 + {n_tt_inv}x clkinv_12
+V_TT_SUP vdd3_pkg 0 {tt_prof["vdd_v"]:.2f}
+V_TT_GND vss3_pkg 0 0.0
+L_TT_VDD vdd3_pkg vdd3_r {tt_prof["l_per_rail_nh"]:.2f}n
+R_TT_VDD vdd3_r vdd3_core {tt_prof["r_per_rail_ohm"]:.3f}
+L_TT_VSS vss3_pkg vss3_r {tt_prof["l_per_rail_nh"]:.2f}n
+R_TT_VSS vss3_r vss3_core {tt_prof["r_per_rail_ohm"]:.3f}
+C_TT_DEC vdd3_core vss3_core {tt_decap_pf:.2f}p
+
+VS_TT_DRV vdd3_core vdd3_drv 0
+VIN_TT_B in3_b vss3_core PULSE(0 {tt_prof["vdd_v"]:.2f} 5n 0.5n 0.5n 500n 1u)
+VIN_TT_I in3_i vss3_core PULSE({tt_prof["vdd_v"]:.2f} 0 5n 0.5n 0.5n 500n 1u)
+X_TT_B in3_b out3_b vdd3_drv vdd3_drv vss3_core vss3_core clkbuf_20_x{n_tt_buf}
+R_TT_LB out3_b vss3_core {20000.0 / n_tt_buf:.3f}
+C_TT_LB out3_b vss3_core {50.0 * n_tt_buf:.1f}f
+X_TT_I in3_i out3_i vdd3_drv vdd3_drv vss3_core vss3_core clkinv_12_x{n_tt_inv}
+R_TT_LI out3_i vss3_core {10000.0 / n_tt_inv:.3f}
+C_TT_LI out3_i vss3_core {50.0 * n_tt_inv:.1f}f
+
+.control
+tran 250p 120n
+let droop_ish = {ish_prof["vdd_v"]:.2f} - (v(vdd5_core) - v(vss5_core))
+let droop_adc8 = {ish_prof["vdd_v"]:.2f} - (v(vdd8_core) - v(vss8_core))
+let droop_tt = {tt_prof["vdd_v"]:.2f} - (v(vdd3_core) - v(vss3_core))
+let idrv_ish = i(VS_ISH_DRV)
+let ipkg_ish = -i(V_ISH_SUP)
+let idrv_adc8 = i(VS_ADC8_DRV)
+let ipkg_adc8 = -i(V_ADC8_SUP)
+let idrv_tt = i(VS_TT_DRV)
+let ipkg_tt = -i(V_TT_SUP)
+
+meas tran ish_droop_pk MAX droop_ish from=4n to=80n
+meas tran ish_droop_100n FIND droop_ish AT=100n
+meas tran ish_droop_dc FIND droop_ish AT=118n
+meas tran ish_idrv_pk MAX idrv_ish from=4n to=20n
+meas tran ish_ipkg_pk MAX ipkg_ish from=4n to=80n
+
+meas tran adc8_droop_pk MAX droop_adc8 from=4n to=80n
+meas tran adc8_droop_100n FIND droop_adc8 AT=100n
+meas tran adc8_droop_dc FIND droop_adc8 AT=118n
+meas tran adc8_idrv_pk MAX idrv_adc8 from=4n to=20n
+meas tran adc8_ipkg_pk MAX ipkg_adc8 from=4n to=80n
+
+meas tran tt_droop_pk MAX droop_tt from=4n to=80n
+meas tran tt_droop_100n FIND droop_tt AT=100n
+meas tran tt_droop_dc FIND droop_tt AT=118n
+meas tran tt_idrv_pk MAX idrv_tt from=4n to=20n
+meas tran tt_ipkg_pk MAX ipkg_tt from=4n to=80n
+quit
+.endc
+.end
+""",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        ["ngspice", "-b", str(deck)],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        tail = "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-40:])
+        raise RuntimeError(f"ngspice dynamic droop sim failed (exit {res.returncode}):\n{tail}")
+    meas = _parse_ngspice_meas(res.stdout)
+    required = {
+        "ish_droop_pk",
+        "ish_droop_100n",
+        "ish_droop_dc",
+        "ish_idrv_pk",
+        "ish_ipkg_pk",
+        "adc8_droop_pk",
+        "adc8_droop_100n",
+        "adc8_droop_dc",
+        "adc8_idrv_pk",
+        "adc8_ipkg_pk",
+        "tt_droop_pk",
+        "tt_droop_100n",
+        "tt_droop_dc",
+        "tt_idrv_pk",
+        "tt_ipkg_pk",
+    }
+    missing = sorted(required - set(meas))
+    assert not missing, f"Missing ngspice dynamic droop measurements: {missing}"
+    return DynamicDroopSummary(
+        ishikai_decap_pf=ish_decap_pf,
+        ishikai_decap_source=ish_src,
+        tt_decap_pf=tt_decap_pf,
+        meas=meas,
+    )
+
+
+def test_dynamic_switching_droop_ishikai(dynamic_droop_run: DynamicDroopSummary):
+    """Verify ISHI-KAI 5 V FF/-40C simultaneous switching droop, decap attenuation, and <100 ns settling."""
+    prof = chip.calibrated_pdn_profile("ishikai")
+    m = dynamic_droop_run.meas
+    assert dynamic_droop_run.ishikai_decap_pf >= prof["min_decap_pf"], (
+        f"ISHI-KAI on-chip fillcap decap {dynamic_droop_run.ishikai_decap_pf:.1f} pF "
+        f"< {prof['min_decap_pf']:.1f} pF (source={dynamic_droop_run.ishikai_decap_source})"
+    )
+
+    # 1) gclk worst-case (64x clkbuf_20 DACs + 16x clkinv_12 4b ADCs switching simultaneously)
+    ish_droop_mv = m["ish_droop_pk"] * 1e3
+    ish_settle_mv = abs(m["ish_droop_100n"] - m["ish_droop_dc"]) * 1e3
+    assert ish_droop_mv < 350.0, (
+        f"ISHI-KAI gclk peak dynamic droop {ish_droop_mv:.1f} mV >= 350 mV "
+        f"(idrv_pk={m['ish_idrv_pk'] * 1e3:.1f} mA, ipkg_pk={m['ish_ipkg_pk'] * 1e3:.1f} mA)"
+    )
+    assert m["ish_ipkg_pk"] < 0.5 * m["ish_idrv_pk"], (
+        f"On-chip decap failed to attenuate gclk switching spike: "
+        f"ipkg_pk={m['ish_ipkg_pk'] * 1e3:.1f} mA vs idrv_pk={m['ish_idrv_pk'] * 1e3:.1f} mA"
+    )
+    assert ish_settle_mv < 5.0, (
+        f"ISHI-KAI gclk droop unsettled at 100 ns ({ish_settle_mv:.2f} mV residual; "
+        f"ADC sample period = {prof['adc_sample_period_ns']:.0f} ns)"
+    )
+
+    # 2) gclk_adc worst-case (32x clkbuf_20 8b ADCs switching simultaneously @ 320 kHz, T=3125 ns)
+    adc8_droop_mv = m["adc8_droop_pk"] * 1e3
+    adc8_settle_mv = abs(m["adc8_droop_100n"] - m["adc8_droop_dc"]) * 1e3
+    assert adc8_droop_mv < 150.0, (
+        f"ISHI-KAI gclk_adc peak dynamic droop {adc8_droop_mv:.1f} mV >= 150 mV "
+        f"(idrv_pk={m['adc8_idrv_pk'] * 1e3:.1f} mA, ipkg_pk={m['adc8_ipkg_pk'] * 1e3:.1f} mA)"
+    )
+    assert adc8_settle_mv < 2.0, (
+        f"ISHI-KAI gclk_adc droop unsettled at 100 ns ({adc8_settle_mv:.2f} mV residual; "
+        f"8b ADC sample window = {prof['adc_sample_period_ns']:.0f} ns)"
+    )
+
+
+def test_dynamic_switching_droop_tinytapeout(dynamic_droop_run: DynamicDroopSummary):
+    """Verify TTGF26c 3.3 V single-layer M4 simultaneous switching droop & settling well before ADC sample."""
+    prof = chip.calibrated_pdn_profile("tinytapeout")
+    m = dynamic_droop_run.meas
+    assert dynamic_droop_run.tt_decap_pf >= prof["min_decap_pf"]
+
+    tt_droop_mv = m["tt_droop_pk"] * 1e3
+    tt_settle_mv = abs(m["tt_droop_100n"] - m["tt_droop_dc"]) * 1e3
+    assert tt_droop_mv < 400.0, (
+        f"TTGF26c peak dynamic droop {tt_droop_mv:.1f} mV >= 400 mV "
+        f"(idrv_pk={m['tt_idrv_pk'] * 1e3:.1f} mA, ipkg_pk={m['tt_ipkg_pk'] * 1e3:.1f} mA)"
+    )
+    assert m["tt_ipkg_pk"] < m["tt_idrv_pk"], (
+        f"TTGF26c on-chip decap failed to attenuate switching spike: "
+        f"ipkg_pk={m['tt_ipkg_pk'] * 1e3:.1f} mA vs idrv_pk={m['tt_idrv_pk'] * 1e3:.1f} mA"
+    )
+    assert tt_settle_mv < 5.0, (
+        f"TTGF26c droop unsettled at 100 ns ({tt_settle_mv:.2f} mV residual; "
+        f"4b ADC sample window = {prof['adc_sample_period_ns']:.0f} ns)"
+    )

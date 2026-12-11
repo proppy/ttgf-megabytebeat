@@ -659,6 +659,12 @@ def parse_tt_def_template(def_path: Path) -> dict[str, Any]:
     site_w = int(m_row.group(5)) / dbu
     row_x1 = round(row_x0 + row_sites * site_w, 2)
 
+    row_ys = [
+        int(m.group(1)) / dbu
+        for m in re.finditer(r"ROW\s+ROW_\d+\s+\S+\s+-?\d+\s+(-?\d+)\s+\S+", txt)
+    ]
+    row_y1 = round(max(row_ys) + ROW_H, 2) if row_ys else round(row_y0 + ROW_H, 2)
+
     ua_pins: dict[int, tuple[float, float]] = {}
     for m_pin in re.finditer(
         r"-\s+ua\[(\d+)\]\s+\+.*?\+\s+PLACED\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)",
@@ -674,6 +680,7 @@ def parse_tt_def_template(def_path: Path) -> dict[str, Any]:
         "row_x0": row_x0,
         "row_x1": row_x1,
         "row_y0": row_y0,
+        "row_y1": row_y1,
         "row0_is_fs": row0_is_fs,
         "ua_pins": ua_pins,
     }
@@ -1396,6 +1403,249 @@ def _rewrite_dir_refs(obj: Any, src_dir: Path, dst_dir: Path) -> Any:
     return obj
 
 
+# GF180MCU PDK defaults for single-layer Metal4 vertical PDN stripes (Tiny Tapeout 2x2 tile)
+TT_PDN_VOFFSET = 16.32  # um from row_x0 to first VPWR stripe center
+TT_PDN_VWIDTH = 1.60  # um Metal4 stripe width
+TT_PDN_VSPACING = 1.70  # um Metal4 VPWR-to-VGND edge spacing (center delta = 3.30 um)
+TT_PDN_RAIL_HALF_W = (
+    0.30  # um half-width of Metal1 followpin rail (stripe ends at y0-0.30..y1+0.30)
+)
+
+
+def corner_voltage(cfg: dict[str, Any], default: float = 5.0) -> float:
+    """Derive OpenROAD IRDropReport supply voltage matching `DEFAULT_CORNER` operating conditions."""
+    corner = str(cfg.get("DEFAULT_CORNER") or "")
+    m = re.search(r"(\d+)v(\d+)$", corner)
+    if m:
+        return float(f"{m.group(1)}.{m.group(2)}")
+    if cfg.get("VDD_PIN_VOLTAGE") is not None:
+        return float(cfg["VDD_PIN_VOLTAGE"])
+    return default
+
+
+def format_vsrc_loc(points: list[tuple[float, float, float, float]]) -> str:
+    """Format `(x_um, y_um, size_um, voltage_V)` entries into strict OpenROAD PSM CSV `.loc` text."""
+    if not points:
+        raise ValueError("VSRC location list must be non-empty")
+    return "\n".join(f"{x:.3f},{y:.3f},{sz:.3f},{v:.3f}" for x, y, sz, v in points) + "\n"
+
+
+def plan_ishikai_vsrc_locations(
+    base_cfg: dict[str, Any],
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Compute realistic Metal5 perimeter core-ring strap feeds for ISHI-KAI (`VDD_BB`, `VSS`).
+
+    Places voltage sources strictly on the macro's perimeter power ring (South/North Metal5 core
+    ring straps and West/East Metal5 stripe-to-ring endpoints — zero interior sources) so
+    `OpenROAD.IRDropReport` solves current flow across the full Metal5/Metal4/Metal1 PDN mesh.
+    """
+    ca_x0, ca_y0, ca_x1, ca_y1 = (float(v) for v in base_cfg["CORE_AREA"])
+    row_x0 = _snap_up(ca_x0, SITE_W)
+    row_y0 = _snap_up(ca_y0, ROW_H)
+    row_x1 = _snap_down(ca_x1, SITE_W)
+    row_y1 = _snap_down(ca_y1, ROW_H)
+
+    vwidth = float(base_cfg.get("PDN_CORE_RING_VWIDTH", 8.0))
+    hwidth = float(base_cfg.get("PDN_CORE_RING_HWIDTH", 8.0))
+    vspacing = float(base_cfg.get("PDN_CORE_RING_VSPACING", 2.0))
+    hspacing = float(base_cfg.get("PDN_CORE_RING_HSPACING", 2.0))
+    voffset = float(base_cfg.get("PDN_CORE_RING_VOFFSET", 4.0))
+    hoffset = float(base_cfg.get("PDN_CORE_RING_HOFFSET", 4.0))
+
+    vdd_net = str((base_cfg.get("VDD_NETS") or ["VDD_BB"])[0])
+    gnd_net = str((base_cfg.get("GND_NETS") or ["VSS"])[0])
+    vdd_v = corner_voltage(base_cfg, default=4.5)
+
+    def _ring_perimeter_points(
+        ring_idx: int, voltage: float
+    ) -> list[tuple[float, float, float, float]]:
+        # ring_idx=0: inner ring (VDD_BB, -starts_with POWER); ring_idx=1: outer ring (VSS)
+        dx = voffset + ring_idx * (vwidth + vspacing) + 0.5 * vwidth
+        dy = hoffset + ring_idx * (hwidth + hspacing) + 0.5 * hwidth
+        x_w = round(row_x0 - dx, 2)
+        x_e = round(row_x1 + dx, 2)
+        y_s = round(row_y0 - dy, 2)
+        y_n = round(row_y1 + dy, 2)
+        pts: list[tuple[float, float, float, float]] = []
+        # South & North Metal5 core-ring strap entry points (corners + quarter/mid spans)
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            x = round(x_w + frac * (x_e - x_w), 2)
+            pts.append((x, y_s, hwidth, voltage))
+            pts.append((x, y_n, hwidth, voltage))
+        # West & East perimeter Metal5 stripe-to-ring endpoints (25%, 50%, 75% macro height)
+        for frac in (0.25, 0.5, 0.75):
+            y = round(y_s + frac * (y_n - y_s), 2)
+            pts.append((x_w, y, vwidth, voltage))
+            pts.append((x_e, y, vwidth, voltage))
+        return pts
+
+    return {
+        vdd_net: _ring_perimeter_points(0, vdd_v),
+        gnd_net: _ring_perimeter_points(1, 0.0),
+    }
+
+
+def plan_tinytapeout_vsrc_locations(
+    base_cfg: dict[str, Any],
+    def_template_path: Path,
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Compute realistic top & bottom Metal4 stripe entry points for TTGF26c (`VPWR`, `VGND`).
+
+    Tiny Tapeout tiles feed single-layer vertical Metal4 `VPWR`/`VGND` stripes from horizontal
+    top/bottom tile rails. Placing `VSRC` boxes strictly at the bottom (`y_bot`) and top (`y_top`)
+    stripe endpoints models real current transport along the full vertical Metal4 stripe span.
+    """
+    tmpl = parse_tt_def_template(def_template_path)
+    row_x0 = float(tmpl["row_x0"])
+    row_x1 = float(tmpl["row_x1"])
+    y_bot = round(float(tmpl["row_y0"]) - TT_PDN_RAIL_HALF_W, 2)
+    y_top = round(float(tmpl["row_y1"]) + TT_PDN_RAIL_HALF_W, 2)
+
+    vpitch = float(base_cfg.get("PDN_VPITCH", base_cfg.get("FP_PDN_VPITCH", 38.87)))
+    voffset = float(base_cfg.get("PDN_VOFFSET", base_cfg.get("FP_PDN_VOFFSET", TT_PDN_VOFFSET)))
+    vwidth = float(base_cfg.get("PDN_VWIDTH", base_cfg.get("FP_PDN_VWIDTH", TT_PDN_VWIDTH)))
+    vspacing = float(base_cfg.get("PDN_VSPACING", base_cfg.get("FP_PDN_VSPACING", TT_PDN_VSPACING)))
+    pair_dx = round(vwidth + vspacing, 2)
+    # Keep box width strictly clear of adjacent rail (pair_dx = 3.30 um -> 2.0 um box leaves 1.30 um gap)
+    box_size = round(min(2.0, vwidth + 0.4), 2)
+
+    vdd_net = str(base_cfg.get("VDD_PIN") or "VPWR")
+    gnd_net = str(base_cfg.get("GND_PIN") or "VGND")
+    vdd_v = corner_voltage(base_cfg, default=3.0)
+
+    vdd_pts: list[tuple[float, float, float, float]] = []
+    gnd_pts: list[tuple[float, float, float, float]] = []
+    k = 0
+    while True:
+        x_vdd = round(row_x0 + voffset + k * vpitch, 2)
+        x_gnd = round(x_vdd + pair_dx, 2)
+        if x_gnd + 0.5 * vwidth > row_x1 + 1e-6:
+            break
+        vdd_pts.append((x_vdd, y_bot, box_size, vdd_v))
+        vdd_pts.append((x_vdd, y_top, box_size, vdd_v))
+        gnd_pts.append((x_gnd, y_bot, box_size, 0.0))
+        gnd_pts.append((x_gnd, y_top, box_size, 0.0))
+        k += 1
+
+    if not vdd_pts:
+        raise RuntimeError(
+            f"No Metal4 PDN stripes fit inside [{row_x0}, {row_x1}] (vpitch={vpitch})"
+        )
+    return {vdd_net: vdd_pts, gnd_net: gnd_pts}
+
+
+def _emit_vsrc_files(
+    out_dir: Path,
+    vsrc_by_net: dict[str, list[tuple[float, float, float, float]]],
+) -> dict[str, str]:
+    """Write per-net `.loc` files into `out_dir` and return LibreLane `VSRC_LOC_FILES` map."""
+    vsrc_cfg: dict[str, str] = {}
+    for net, points in vsrc_by_net.items():
+        slug = re.sub(r"[^a-z0-9]+", "_", net.lower()).strip("_")
+        loc_path = out_dir / f"vsrc_{slug}.loc"
+        loc_path.write_text(format_vsrc_loc(points), encoding="utf-8")
+        vsrc_cfg[net] = f"dir::{loc_path.name}"
+    return vsrc_cfg
+
+
+# Measured GF180MCU 7T 5V0 `fillcap_4` MOS decap (ngspice BSIM3v3: 5.18 fF @ 5.0 V, 5.22 fF @ 3.3 V)
+FILLCAP_4_CAP_FF = 5.18
+FILLCAP_UNIT_WEIGHTS: dict[str, int] = {
+    "fillcap_4": 1,
+    "fillcap_8": 2,
+    "fillcap_16": 4,
+    "fillcap_32": 8,
+    "fillcap_64": 16,
+}
+
+
+def parse_netlist_fillcap_decap_pf(
+    netlist_path: Path,
+    *,
+    cap_per_unit_ff: float = FILLCAP_4_CAP_FF,
+) -> tuple[dict[str, int], float]:
+    """Count GF180MCU `fillcap_{4,8,16,32,64}` cells in a `.pnl.v`/`.def` and return `(counts, c_pf)`."""
+    text = netlist_path.read_text(encoding="utf-8", errors="replace")
+    counts: dict[str, int] = {name: 0 for name in FILLCAP_UNIT_WEIGHTS}
+    for m in re.finditer(r"\bgf180mcu_fd_sc_mcu7t5v0__(fillcap_(?:4|8|16|32|64))\b", text):
+        counts[m.group(1)] += 1
+    total_units = sum(counts[name] * weight for name, weight in FILLCAP_UNIT_WEIGHTS.items())
+    return counts, (total_units * cap_per_unit_ff) * 1e-3
+
+
+def calibrated_pdn_profile(target: str) -> dict[str, float]:
+    """Return calibrated PDN RLC + simultaneous-switching profile for `ishikai` or `tinytapeout`."""
+    if target == "ishikai":
+        return {
+            "vdd_v": 5.0,
+            "r_per_rail_ohm": 0.25,  # 0.15 Ohm bondwire/padring + 0.10 Ohm M5/M4 macro mesh
+            "l_per_rail_nh": 2.0,  # QFN/wirebond package inductance per supply rail
+            "default_decap_pf": 225.0,  # ~43,388 fillcap_4-equiv units in 960x960 um macro
+            "min_decap_pf": 150.0,
+            "n_clkbuf20_gclk": 64.0,  # 8x 8-bit DACs updating simultaneously on gclk (32 kHz)
+            "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on gclk (32 kHz)
+            "n_clkbuf20_adc8": 32.0,  # 4x 8-bit ADCs stepping simultaneously on gclk_adc (320 kHz)
+            "adc_sample_period_ns": 3125.0,  # 320 kHz 8-bit ramp period
+        }
+    if target == "tinytapeout":
+        return {
+            "vdd_v": 3.3,
+            "r_per_rail_ohm": 0.50,  # single-layer M4 vertical stripes + tile rail + bondwire
+            "l_per_rail_nh": 2.0,
+            "default_decap_pf": 28.0,  # ~5,325 fillcap_4-equiv units in 2x2 TTGF26c tile
+            "min_decap_pf": 20.0,
+            "n_clkbuf20_gclk": 16.0,  # 2x 8-bit DACs updating simultaneously on clk (32 kHz)
+            "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on clk (32 kHz)
+            "adc_sample_period_ns": 31250.0,  # 32 kHz 4-bit ramp period
+        }
+    raise ValueError(f"Unsupported PDN profile target: {target}")
+
+
+def get_net_ir_drop_worst(metrics: dict[str, Any], net: str) -> float | None:
+    """Return worst-case static IR drop (V) for `net` across OpenROAD PSM metric keys."""
+    direct = metrics.get(f"design_powergrid__drop__worst__net:{net}")
+    if direct is not None:
+        return float(direct)
+    prefix = f"design_powergrid__drop__worst__net:{net}__corner:"
+    vals = [float(v) for k, v in metrics.items() if k.startswith(prefix) and v is not None]
+    if vals:
+        return max(vals)
+    return None
+
+
+def get_net_ir_drop_avg(metrics: dict[str, Any], net: str) -> float | None:
+    """Return average static IR drop (V) for `net` across OpenROAD PSM metric keys."""
+    direct = metrics.get(f"design_powergrid__drop__average__net:{net}")
+    if direct is not None:
+        return float(direct)
+    prefix = f"design_powergrid__drop__average__net:{net}__corner:"
+    vals = [float(v) for k, v in metrics.items() if k.startswith(prefix) and v is not None]
+    if vals:
+        return max(vals)
+    return None
+
+
+def validate_ir_drop_metrics(
+    metrics: dict[str, Any],
+    *,
+    nets: tuple[str, ...],
+    max_drop_v: float,
+) -> list[str]:
+    """Return signoff failure messages if calibrated static IR-drop metrics are missing or exceed limit."""
+    failures: list[str] = []
+    worst_ir = metrics.get("ir__drop__worst")
+    if worst_ir is None or float(worst_ir) <= 0.0 or float(worst_ir) > max_drop_v:
+        failures.append(f"ir__drop__worst={worst_ir} (expected 0 < drop <= {max_drop_v:.3f} V)")
+    for net in nets:
+        drop_v = get_net_ir_drop_worst(metrics, net)
+        if drop_v is None or drop_v <= 0.0 or drop_v > max_drop_v:
+            failures.append(
+                f"design_powergrid__drop__worst__net:{net}={drop_v} "
+                f"(expected 0 < drop <= {max_drop_v:.3f} V)"
+            )
+    return failures
+
+
 def generate_config(
     target: str,
     verilog_path: Path,
@@ -1425,6 +1675,7 @@ def generate_config(
             def_template_path=def_path,
             core_inst=core_inst,
         )
+        vsrc_by_net = plan_tinytapeout_vsrc_locations(base_cfg=base_cfg, def_template_path=def_path)
     elif target == "ishikai":
         base_path = (base_config_path or (ISHIKAI_DIR / "config.yaml")).resolve()
         pin_cfg = (pin_order_path or (ISHIKAI_DIR / "pin_order.cfg")).resolve()
@@ -1438,6 +1689,7 @@ def generate_config(
             adc8_verilog_path=adc8_verilog_path,
             adc8_inst=adc8_inst,
         )
+        vsrc_by_net = plan_ishikai_vsrc_locations(base_cfg=base_cfg)
     else:
         raise ValueError(f"Unsupported target: {target}")
 
@@ -1453,6 +1705,7 @@ def generate_config(
     macros_cfg = cfg.setdefault("MACROS", {})
     for cell_name, insts in macros_by_cell.items():
         macros_cfg.setdefault(cell_name, {})["instances"] = insts
+    cfg["VSRC_LOC_FILES"] = _emit_vsrc_files(out_path.parent, vsrc_by_net)
     if target == "ishikai":
         base_pdn_ref = base_cfg.get("PDN_CFG", "dir::pdn_cfg.tcl")
         base_pdn_path = (
