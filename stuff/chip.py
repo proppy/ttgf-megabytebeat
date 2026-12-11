@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SRC_DIR = REPO_ROOT / "src"
+TTGF_DIR = REPO_ROOT / "ttgf"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
 
 # Shared GF180MCU 7T 5V0 analog macro & placement constants
@@ -1412,7 +1412,7 @@ def generate_config(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if target == "tinytapeout":
-        base_path = (base_config_path or (SRC_DIR / "config.json")).resolve()
+        base_path = (base_config_path or (TTGF_DIR / "config.json")).resolve()
         def_path = (def_template_path or (REPO_ROOT / "gen/tt_analog_2x2.def")).resolve()
         # Strip JSON comment keys ("//") while keeping all real config values cleanly
         base_cfg = json.loads(
@@ -1548,23 +1548,17 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     if args.target == "tinytapeout":
-        verilog = args.verilog or (SRC_DIR / "megabytebeat.sv")
+        verilog = args.verilog or (REPO_ROOT / "gen/tt/megabytebeat.sv")
         adc8_verilog = None
         out = args.out or (REPO_ROOT / "gen/tt_config.json")
     else:
         gen_ishikai = REPO_ROOT / "gen/ishikai"
-        default_v = (
-            gen_ishikai / "megabytebeat.v"
-            if (gen_ishikai / "megabytebeat.v").is_file()
-            else (SRC_DIR / "megabytebeat.v")
-        )
-        verilog = args.verilog or default_v
+        verilog = args.verilog or (gen_ishikai / "megabytebeat.v")
         adc8_verilog = args.adc8_verilog
         if adc8_verilog is None:
             for cand in (
                 verilog.with_name("adc_ramp_8b.v"),
                 gen_ishikai / "adc_ramp_8b.v",
-                SRC_DIR / "adc_ramp_8b.v",
             ):
                 if cand.is_file():
                     adc8_verilog = cand

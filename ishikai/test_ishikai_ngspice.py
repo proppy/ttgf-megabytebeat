@@ -26,7 +26,6 @@ pytestmark = pytest.mark.ngspice
 
 ISHIKAI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ISHIKAI_DIR.parent
-SRC_DIR = REPO_ROOT / "src"
 ADC_DIR = REPO_ROOT / "adc"
 DAC_DIR = REPO_ROOT / "dac"
 CLK_DIV_DIR = REPO_ROOT / "clk_div"
@@ -488,8 +487,6 @@ def _resolve_core_rtl(gen_dir: Path) -> Path:
         return path.resolve()
     for cand in (
         gen_dir / "ishikai/megabytebeat.v",
-        SRC_DIR / "megabytebeat.v",
-        SRC_DIR / "megabytebeat.sv",
         gen_dir / "xls/megabytebeat_core.v",
         gen_dir / "xls/megabytebeat_core.sv",
     ):
@@ -510,8 +507,6 @@ def _resolve_adc8_rtl(gen_dir: Path) -> Path:
             return path
     for cand in (
         gen_dir / "ishikai/adc_ramp_8b.v",
-        SRC_DIR / "adc_ramp_8b.v",
-        SRC_DIR / "adc_ramp_8b.sv",
         gen_dir / "xls/adc_ramp_8b.v",
         gen_dir / "xls/adc_ramp_8b.sv",
     ):

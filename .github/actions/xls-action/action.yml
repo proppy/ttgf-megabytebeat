@@ -65,7 +65,7 @@ inputs:
     description: colon-delimited DSLX module search path.
     required: false
     type: string
-    default: 'adc:dac:bytebeat:clk_div:src:ishikai'
+    default: 'adc:dac:bytebeat:clk_div:ttgf:ishikai'
   artifact-name:
     description: name of the generated xls artifact
     type: string

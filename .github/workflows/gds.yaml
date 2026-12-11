@@ -3,8 +3,8 @@ name: gds
 on:
   push:
     paths:
-      - "src/**"
-      - "tt/**"
+      - "ttgf/**"
+      - "src"
       - "adc/**"
       - "dac/**"
       - "bytebeat/**"
@@ -31,11 +31,11 @@ jobs:
         with:
           xls-repo: proppy/xls
           xls-version: v0.0.0-11384-gead16df43
-          dslx-path: src/tt_megabytebeat.x
+          dslx-path: ttgf/tt_megabytebeat.x
           dslx-top: MegaBytebeatTT
-          ir-path: src/megabytebeat.ir
-          opt-ir-path: src/megabytebeat.opt.ir
-          verilog-path: src/megabytebeat.sv
+          ir-path: gen/tt/megabytebeat.ir
+          opt-ir-path: gen/tt/megabytebeat.opt.ir
+          verilog-path: gen/tt/megabytebeat.sv
           verilog-module-name: megabytebeat
           verilog-reset-signal-name: reset
           use-system-verilog: true
@@ -80,7 +80,7 @@ jobs:
         run: |
           uv run pytest \
             test/test_top_cocotb.py \
-            tt/test_tt_cocotb.py \
+            ttgf/test_tt_cocotb.py \
             test/test_wav_cocotb.py \
             -k "tt" \
             --junitxml=test/results_tt_rtl.xml \
@@ -94,8 +94,8 @@ jobs:
           curl -fsSL --create-dirs \
             https://raw.githubusercontent.com/TinyTapeout/tt-support-tools/main/tech/gf180mcuD/def/analog/tt_analog_2x2.def \
             -o gen/tt_analog_2x2.def
-          uv run python -m tt \
-            --verilog src/megabytebeat.sv \
+          uv run python -m ttgf \
+            --verilog gen/tt/megabytebeat.sv \
             --def-template gen/tt_analog_2x2.def \
             --out gen/tt_config.json
           uv run librelane \
@@ -203,7 +203,7 @@ jobs:
           rm -f test/tb.vcd test/tb.fst test/results*.xml
           GATES=yes SIM=icarus uv run pytest \
             test/test_top_cocotb.py \
-            tt/test_tt_cocotb.py \
+            ttgf/test_tt_cocotb.py \
             test/test_top_cocotb_extams.py \
             -k "tt and (reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux)" \
             --junitxml=test/results_gl_icarus.xml \
@@ -224,7 +224,7 @@ jobs:
             -v
           GATES=yes SIM=verilator uv run pytest \
             test/test_top_cocotb.py \
-            tt/test_tt_cocotb.py \
+            ttgf/test_tt_cocotb.py \
             test/test_wav_cocotb.py \
             test/test_top_cocotb_extams.py \
             test/test_wav_cocotb_extams.py \

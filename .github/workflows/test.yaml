@@ -8,8 +8,7 @@ on:
       - "bytebeat/**"
       - "clk_div/**"
       - "stuff/**"
-      - "src/**"
-      - "tt/**"
+      - "ttgf/**"
       - "ishikai/**"
       - "test/**"
       - "pyproject.toml"
@@ -49,8 +48,8 @@ jobs:
 
       - name: Run DSLX unit tests across all blocks
         run: |
-          DSLX_PATH="adc:dac:bytebeat:clk_div:src:ishikai"
-          for f in adc/adc_ramp.x clk_div/clk_div.x dac/dac.x bytebeat/bytebeat.x bytebeat/megabytebeat.x src/tt_megabytebeat.x ishikai/ishikai_megabytebeat.x; do
+          DSLX_PATH="adc:dac:bytebeat:clk_div:ttgf:ishikai"
+          for f in adc/adc_ramp.x clk_div/clk_div.x dac/dac.x bytebeat/bytebeat.x bytebeat/megabytebeat.x ttgf/tt_megabytebeat.x ishikai/ishikai_megabytebeat.x; do
             interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB_PATH" --dslx_path="$DSLX_PATH" "$f"
           done
 

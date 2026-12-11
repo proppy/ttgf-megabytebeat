@@ -1,1 +1,0 @@
-../adc/sc_adc_ramp_1ch_4b.v

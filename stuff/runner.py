@@ -20,11 +20,10 @@ from cocotb_tools.runner import get_runner
 
 STUFF_DIR = Path(__file__).resolve().parent
 REPO_ROOT = STUFF_DIR.parent
-SRC_DIR = REPO_ROOT / "src"
 ADC_DIR = REPO_ROOT / "adc"
 DAC_DIR = REPO_ROOT / "dac"
 CLK_DIV_DIR = REPO_ROOT / "clk_div"
-TT_DIR = REPO_ROOT / "tt"
+TTGF_DIR = REPO_ROOT / "ttgf"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
 TEST_DIR = REPO_ROOT / "test"
 
@@ -93,7 +92,7 @@ VARIANTS: dict[str, VariantConfig] = {
         adc_in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]"),
         dac_out_nets=("ua[4]", "ua[5]"),
         rtl_env="TT_CORE_RTL",
-        rtl_default=SRC_DIR / "megabytebeat.sv",
+        rtl_default=REPO_ROOT / "gen/tt/megabytebeat.sv",
         gl_netlist_default=TEST_DIR / "gate_level_netlist.v",
         gl_netlist_nl_default=None,
         spef_default=REPO_ROOT / "gen/final/spef",
@@ -346,7 +345,7 @@ def resolve_variant_sources(
                 f"Missing gate-level netlist for {variant.name}: {gl_netlist} (set GL_NETLIST)"
             )
 
-        tb_v = (TT_DIR / "tb.v") if variant.name == "tt" else (ISHIKAI_DIR / "tb_ishikai_macro.v")
+        tb_v = (TTGF_DIR / "tb.v") if variant.name == "tt" else (ISHIKAI_DIR / "tb_ishikai_macro.v")
         gl_sources = [
             primitives_v,
             stdcells_v,
@@ -369,8 +368,8 @@ def resolve_variant_sources(
     if variant.name == "tt":
         sources.extend(
             [
-                TT_DIR / "tb.v",
-                SRC_DIR / "tt_um_proppy_megabytebeat.v",
+                TTGF_DIR / "tb.v",
+                TTGF_DIR / "tt_um_proppy_megabytebeat.v",
                 CLK_DIV_DIR / "input_sync.v",
                 core_rtl,
                 *common,
@@ -480,7 +479,7 @@ def ensure_sim_build(
     runner.build(
         sources=sources,
         defines=defines,
-        includes=[SRC_DIR, ADC_DIR, DAC_DIR, CLK_DIV_DIR],
+        includes=[TTGF_DIR, ADC_DIR, DAC_DIR, CLK_DIV_DIR],
         build_args=build_args,
         hdl_toplevel=variant.hdl_toplevel,
         timescale=("1ns", "1ps"),

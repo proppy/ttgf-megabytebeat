@@ -1,7 +1,7 @@
 # ttgf-megabytebeat
 
 Mixed-signal GF180MCU bytebeat synthesizer organized by block (`adc/`, `dac/`, `bytebeat/`, `clk_div/`, shared substrate `stuff/`, cross-target `test/`) with two tapeout targets:
-- **Tiny Tapeout (`src/`, `tt/`, `gds.yaml`)**: 2×2 analog tile, 3.3 V (`gf180mcu_fd_sc_mcu7t5v0` / `gf180mcu_3v3` XLS model), 5 tracks, 2× 8-bit R-2R DACs, 4× 4-bit ramp ADCs — **pinout & `src/` RTL frozen** unless explicitly changing TT.
+- **Tiny Tapeout (`ttgf/`, `src -> ttgf` symlink, `gds.yaml`)**: 2×2 analog tile, 3.3 V (`gf180mcu_fd_sc_mcu7t5v0` / `gf180mcu_3v3` XLS model), 5 tracks, 2× 8-bit R-2R DACs, 4× 4-bit ramp ADCs — **pinout & `ttgf/` RTL frozen** unless explicitly changing TT.
 - **ISHI-KAI (`ishikai/`, `ishikai.yaml`)**: 0.5×1 macro (`megabytebeat_macro`), 5.0 V `VDD_BB` (`gf180mcu_5v0` XLS model), 24 tracks across 4 LP banks, 8× simultaneous 8-bit R-2R DACs, 4× 4b + 4× 8b ramp ADCs, 8.000 MHz divided via ICGs.
 
 ## Repo-wide invariants

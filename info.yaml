@@ -12,10 +12,6 @@ project:
   top_module:  "tt_um_proppy_megabytebeat"
   source_files:
     - "tt_um_proppy_megabytebeat.v"
-    - "input_sync.v"
-    - "megabytebeat.sv"
-    - "sc_adc_ramp_1ch_4b.v"
-    - "sc_r2r_dac_8bit.v"
 
 pinout:
   # Inputs

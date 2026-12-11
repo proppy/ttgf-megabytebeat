@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""CLI entrypoint for `python -m tt` (builds passive macros & emits TT LibreLane config)."""
+"""CLI entrypoint for `python -m ttgf` (builds passive macros & emits TT LibreLane config)."""
 
 from __future__ import annotations
 

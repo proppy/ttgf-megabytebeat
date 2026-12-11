@@ -14,9 +14,9 @@ import shutil
 import subprocess
 import tempfile
 
-DSLX_PATH = "adc:dac:bytebeat:clk_div:src:ishikai"
+DSLX_PATH = "adc:dac:bytebeat:clk_div:ttgf:ishikai"
 TARGETS = [
-    ("TT", "src/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
+    ("TT", "ttgf/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
     (
         "ISHIKAI",
         "ishikai/ishikai_megabytebeat.x",
@@ -171,7 +171,7 @@ phase("Deterministic DSLX & IR-JIT Verification")
 stdlib_new = str(new_dir / "xls/dslx/stdlib")
 dslx_files = [
     p
-    for d in ("adc", "clk_div", "dac", "bytebeat", "src", "ishikai")
+    for d in ("adc", "clk_div", "dac", "bytebeat", "ttgf", "ishikai")
     for p in sorted(Path(d).glob("*.x"))
 ]
 for f in dslx_files:
