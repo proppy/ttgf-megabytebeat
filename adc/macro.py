@@ -25,13 +25,12 @@ try:
 except ImportError:  # pragma: no cover - layout build only needed for GDS generation
     kf = None  # type: ignore[assignment]
 
-import analog
 import dac
-import gf180
-import tools
+from stuff import analog, gf180, tools
 
-SRC_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SRC_DIR.parent
+ADC_DIR = Path(__file__).resolve().parent
+SRC_DIR = ADC_DIR
+REPO_ROOT = ADC_DIR.parent
 CHANNELS = 4
 BITS = 4
 CELL_NAME = "r2r_ladder_4bit_sum"
@@ -334,7 +333,7 @@ def check_adc_parasitics(
             for prefix, pins_map in by_prefix.items()
             if "vsum" in pins_map and sum(1 for k in pins_map if k.startswith("in_drv[")) == bits
         ),
-        key=dac._natural_key,
+        key=dac.macro._natural_key,
     )
     if len(adc_prefixes) != channels:
         violations.append(

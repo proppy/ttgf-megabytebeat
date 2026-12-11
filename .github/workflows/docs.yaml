@@ -2,6 +2,16 @@ name: docs
 
 on:
   push:
+    paths:
+      - "docs/**"
+      - "info.yaml"
+      - "src/**"
+      - "adc/**"
+      - "dac/**"
+      - "bytebeat/**"
+      - "clk_div/**"
+      - ".github/workflows/docs.yaml"
+      - ".github/actions/xls-action/**"
   workflow_dispatch:
 
 jobs:

@@ -15,9 +15,9 @@ import os
 import cocotb
 import pytest
 
-from formulas import TRACK_NAMES_24, eval_tracks_24
-from harness import TopDutAdapter, capture_wav_tracks, current_variant
-from runner import (
+from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24
+from stuff.harness import TopDutAdapter, capture_wav_tracks, current_variant
+from stuff.runner import (
     INIT_PARAMS,
     TEST_DIR,
     VARIANT_NAMES,
@@ -26,7 +26,7 @@ from runner import (
     run_cocotb_test,
     sim_suffix,
 )
-from wav import SAMPLE_RATE, write_wav
+from stuff.wav import SAMPLE_RATE, write_wav
 
 pytestmark = pytest.mark.cocotb
 

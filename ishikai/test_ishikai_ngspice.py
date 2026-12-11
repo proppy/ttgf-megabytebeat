@@ -24,18 +24,19 @@ import pytest
 
 pytestmark = pytest.mark.ngspice
 
-TEST_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TEST_DIR.parent
+ISHIKAI_DIR = Path(__file__).resolve().parent
+REPO_ROOT = ISHIKAI_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+ADC_DIR = REPO_ROOT / "adc"
+DAC_DIR = REPO_ROOT / "dac"
+CLK_DIV_DIR = REPO_ROOT / "clk_div"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import adc  # noqa: E402
-import analog  # noqa: E402
-import chip  # noqa: E402
+from bytebeat import formulas  # noqa: E402
 import dac  # noqa: E402
-import formulas  # noqa: E402
-import gf180  # noqa: E402
+from stuff import analog, chip, gf180  # noqa: E402
 
 TRACKS = 8
 ADC8_CELL_NAME = "r2r_ladder_8bit_sum"
@@ -486,6 +487,7 @@ def _resolve_core_rtl(gen_dir: Path) -> Path:
             raise FileNotFoundError(f"Missing COSIM_CORE_RTL: {path}")
         return path.resolve()
     for cand in (
+        gen_dir / "ishikai/megabytebeat.v",
         SRC_DIR / "megabytebeat.v",
         SRC_DIR / "megabytebeat.sv",
         gen_dir / "xls/megabytebeat_core.v",
@@ -494,7 +496,7 @@ def _resolve_core_rtl(gen_dir: Path) -> Path:
         if cand.is_file():
             return cand
     raise FileNotFoundError(
-        "Missing XLS-generated megabytebeat RTL; set COSIM_CORE_RTL or generate src/megabytebeat.v"
+        "Missing XLS-generated megabytebeat RTL; set COSIM_CORE_RTL or generate gen/ishikai/megabytebeat.v"
     )
 
 
@@ -507,6 +509,7 @@ def _resolve_adc8_rtl(gen_dir: Path) -> Path:
                 raise FileNotFoundError(f"Missing {env_name}: {path}")
             return path
     for cand in (
+        gen_dir / "ishikai/adc_ramp_8b.v",
         SRC_DIR / "adc_ramp_8b.v",
         SRC_DIR / "adc_ramp_8b.sv",
         gen_dir / "xls/adc_ramp_8b.v",
@@ -515,7 +518,7 @@ def _resolve_adc8_rtl(gen_dir: Path) -> Path:
         if cand.is_file():
             return cand
     raise FileNotFoundError(
-        "Missing XLS-generated adc_ramp_8b RTL; set COSIM_ADC8_RTL or generate src/adc_ramp_8b.v"
+        "Missing XLS-generated adc_ramp_8b RTL; set COSIM_ADC8_RTL or generate gen/ishikai/adc_ramp_8b.v"
     )
 
 
@@ -608,18 +611,18 @@ def _build_verilator_cosim_so(
         "\n\n".join(
             [
                 "\n".join(defines),
-                (TEST_DIR / "test_cosim_tb.v").read_text(),
+                (ISHIKAI_DIR / "test_cosim_tb.v").read_text(),
                 macro_sv,
-                (SRC_DIR / "input_sync.v").read_text(),
+                (CLK_DIV_DIR / "input_sync.v").read_text(),
                 _make_clk_div_bypass_v(div10=div10),
                 adc8_v.read_text(),
                 core_v.read_text(),
-                (SRC_DIR / "sc_adc_ramp_1ch_4b.v").read_text(),
-                (SRC_DIR / "r2r_ladder_4bit_sum.v").read_text(),
-                (SRC_DIR / "sc_adc_ramp_1ch_8b.v").read_text(),
-                (SRC_DIR / "r2r_ladder_8bit_sum.v").read_text(),
-                (SRC_DIR / "sc_r2r_dac_8bit.v").read_text(),
-                (SRC_DIR / "r2r_ladder_8bit.v").read_text(),
+                (ADC_DIR / "sc_adc_ramp_1ch_4b.v").read_text(),
+                (ADC_DIR / "r2r_ladder_4bit_sum.v").read_text(),
+                (ADC_DIR / "sc_adc_ramp_1ch_8b.v").read_text(),
+                (ADC_DIR / "r2r_ladder_8bit_sum.v").read_text(),
+                (DAC_DIR / "sc_r2r_dac_8bit.v").read_text(),
+                (DAC_DIR / "r2r_ladder_8bit.v").read_text(),
             ]
         )
     )
@@ -987,7 +990,7 @@ def cosim_run(tmp_path_factory: pytest.TempPathFactory) -> CosimRun:
     """Memoized 2.12 ms `adc_mode=00` baseline ngspice d_cosim simulation."""
     cosim_dir = tmp_path_factory.mktemp("cosim")
     adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(cosim_dir, div10=False)
-    rows = _run_ngspice_deck(cosim_dir, TEST_DIR / "test_cosim.spice", "test_cosim.dat")
+    rows = _run_ngspice_deck(cosim_dir, ISHIKAI_DIR / "test_cosim.spice", "test_cosim.dat")
     return CosimRun(
         rows=rows,
         adc_ladder=adc_name,

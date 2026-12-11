@@ -20,15 +20,15 @@ import sys
 
 import pytest
 
-TEST_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TEST_DIR.parent
-SRC_DIR = REPO_ROOT / "src"
+BYTEBEAT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BYTEBEAT_DIR.parent
+TEST_DIR = REPO_ROOT / "test"
 
-if str(TEST_DIR) not in sys.path:
-    sys.path.insert(0, str(TEST_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
-from wav import SAMPLE_RATE, write_wav  # noqa: E402
+from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
+from stuff.wav import SAMPLE_RATE, write_wav  # noqa: E402
 
 INIT_PARAMS = (0xA, 0x2, 0xA, 0x0)
 DEFAULT_JIT_WAV_SAMPLES = SAMPLE_RATE  # 1.000 s @ 8 kHz
@@ -174,10 +174,10 @@ class _XlsBytebeatJit:
         self._jit = c_vp()
 
         err, ir_ptr = c_vp(), c_vp()
-        search = (c_cp * 1)(str(SRC_DIR).encode())
+        search = (c_cp * 1)(str(BYTEBEAT_DIR).encode())
         self._check(
             lib.xls_convert_dslx_path_to_ir(
-                str(SRC_DIR / "bytebeat.x").encode(),
+                str(BYTEBEAT_DIR / "bytebeat.x").encode(),
                 str(stdlib_path).encode(),
                 search,
                 1,

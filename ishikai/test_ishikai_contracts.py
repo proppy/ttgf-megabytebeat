@@ -14,20 +14,16 @@ from cocotb.handle import HierarchyObject
 import pytest
 import yaml
 
-TEST_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TEST_DIR.parent
-SRC_DIR = REPO_ROOT / "src"
-ISHIKAI_DIR = REPO_ROOT / "ishikai"
+ISHIKAI_DIR = Path(__file__).resolve().parent
+REPO_ROOT = ISHIKAI_DIR.parent
+CLK_DIV_DIR = REPO_ROOT / "clk_div"
 
-for _p in (str(SRC_DIR), str(ISHIKAI_DIR), str(TEST_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import adc  # noqa: E402
-import analog  # noqa: E402
-import analog_model  # noqa: E402
-import chip  # noqa: E402
 import dac  # noqa: E402
+from stuff import analog, analog_model, chip  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +137,7 @@ def _write_synthetic_3bank_spef(
 def test_sdc_dual_generated_clocks_stagger_parity() -> None:
     """Guard SDC `-edges` parity with `src/clk_div.x` half-phase stagger & reset flush safety."""
     sdc = (ISHIKAI_DIR / "megabytebeat_macro.sdc").read_text(encoding="utf-8")
-    clk_div = (SRC_DIR / "clk_div.x").read_text(encoding="utf-8")
+    clk_div = (CLK_DIV_DIR / "clk_div.x").read_text(encoding="utf-8")
     sv = (ISHIKAI_DIR / "megabytebeat_macro.sv").read_text(encoding="utf-8")
 
     m_div = re.search(r"ClkDivDual\s*<\s*u32:(\d+)\s*,\s*u32:(\d+)\s*>", clk_div)
@@ -344,7 +340,7 @@ def test_cosim_spef_fail_closed_and_default_out_nets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify `test_ishikai_ngspice` defaults DAC nets to `ua[4..11]` and handles `SPEF_FILE` fail-closed."""
-    import test_ishikai_ngspice as _cosim
+    from ishikai import test_ishikai_ngspice as _cosim
 
     stub_dir = tmp_path / "stubs"
     stub_dir.mkdir()
@@ -364,7 +360,7 @@ def test_cosim_spef_fail_closed_and_default_out_nets(
     monkeypatch.setattr(_cosim, "_write_linear_io_spice", lambda _w: dummy_io)
     monkeypatch.setattr(_cosim.analog, "ngspice_env", lambda **_kw: "* stub env\n")
     monkeypatch.setattr(_cosim, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(dac, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(dac.macro, "REPO_ROOT", tmp_path)
     monkeypatch.setenv("COSIM_NO_PEX", "1")
     monkeypatch.setenv("COSIM_GEN_DIR", str(tmp_path / "gen"))
     monkeypatch.delenv("COSIM_OUT_NETS", raising=False)

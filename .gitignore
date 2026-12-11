@@ -18,7 +18,7 @@ src/*.delay
 ishikai/final/
 ishikai/bundle/
 test/sim_build
-test/__pycache__/
+**/__pycache__/
 test/results*.xml
 test/output/
 test/gate_level_netlist.v

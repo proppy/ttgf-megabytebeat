@@ -58,7 +58,7 @@
     "r2r_ladder_4bit_sum": {
       "gds": ["dir::../gen/adc/r2r_ladder_4bit_sum.gds"],
       "lef": ["dir::../gen/adc/r2r_ladder_4bit_sum.lef"],
-      "vh": ["dir::r2r_ladder_4bit_sum.v"],
+      "vh": ["dir::../adc/r2r_ladder_4bit_sum.v"],
       "lib": {
         "*": ["dir::../gen/adc/r2r_ladder_4bit_sum.lib"]
       },
@@ -67,7 +67,7 @@
     "r2r_ladder_8bit": {
       "gds": ["dir::../gen/dac/r2r_ladder_8bit.gds"],
       "lef": ["dir::../gen/dac/r2r_ladder_8bit.lef"],
-      "vh": ["dir::r2r_ladder_8bit.v"],
+      "vh": ["dir::../dac/r2r_ladder_8bit.v"],
       "lib": {
         "*": ["dir::../gen/dac/r2r_ladder_8bit.lib"]
       },

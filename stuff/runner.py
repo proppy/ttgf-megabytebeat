@@ -18,17 +18,21 @@ import sys
 from cocotb_tools.check_results import get_results
 from cocotb_tools.runner import get_runner
 
-TEST_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TEST_DIR.parent
+STUFF_DIR = Path(__file__).resolve().parent
+REPO_ROOT = STUFF_DIR.parent
 SRC_DIR = REPO_ROOT / "src"
+ADC_DIR = REPO_ROOT / "adc"
+DAC_DIR = REPO_ROOT / "dac"
+CLK_DIV_DIR = REPO_ROOT / "clk_div"
+TT_DIR = REPO_ROOT / "tt"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
+TEST_DIR = REPO_ROOT / "test"
 
-for _p in (TEST_DIR, SRC_DIR):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import dac as dac_mod  # noqa: E402
-from wav import SAMPLE_RATE  # noqa: E402
+from stuff.wav import SAMPLE_RATE  # noqa: E402
 
 SAMPLE_TICKS = 4
 CORE_PERIOD_PS = 31_250_000  # 32.000 kHz core tick = 1/4 of 8000 Hz audio sample
@@ -118,7 +122,7 @@ VARIANTS: dict[str, VariantConfig] = {
         adc_in_nets=("ua[0]", "ua[1]", "ua[2]", "ua[3]"),
         dac_out_nets=tuple(f"ua[{k}]" for k in range(4, 12)),
         rtl_env="ISHIKAI_CORE_RTL",
-        rtl_default=SRC_DIR / "megabytebeat.v",
+        rtl_default=REPO_ROOT / "gen/ishikai/megabytebeat.v",
         gl_netlist_default=ISHIKAI_DIR / "final/pnl/megabytebeat_macro.pnl.v",
         gl_netlist_nl_default=ISHIKAI_DIR / "final/nl/megabytebeat_macro.nl.v",
         spef_default=ISHIKAI_DIR / "final/spef",
@@ -310,7 +314,7 @@ def resolve_variant_sources(
     """Resolve Verilog/SV sources and key RTL/netlist paths for `variant` in RTL or GL mode."""
     sources: list[Path] = []
     if sim == "verilator":
-        sources.append(TEST_DIR / "verilator.vlt")
+        sources.append(STUFF_DIR / "verilator.vlt")
 
     if gates:
         pdk_env = os.environ.get("PDK_ROOT", "").strip()
@@ -342,32 +346,32 @@ def resolve_variant_sources(
                 f"Missing gate-level netlist for {variant.name}: {gl_netlist} (set GL_NETLIST)"
             )
 
-        tb_v = TEST_DIR / ("tb.v" if variant.name == "tt" else "tb_ishikai_macro.v")
+        tb_v = (TT_DIR / "tb.v") if variant.name == "tt" else (ISHIKAI_DIR / "tb_ishikai_macro.v")
         gl_sources = [
             primitives_v,
             stdcells_v,
-            SRC_DIR / "r2r_ladder_4bit_sum.v",
-            SRC_DIR / "r2r_ladder_8bit.v",
+            ADC_DIR / "r2r_ladder_4bit_sum.v",
+            DAC_DIR / "r2r_ladder_8bit.v",
         ]
         if variant.name == "ishikai":
-            gl_sources.append(SRC_DIR / "r2r_ladder_8bit_sum.v")
+            gl_sources.append(ADC_DIR / "r2r_ladder_8bit_sum.v")
         gl_sources.extend([gl_netlist, tb_v])
         sources.extend(gl_sources)
         return sources, (gl_netlist.resolve(),)
 
     common = [
-        SRC_DIR / "sc_adc_ramp_1ch_4b.v",
-        SRC_DIR / "r2r_ladder_4bit_sum.v",
-        SRC_DIR / "sc_r2r_dac_8bit.v",
-        SRC_DIR / "r2r_ladder_8bit.v",
+        ADC_DIR / "sc_adc_ramp_1ch_4b.v",
+        ADC_DIR / "r2r_ladder_4bit_sum.v",
+        DAC_DIR / "sc_r2r_dac_8bit.v",
+        DAC_DIR / "r2r_ladder_8bit.v",
     ]
     core_rtl = _resolve_file(variant.rtl_env, variant.rtl_default, "generate XLS RTL first")
     if variant.name == "tt":
         sources.extend(
             [
-                TEST_DIR / "tb.v",
+                TT_DIR / "tb.v",
                 SRC_DIR / "tt_um_proppy_megabytebeat.v",
-                SRC_DIR / "input_sync.v",
+                CLK_DIV_DIR / "input_sync.v",
                 core_rtl,
                 *common,
             ]
@@ -376,21 +380,25 @@ def resolve_variant_sources(
 
     if variant.name == "ishikai":
         clk_div_v = _resolve_file(
-            "ISHIKAI_CLK_DIV_RTL", SRC_DIR / "clk_div.v", "generate XLS clk_div RTL first"
+            "ISHIKAI_CLK_DIV_RTL",
+            REPO_ROOT / "gen/ishikai/clk_div.v",
+            "generate XLS clk_div RTL first",
         )
         adc8_v = _resolve_file(
-            "ISHIKAI_ADC8_RTL", SRC_DIR / "adc_ramp_8b.v", "generate XLS adc_ramp_8b RTL first"
+            "ISHIKAI_ADC8_RTL",
+            REPO_ROOT / "gen/ishikai/adc_ramp_8b.v",
+            "generate XLS adc_ramp_8b RTL first",
         )
         sources.extend(
             [
-                TEST_DIR / "tb_ishikai_macro.v",
+                ISHIKAI_DIR / "tb_ishikai_macro.v",
                 ISHIKAI_DIR / "megabytebeat_macro.sv",
-                SRC_DIR / "input_sync.v",
+                CLK_DIV_DIR / "input_sync.v",
                 clk_div_v,
                 adc8_v,
                 core_rtl,
-                SRC_DIR / "sc_adc_ramp_1ch_8b.v",
-                SRC_DIR / "r2r_ladder_8bit_sum.v",
+                ADC_DIR / "sc_adc_ramp_1ch_8b.v",
+                ADC_DIR / "r2r_ladder_8bit_sum.v",
                 *common,
             ]
         )
@@ -472,7 +480,7 @@ def ensure_sim_build(
     runner.build(
         sources=sources,
         defines=defines,
-        includes=[SRC_DIR],
+        includes=[SRC_DIR, ADC_DIR, DAC_DIR, CLK_DIV_DIR],
         build_args=build_args,
         hdl_toplevel=variant.hdl_toplevel,
         timescale=("1ns", "1ps"),
@@ -551,12 +559,11 @@ def run_cocotb_test(
         trace_name = f"tb.{ext}" if variant.name == "tt" else f"tb_{variant.name}.{ext}"
         test_args.extend(["--trace-file", str(TEST_DIR / trace_name)])
 
+    py_entries = [str(REPO_ROOT), str(TEST_DIR)]
+    if os.environ.get("PYTHONPATH"):
+        py_entries.append(os.environ["PYTHONPATH"])
     env: dict[str, str] = {
-        "PYTHONPATH": (
-            f"{TEST_DIR}{os.pathsep}{os.environ['PYTHONPATH']}"
-            if os.environ.get("PYTHONPATH")
-            else str(TEST_DIR)
-        ),
+        "PYTHONPATH": os.pathsep.join(py_entries),
         "TOP_VARIANT": variant.name,
         "SIM": sim,
     }

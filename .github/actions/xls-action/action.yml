@@ -61,6 +61,11 @@ inputs:
     required: false
     type: string
     default: ''
+  dslx-search-path:
+    description: colon-delimited DSLX module search path.
+    required: false
+    type: string
+    default: 'adc:dac:bytebeat:clk_div:src:ishikai'
   artifact-name:
     description: name of the generated xls artifact
     type: string
@@ -76,11 +81,12 @@ runs:
       shell: bash
     - name: test DSLX
       run: |
-        interpreter_main --compare=jit --dslx_stdlib_path=/tmp/xls-${{ inputs.xls-version }}-linux-x64/xls/dslx/stdlib --dslx_path=src ${{ inputs.dslx-path }}
+        interpreter_main --compare=jit --dslx_stdlib_path=/tmp/xls-${{ inputs.xls-version }}-linux-x64/xls/dslx/stdlib --dslx_path=${{ inputs.dslx-search-path }} ${{ inputs.dslx-path }}
       shell: bash
     - name: convert DSLX to XLS ir
       run: |
-        ir_converter_main --dslx_stdlib_path=/tmp/xls-${{ inputs.xls-version }}-linux-x64/xls/dslx/stdlib --dslx_path=src --top=${{ inputs.dslx-top }} ${{ inputs.dslx-path }} > ${{ inputs.ir-path }}
+        mkdir -p "$(dirname "${{ inputs.ir-path }}")" "$(dirname "${{ inputs.opt-ir-path }}")" "$(dirname "${{ inputs.verilog-path }}")"
+        ir_converter_main --dslx_stdlib_path=/tmp/xls-${{ inputs.xls-version }}-linux-x64/xls/dslx/stdlib --dslx_path=${{ inputs.dslx-search-path }} --top=${{ inputs.dslx-top }} ${{ inputs.dslx-path }} > ${{ inputs.ir-path }}
       shell: bash
     - name: optimize XLS IR
       run: |

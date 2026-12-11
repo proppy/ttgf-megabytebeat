@@ -17,10 +17,10 @@ import os
 import cocotb
 import pytest
 
-from analog_model import DacAmsBridge
-from formulas import TRACK_NAMES_24, eval_tracks_24
-from harness import TopDutAdapter, capture_wav_tracks, current_variant
-from runner import (
+from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24
+from stuff.analog_model import DacAmsBridge
+from stuff.harness import TopDutAdapter, capture_wav_tracks, current_variant
+from stuff.runner import (
     INIT_PARAMS,
     TEST_DIR,
     VARIANT_NAMES,
@@ -30,7 +30,7 @@ from runner import (
     run_cocotb_test,
     sim_suffix,
 )
-from wav import SAMPLE_RATE, write_wav, write_wav_16bit
+from stuff.wav import SAMPLE_RATE, write_wav, write_wav_16bit
 
 pytestmark = [pytest.mark.cocotb, pytest.mark.cocotb_extams]
 

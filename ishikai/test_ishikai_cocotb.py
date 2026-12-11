@@ -16,9 +16,9 @@ import cocotb
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 import pytest
 
-from formulas import eval_tracks_24_adc8b, select_side_dacs
-from harness import TransportHarness
-from runner import VARIANTS, run_cocotb_test
+from bytebeat.formulas import eval_tracks_24_adc8b, select_side_dacs
+from stuff.harness import TransportHarness
+from stuff.runner import VARIANTS, run_cocotb_test
 
 pytestmark = pytest.mark.cocotb
 
@@ -347,7 +347,7 @@ def test_ishikai_ties_and_div250() -> None:
     """Verify ISHI-KAI tie outputs, `/25`+`/250` half-phase clock gates, quiet/active/flush & sync clear."""
     run_cocotb_test(
         "ishikai",
-        test_module="test_ishikai_cocotb",
+        test_module="ishikai.test_ishikai_cocotb",
         test_filter=(
             "cocotb_(standby_ties_and_clamp|div250_quiet_when_disabled|"
             "div250_active_and_flush|ena_flush_clears_syncs)"
@@ -360,7 +360,7 @@ def test_ishikai_sides_and_dmm() -> None:
     """Verify ISHI-KAI 2-FF `side[1:0]` Side A/B/Bonus/DMM bank switching & DMM staircase."""
     run_cocotb_test(
         "ishikai",
-        test_module="test_ishikai_cocotb",
+        test_module="ishikai.test_ishikai_cocotb",
         test_filter="cocotb_(sides_and_live_lut_sweep|step_in_dmm_staircase)",
         min_tests=2,
     )
@@ -370,7 +370,7 @@ def test_ishikai_adc8b() -> None:
     """Verify ISHI-KAI 4x 8-bit ramp ADCs and orthogonal `adc_mode[1:0]` (`00`/`01`/`10`/`11`) & flush."""
     run_cocotb_test(
         "ishikai",
-        test_module="test_ishikai_cocotb",
+        test_module="ishikai.test_ishikai_cocotb",
         test_filter="cocotb_adc8b_",
         min_tests=5,
     )

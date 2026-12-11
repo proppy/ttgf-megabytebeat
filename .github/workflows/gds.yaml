@@ -2,6 +2,19 @@ name: gds
 
 on:
   push:
+    paths:
+      - "src/**"
+      - "tt/**"
+      - "adc/**"
+      - "dac/**"
+      - "bytebeat/**"
+      - "clk_div/**"
+      - "stuff/**"
+      - "test/**"
+      - "info.yaml"
+      - "pyproject.toml"
+      - ".github/workflows/gds.yaml"
+      - ".github/actions/**"
   workflow_dispatch:
 
 jobs:
@@ -67,7 +80,7 @@ jobs:
         run: |
           uv run pytest \
             test/test_top_cocotb.py \
-            test/test_tt_cocotb.py \
+            tt/test_tt_cocotb.py \
             test/test_wav_cocotb.py \
             -k "tt" \
             --junitxml=test/results_tt_rtl.xml \
@@ -77,12 +90,11 @@ jobs:
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
-          uv run python src/tools.py
+          uv run python -m stuff.tools
           curl -fsSL --create-dirs \
             https://raw.githubusercontent.com/TinyTapeout/tt-support-tools/main/tech/gf180mcuD/def/analog/tt_analog_2x2.def \
             -o gen/tt_analog_2x2.def
-          uv run python src/chip.py \
-            --target tinytapeout \
+          uv run python -m tt \
             --verilog src/megabytebeat.sv \
             --def-template gen/tt_analog_2x2.def \
             --out gen/tt_config.json
@@ -97,8 +109,8 @@ jobs:
             --scl gf180mcu_fd_sc_mcu7t5v0 \
             --save-views-to gen/final \
             gen/tt_config.json
-          uv run python src/dac.py --check-spef gen/final/spef --channels 2 --out-nets ua[4],ua[5]
-          uv run python src/adc.py --check-spef gen/final/spef
+          uv run python -m dac --check-spef gen/final/spef --channels 2 --out-nets ua[4],ua[5]
+          uv run python -m adc --check-spef gen/final/spef
           uv run python -c '
           import json
           m = json.load(open("gen/final/metrics.json"))
@@ -191,7 +203,7 @@ jobs:
           rm -f test/tb.vcd test/tb.fst test/results*.xml
           GATES=yes SIM=icarus uv run pytest \
             test/test_top_cocotb.py \
-            test/test_tt_cocotb.py \
+            tt/test_tt_cocotb.py \
             test/test_top_cocotb_extams.py \
             -k "tt and (reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux)" \
             --junitxml=test/results_gl_icarus.xml \
@@ -212,7 +224,7 @@ jobs:
             -v
           GATES=yes SIM=verilator uv run pytest \
             test/test_top_cocotb.py \
-            test/test_tt_cocotb.py \
+            tt/test_tt_cocotb.py \
             test/test_wav_cocotb.py \
             test/test_top_cocotb_extams.py \
             test/test_wav_cocotb_extams.py \
@@ -239,6 +251,7 @@ jobs:
 
   viewer:
     needs: gds
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       pages: write      # to deploy to Pages

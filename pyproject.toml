@@ -25,7 +25,8 @@ select = ["E", "W", "F"]
 ignore = ["E501"]
 
 [tool.pytest.ini_options]
-testpaths = ["test"]
+pythonpath = ["."]
+testpaths = ["stuff", "adc", "dac", "bytebeat", "clk_div", "tt", "ishikai", "test"]
 markers = [
     "cocotb: HDL simulation tests run via cocotb (Verilator or Icarus)",
     "cocotb_extams: live libngspice0 cocotbext-ams mixed-signal tests (AMS_NGSPICE=1)",

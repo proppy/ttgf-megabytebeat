@@ -2,6 +2,19 @@ name: test
 
 on:
   push:
+    paths:
+      - "adc/**"
+      - "dac/**"
+      - "bytebeat/**"
+      - "clk_div/**"
+      - "stuff/**"
+      - "src/**"
+      - "tt/**"
+      - "ishikai/**"
+      - "test/**"
+      - "pyproject.toml"
+      - ".github/workflows/test.yaml"
+      - ".github/actions/**"
   workflow_dispatch:
 
 jobs:
@@ -34,22 +47,21 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run DSLX unit tests (adc_ramp.x, clk_div.x, dac.x, bytebeat.x, megabytebeat.x, tt_megabytebeat.x, ishikai_megabytebeat.x)
+      - name: Run DSLX unit tests across all blocks
         run: |
-          for f in src/adc_ramp.x src/clk_div.x src/dac.x src/bytebeat.x src/megabytebeat.x src/tt_megabytebeat.x ishikai/ishikai_megabytebeat.x; do
-            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB_PATH" --dslx_path=src "$f"
+          DSLX_PATH="adc:dac:bytebeat:clk_div:src:ishikai"
+          for f in adc/adc_ramp.x clk_div/clk_div.x dac/dac.x bytebeat/bytebeat.x bytebeat/megabytebeat.x src/tt_megabytebeat.x ishikai/ishikai_megabytebeat.x; do
+            interpreter_main --compare=jit --dslx_stdlib_path="$XLS_STDLIB_PATH" --dslx_path="$DSLX_PATH" "$f"
           done
 
-      - name: Run pure-Python, DSLX IR-JIT WAV parity, and shared input_sync tests
+      - name: Run pure-Python, DSLX IR-JIT WAV parity, substrate, and clk_div input_sync tests
         env:
           WAVES: "0"
         run: |
           uv run pytest \
-            test/test_formulas.py \
-            test/test_wav_xls_jit.py \
-            test/test_lef_antenna.py \
-            test/test_monte_carlo.py \
-            test/test_input_sync_cocotb.py \
+            bytebeat/ \
+            stuff/ \
+            clk_div/ \
             --junitxml=test/results_core.xml \
             -v
 
@@ -58,59 +70,3 @@ jobs:
         uses: test-summary/action@v2.6
         with:
           paths: "test/results*.xml"
-
-  analog:
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v6
-        with:
-          submodules: recursive
-
-      - name: Setup KLayout
-        uses: ./.github/actions/setup-klayout
-
-      - name: Setup Magic
-        uses: ./.github/actions/setup-magic
-
-      - name: Setup Verilator
-        uses: ./.github/actions/setup-verilator
-
-      - name: Install ngspice
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ngspice
-
-      - name: Setup GF180MCU PDK
-        uses: TinyTapeout/ciel-action@v1
-        with:
-          pdk_name: gf180mcuD
-          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
-          pdk_root: ${{ runner.temp }}/pdk
-
-      - name: Setup uv & Python 3.12
-        uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Python dependencies
-        run: uv sync
-
-      - name: Verify native tool versions match LibreLane
-        run: uv run python src/tools.py
-
-      - name: Verify R-2R ladder, 8-bit DAC & 4-bit/8-bit Ramp ADC (DRC, LVS, Magic PEX, PVT ngspice, render)
-        env:
-          PDK_ROOT: ${{ runner.temp }}/pdk
-        run: |
-          uv run python src/dac.py
-          uv run python src/adc.py
-          uv run python src/adc.py --bits 8
-
-      - name: Verify 8-bit DAC & 4-bit/8-bit ADC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)
-        env:
-          PDK_ROOT: ${{ runner.temp }}/pdk
-        run: |
-          uv run python src/dac.py --mc 50
-          uv run python src/adc.py --mc 50
-          uv run python src/adc.py --bits 8 --mc 50

@@ -2,6 +2,17 @@ name: ishikai
 
 on:
   push:
+    paths:
+      - "ishikai/**"
+      - "adc/**"
+      - "dac/**"
+      - "bytebeat/**"
+      - "clk_div/**"
+      - "stuff/**"
+      - "test/**"
+      - "pyproject.toml"
+      - ".github/workflows/ishikai.yaml"
+      - ".github/actions/**"
   workflow_dispatch:
 
 jobs:
@@ -20,9 +31,9 @@ jobs:
           xls-version: v0.0.0-11384-gead16df43
           dslx-path: ishikai/ishikai_megabytebeat.x
           dslx-top: MegaBytebeatIshikai
-          ir-path: src/megabytebeat.ir
-          opt-ir-path: src/megabytebeat.opt.ir
-          verilog-path: src/megabytebeat.v
+          ir-path: gen/ishikai/megabytebeat.ir
+          opt-ir-path: gen/ishikai/megabytebeat.opt.ir
+          verilog-path: gen/ishikai/megabytebeat.v
           verilog-module-name: megabytebeat
           verilog-reset-signal-name: reset
           use-system-verilog: false
@@ -37,11 +48,11 @@ jobs:
         with:
           xls-repo: proppy/xls
           xls-version: v0.0.0-11384-gead16df43
-          dslx-path: src/clk_div.x
+          dslx-path: clk_div/clk_div.x
           dslx-top: ClkDiv250
-          ir-path: src/clk_div.ir
-          opt-ir-path: src/clk_div.opt.ir
-          verilog-path: src/clk_div.v
+          ir-path: gen/ishikai/clk_div.ir
+          opt-ir-path: gen/ishikai/clk_div.opt.ir
+          verilog-path: gen/ishikai/clk_div.v
           verilog-module-name: clk_div
           verilog-reset-signal-name: reset
           use-system-verilog: false
@@ -55,11 +66,11 @@ jobs:
         with:
           xls-repo: proppy/xls
           xls-version: v0.0.0-11384-gead16df43
-          dslx-path: src/adc_ramp.x
+          dslx-path: adc/adc_ramp.x
           dslx-top: AdcRamp8b
-          ir-path: src/adc_ramp_8b.ir
-          opt-ir-path: src/adc_ramp_8b.opt.ir
-          verilog-path: src/adc_ramp_8b.v
+          ir-path: gen/ishikai/adc_ramp_8b.ir
+          opt-ir-path: gen/ishikai/adc_ramp_8b.opt.ir
+          verilog-path: gen/ishikai/adc_ramp_8b.v
           verilog-module-name: adc_ramp_8b
           verilog-reset-signal-name: reset
           use-system-verilog: false
@@ -111,7 +122,7 @@ jobs:
         run: |
           uv run pytest \
             test/test_top_cocotb.py \
-            test/test_ishikai_cocotb.py \
+            ishikai/test_ishikai_cocotb.py \
             test/test_wav_cocotb.py \
             -k "ishikai" \
             --junitxml=test/results_ishikai_rtl.xml \
@@ -120,16 +131,15 @@ jobs:
       - name: Run ISHI-KAI SDC, SPEF, placement & co-sim contract tests
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
-        run: uv run pytest -v test/test_ishikai_contracts.py
+        run: uv run pytest -v ishikai/test_ishikai_contracts.py
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
         run: |
-          uv run python src/chip.py \
-            --target ishikai \
-            --verilog src/megabytebeat.v \
-            --adc8-verilog src/adc_ramp_8b.v \
+          uv run python -m ishikai \
+            --verilog gen/ishikai/megabytebeat.v \
+            --adc8-verilog gen/ishikai/adc_ramp_8b.v \
             --out gen/ishikai_config.yaml
 
       - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x 4b + 4x 8b ADC + 8x DAC, 8.000 MHz /25 /250)
@@ -152,13 +162,13 @@ jobs:
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
-          uv run python src/adc.py --check-spef ishikai/final/spef
-          uv run python src/adc.py --bits 8 --check-spef ishikai/final/spef --channels 4 --in-nets ua[12],ua[13],ua[14],ua[15]
-          uv run python src/dac.py --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
+          uv run python -m adc --check-spef ishikai/final/spef
+          uv run python -m adc --bits 8 --check-spef ishikai/final/spef --channels 4 --in-nets ua[12],ua[13],ua[14],ua[15]
+          uv run python -m dac --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
       - name: Stage and validate drop-in bundle
         run: |
-          python3 ishikai/stage_bundle.py \
+          uv run python -m ishikai.stage_bundle \
             --repo-root . \
             --final-dir ishikai/final \
             --config gen/ishikai_config.yaml \
@@ -176,9 +186,9 @@ jobs:
         with:
           name: ishikai-postpnr
           path: |
-            src/megabytebeat.v
-            src/clk_div.v
-            src/adc_ramp_8b.v
+            gen/ishikai/megabytebeat.v
+            gen/ishikai/clk_div.v
+            gen/ishikai/adc_ramp_8b.v
             gen/adc/r2r_ladder_4bit_sum.spice
             gen/adc/r2r_ladder_4bit_sum.pex.spice
             gen/adc/r2r_ladder_8bit_sum.spice
@@ -239,7 +249,7 @@ jobs:
         run: |
           uv run pytest \
             test/test_top_cocotb.py \
-            test/test_ishikai_cocotb.py \
+            ishikai/test_ishikai_cocotb.py \
             test/test_wav_cocotb.py \
             -k "ishikai" \
             --junitxml=test/results_ishikai_gl_verilator.xml \
@@ -256,7 +266,7 @@ jobs:
         run: |
           uv run pytest \
             test/test_top_cocotb.py \
-            test/test_ishikai_cocotb.py \
+            ishikai/test_ishikai_cocotb.py \
             -k "ishikai and (reset or mixed_signal or ties_and_div250)" \
             --junitxml=test/results_ishikai_gl_icarus.xml \
             -v
@@ -386,13 +396,13 @@ jobs:
       - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x 4b + 4x 8b ADC + 8x DAC)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
-          COSIM_CORE_RTL: src/megabytebeat.v
-          COSIM_ADC8_RTL: src/adc_ramp_8b.v
+          COSIM_CORE_RTL: gen/ishikai/megabytebeat.v
+          COSIM_ADC8_RTL: gen/ishikai/adc_ramp_8b.v
           SPEF_FILE: ishikai/final/spef
           COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
           COSIM_ADC8_IN_NETS: ua[12],ua[13],ua[14],ua[15]
         run: |
-          uv run pytest test/test_ishikai_ngspice.py \
+          uv run pytest ishikai/test_ishikai_ngspice.py \
             --junitxml=test/results_ishikai_ngspice.xml \
             -v
 
