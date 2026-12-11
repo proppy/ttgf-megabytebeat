@@ -203,6 +203,33 @@ def test_config_yaml_dont_touch_regex() -> None:
         assert not rx.match(name), f"RSZ_DONT_TOUCH_RX must NOT match {name!r}"
 
 
+def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
+    """Guard `grain_up`/`grain_down` South pin order, SDC `dig_inputs`, and `PULSE_STRETCH(1)` CDC."""
+    sv = (ISHIKAI_DIR / "megabytebeat_macro.sv").read_text(encoding="utf-8")
+    sdc = (ISHIKAI_DIR / "megabytebeat_macro.sdc").read_text(encoding="utf-8")
+    pins = (ISHIKAI_DIR / "pin_order.cfg").read_text(encoding="utf-8")
+
+    # Both ports declared in megabytebeat_macro.sv and synchronized with PULSE_STRETCH(1) on gclk.
+    for sig, inst in (("grain_up", "u_sync_grain_up"), ("grain_down", "u_sync_grain_down")):
+        assert re.search(rf"input\s+wire\s+{sig}\b", sv), f"Missing {sig} port in macro SV"
+        assert re.search(
+            rf"input_sync\s*#\(\.PULSE_STRETCH\(1\)\)\s+{inst}\s*\([\s\S]*?\.clk\s*\(gclk\)"
+            rf"[\s\S]*?\.async_in\s*\({sig}\)",
+            sv,
+        ), f"Missing PULSE_STRETCH(1) gclk input_sync {inst} for {sig}"
+
+    # Both constrained in SDC `dig_inputs`.
+    m_dig = re.search(r"set\s+dig_inputs\s+\[get_ports\s+\{([^}]+)\}\]", sdc)
+    assert m_dig, "Missing dig_inputs in megabytebeat_macro.sdc"
+    dig_ports = set(m_dig.group(1).split())
+    assert {"grain_up", "grain_down"} <= dig_ports
+
+    # Both placed under `#S` (South digital edge) in pin_order.cfg.
+    south_section = pins.split("#S", 1)[1].split("#W", 1)[0]
+    south_pins = {line.strip() for line in south_section.splitlines() if line.strip()}
+    assert {"grain_up", "grain_down"} <= south_pins
+
+
 # ---------------------------------------------------------------------------
 # 2. 3-Bank SPEF Disambiguation & 3-Macro Placement Invariants
 # ---------------------------------------------------------------------------

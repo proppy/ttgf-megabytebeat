@@ -68,6 +68,8 @@ impl MegaBytebeatTT {
             adc: read(self.adc),
             params: read(self.params),
             t: read(self.t),
+            grain_off: u11:0,
+            grain_sel: megabytebeat::GRAIN_SEL_DEFAULT,
             pcm: read(self.pcm),
         };
         let (tok_e, en) = recv(join(), self.en_r);
@@ -79,8 +81,10 @@ impl MegaBytebeatTT {
         let (tok_x, dac_ext) = recv(join(), self.dac_ext_r);
         let tok = join(tok_e, tok_s, tok_m, tok_r, tok_a, tok_d, tok_x);
 
-        let (next_state, pcm_out, dacs, uo_out, uio_out) = state.step<u32:2, true, true, false>(
-            en, step_rising, step_mode, t_rst, adc_in, dac_sel, dac_ext, u2:0, u32:0);
+        let (next_state, pcm_out, dacs, uo_out, uio_out) =
+            state.step<u32:2, true, true, false, false>(
+                en, step_rising, step_mode, t_rst, adc_in, dac_sel, dac_ext, u2:0, u32:0,
+                megabytebeat::GrainCmd::HOLD);
 
         send(tok, self.pcm_s, pcm_out);
         send(tok, self.dac_s, dacs);

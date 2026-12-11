@@ -311,3 +311,71 @@ def test_eval_tracks_24_adc8b_orthogonal_modes():
 
     # 11: 8-bit mirrored loopback across all 8 Side A DACs.
     assert eval_tracks_24_adc8b(t, 0b11, p4, p8) == list(p8) * 2 + [0] * 16
+
+
+def test_grain_size_table_and_advance_grain_golden():
+    """Verify grain table invariants, saturating up/down/both reset, looping, and contiguous stepping."""
+    from bytebeat.formulas import (
+        GRAIN_LENS,
+        GRAIN_SEL_DEFAULT,
+        advance_grain,
+        grain_len,
+        update_grain_sel,
+    )
+
+    assert GRAIN_SEL_DEFAULT == 3
+    assert GRAIN_LENS == (64, 96, 192, 256, 384, 768, 1280, 1792)
+    assert grain_len(GRAIN_SEL_DEFAULT) == 256
+    assert all(length % 32 == 0 for length in GRAIN_LENS)
+    assert all(GRAIN_LENS[i] < GRAIN_LENS[i + 1] for i in range(7))
+
+    # Saturating UP (3 -> 7 -> 7) and DOWN (7 -> 0 -> 0), plus both-high reset to 3.
+    sel = GRAIN_SEL_DEFAULT
+    for expected in (4, 5, 6, 7, 7):
+        sel = update_grain_sel(sel, grain_up_rising=True)
+        assert sel == expected
+    for expected in (6, 5, 4, 3, 2, 1, 0, 0):
+        sel = update_grain_sel(sel, grain_down_rising=True)
+        assert sel == expected
+    for start in range(8):
+        assert update_grain_sel(start, grain_both_high=True) == GRAIN_SEL_DEFAULT
+        assert (
+            update_grain_sel(start, grain_up_rising=True, grain_down_rising=True)
+            == GRAIN_SEL_DEFAULT
+        )
+
+    # Full loop wrap and contiguous slice step for all 8 grain lengths.
+    for sel_i, length in enumerate(GRAIN_LENS):
+        base, off, sel = 512, 0, sel_i
+        for i in range(length + 3):
+            assert base == 512 and off == i % length and sel == sel_i
+            base, off, sel = advance_grain(
+                base, off, sel, sample_tick=True, step_rising=False, step_mode=True, t_rst=False
+            )
+        base, off, sel = advance_grain(
+            base, off, sel, sample_tick=False, step_rising=True, step_mode=True, t_rst=False
+        )
+        assert (base, off, sel) == (512 + length, 0, sel_i)
+
+    # Shrinking grain size below current grain_off wraps grain_off immediately to 0.
+    assert advance_grain(
+        1024,
+        200,
+        3,
+        sample_tick=False,
+        step_rising=False,
+        step_mode=True,
+        t_rst=False,
+        grain_down_rising=True,
+    ) == (1024, 0, 2)
+
+    # t_rst clears (grain_base, grain_off) to (0, 0) while preserving grain_sel.
+    assert advance_grain(
+        4096,
+        50,
+        6,
+        sample_tick=True,
+        step_rising=True,
+        step_mode=True,
+        t_rst=True,
+    ) == (0, 0, 6)

@@ -59,6 +59,8 @@ module test_cosim_tb (
         .step_in    (bpm_in),
         .step_mode  (1'b0),
         .t_reset    (1'b0),
+        .grain_up   (1'b0),
+        .grain_down (1'b0),
         .side       (2'b00),
         .adc_mode   ({adc_mode_1, adc_mode_0}),
         .ua         (ua),

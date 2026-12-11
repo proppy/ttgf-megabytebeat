@@ -17,6 +17,7 @@ REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("gen/ishikai/clk_div.v", "clk_div.v"),
     ("dac/dac.x", "dac.x"),
     ("stuff/input_sync.v", "input_sync.v"),
+    ("ishikai/ishikai_megabytebeat.x", "ishikai_megabytebeat.x"),
     ("bytebeat/megabytebeat.x", "megabytebeat.x"),
     ("gen/ishikai/megabytebeat.ir", "megabytebeat.ir"),
     ("gen/ishikai/megabytebeat.opt.ir", "megabytebeat.opt.ir"),
@@ -223,6 +224,31 @@ def validate_bundle(bundle_dir: Path) -> dict:
     ]
     if broken_refs:
         raise RuntimeError(f"Staged config.yaml has broken dir:: refs: {', '.join(broken_refs)}")
+
+    vh_text = (final_dir / "vh" / "megabytebeat_macro.vh").read_text(encoding="utf-8")
+    missing_ports = [
+        port
+        for port in (
+            "clk",
+            "rst_n",
+            "ena",
+            "step_in",
+            "step_mode",
+            "t_reset",
+            "grain_up",
+            "grain_down",
+            "side",
+            "adc_mode",
+            "ua",
+            "vdd_bb_hi_s",
+            "vss_lo_s",
+        )
+        if not re.search(rf"\b{port}\b", vh_text)
+    ]
+    if missing_ports:
+        raise RuntimeError(
+            f"Staged megabytebeat_macro.vh missing expected ports: {', '.join(missing_ports)}"
+        )
 
     metrics = json.loads((final_dir / "metrics.json").read_text(encoding="utf-8"))
     failures = []

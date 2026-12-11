@@ -10,7 +10,7 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
-from bytebeat.formulas import eval_tracks_24
+from bytebeat.formulas import GRAIN_SEL_DEFAULT, advance_grain, eval_tracks_24
 from stuff.analog_model import R2RAdcModel, R2RDacModel
 from stuff.runner import (
     INIT_PARAMS,
@@ -78,6 +78,8 @@ class TopDutAdapter:
             self.dut.step_in.value = 0
             self.dut.step_mode.value = 0
             self.dut.t_reset.value = 0
+            self.dut.grain_up.value = 0
+            self.dut.grain_down.value = 0
             self.dut.side.value = side & 0x3
             self.dut.adc_mode.value = adc_mode & 0x3
             self.dut.ua_in_8b.value = 0
@@ -151,6 +153,9 @@ class TransportHarness:
         self.dac = self.adapter.dac
         self.tick = 0
         self.t = 0
+        self.grain_base = 0
+        self.grain_off = 0
+        self.grain_sel = GRAIN_SEL_DEFAULT
         self._active_params = INIT_PARAMS
         self._in_flight_params = INIT_PARAMS
         self._sweep_params = INIT_PARAMS
@@ -162,6 +167,12 @@ class TransportHarness:
         self._mode_ff1 = False
         self._trst_ff0 = False
         self._trst_ff1 = False
+        self._grain_up_ff0 = False
+        self._grain_up_ff1 = False
+        self._grain_up_prev = False
+        self._grain_down_ff0 = False
+        self._grain_down_ff1 = False
+        self._grain_down_prev = False
         self._side_ff0 = 0
         self._side_ff1 = 0
         self.seen_grains: set[int] = set()
@@ -169,6 +180,9 @@ class TransportHarness:
     def reset_golden_state(self) -> None:
         self.tick = 0
         self.t = 0
+        self.grain_base = 0
+        self.grain_off = 0
+        self.grain_sel = GRAIN_SEL_DEFAULT
         self._active_params = INIT_PARAMS
         self._in_flight_params = INIT_PARAMS
         self._sweep_params = INIT_PARAMS
@@ -176,6 +190,8 @@ class TransportHarness:
         self._step_ff0 = self._step_ff1 = self._step_prev = False
         self._mode_ff0 = self._mode_ff1 = False
         self._trst_ff0 = self._trst_ff1 = False
+        self._grain_up_ff0 = self._grain_up_ff1 = self._grain_up_prev = False
+        self._grain_down_ff0 = self._grain_down_ff1 = self._grain_down_prev = False
         self._side_ff0 = self._side_ff1 = 0
         self.seen_grains.clear()
 
@@ -223,6 +239,8 @@ class TransportHarness:
         short_rst: bool = False,
         hold_rst: bool = False,
         t_reset: bool = False,
+        grain_up: bool = False,
+        grain_down: bool = False,
         side: int = 0,
     ) -> None:
         """Advance `count` 32.000 kHz core ticks checking DACs (+ `uo_out` / RTL `pcm_bus`) bit-exact."""
@@ -240,6 +258,8 @@ class TransportHarness:
                 self.dut.step_in.value = 1 if step_val else 0
                 self.dut.step_mode.value = 1 if step_mode else 0
                 self.dut.t_reset.value = 1 if trst_val else 0
+                self.dut.grain_up.value = 1 if grain_up else 0
+                self.dut.grain_down.value = 1 if grain_down else 0
                 self.dut.side.value = side & 0x3
 
             await Timer(sample_ns, unit="ns")
@@ -286,7 +306,24 @@ class TransportHarness:
             if sample_tick:
                 self._held_pcm = eval_tracks_24(self.t, *self._active_params)
 
-            if t_rst_now:
+            if self.variant.name == "ishikai":
+                grain_up_rising = self._grain_up_ff1 and not self._grain_up_prev
+                grain_down_rising = self._grain_down_ff1 and not self._grain_down_prev
+                grain_both_high = self._grain_up_ff1 and self._grain_down_ff1
+                self.grain_base, self.grain_off, self.grain_sel = advance_grain(
+                    self.grain_base,
+                    self.grain_off,
+                    self.grain_sel,
+                    sample_tick=sample_tick,
+                    step_rising=step_rising,
+                    step_mode=step_mode_now,
+                    t_rst=t_rst_now,
+                    grain_up_rising=grain_up_rising,
+                    grain_down_rising=grain_down_rising,
+                    grain_both_high=grain_both_high,
+                )
+                self.t = (self.grain_base + self.grain_off) & 0xFFFFFFFF
+            elif t_rst_now:
                 self.t = 0
             elif step_mode_now:
                 grain = ((self.t >> 8) + (1 if step_rising else 0)) & 0xFFFFFF
@@ -302,6 +339,12 @@ class TransportHarness:
             self._mode_ff0 = step_mode
             self._trst_ff1 = self._trst_ff0
             self._trst_ff0 = trst_val
+            self._grain_up_prev = self._grain_up_ff1
+            self._grain_up_ff1 = self._grain_up_ff0
+            self._grain_up_ff0 = grain_up
+            self._grain_down_prev = self._grain_down_ff1
+            self._grain_down_ff1 = self._grain_down_ff0
+            self._grain_down_ff0 = grain_down
             self._side_ff1 = self._side_ff0
             self._side_ff0 = side & 0x3
             self.tick += 1

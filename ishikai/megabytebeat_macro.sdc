@@ -4,7 +4,8 @@
 # Timing constraints for ISHI-KAI 5.0 V VDD_BB `megabytebeat_macro`
 # (8.000 MHz external clk, /25 clock-gated via u_icg_adc to 320.000 kHz gclk_adc -> 1.250 kHz
 #  8-bit ADC refresh; /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz 4-bit ADC refresh,
-#  /4 = 8000.000 Hz exact DAC audio, 4x 4-bit + 4x 8-bit ADC + 8x simultaneous DAC + side[1:0] + adc_mode[1:0]).
+#  /4 = 8000.000 Hz exact DAC audio, 4x 4-bit + 4x 8-bit ADC + 8x simultaneous DAC + side[1:0] +
+#  adc_mode[1:0] + grain_up/grain_down).
 # Excludes passive analog inout ports `ua[15:0]` from digital delay/load/driving-cell checks.
 # Keeps u_clk_div, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on
 # u_icg/Q (`gclk`, -edges {27 28 527} -> 31.25 us, half-phase staggered) and u_icg_adc/Q (`gclk_adc`, -edges {1 2 51} -> 3.125 us).
@@ -24,7 +25,7 @@ if { [info exists ::env(MAX_CAPACITANCE_CONSTRAINT)] } {
 }
 
 set clocks [get_clocks clk]
-set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset side[*] adc_mode[*]}]
+set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset grain_up grain_down side[*] adc_mode[*]}]
 set dig_outputs [get_ports {vdd_bb_hi_s vss_lo_s}]
 set ana_ports [get_ports {ua[*]}]
 

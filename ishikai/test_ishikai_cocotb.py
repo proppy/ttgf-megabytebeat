@@ -158,6 +158,8 @@ async def cocotb_ena_flush_clears_syncs(dut):
         dut.ena.value = 0
         dut.step_in.value = 0
         dut.step_mode.value = 0
+        dut.grain_up.value = 0
+        dut.grain_down.value = 0
         dut.side.value = 0
         for _ in range(4):
             await RisingEdge(dut.clk)
@@ -203,6 +205,111 @@ async def cocotb_step_in_dmm_staircase(dut):
         await h.run_ticks(8, step_mode=True, step_in=True, side=3)
         assert (h.t >> 8) == 2
         assert h.dac.codes() == [2] * 8
+
+
+@cocotb.test()
+async def cocotb_grain_size_all_lengths_and_loop(dut):
+    """Verify saturating `grain_down`/`grain_up` across all 8 lengths, 64-sample loop wrap & contiguous steps."""
+    async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
+        # Enter step_mode and pulse grain_down 4x (3 -> 2 -> 1 -> 0 -> saturates at 0 -> len=64).
+        await h.run_ticks(4, step_mode=True)
+        for _ in range(4):
+            await h.run_ticks(2, step_mode=True, grain_down=True)
+            await h.run_ticks(2, step_mode=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 0
+
+        # Loop a full 64-sample grain + wrap around to offset 0 (260 core ticks = 65 samples).
+        await h.run_ticks(260, step_mode=True)
+        assert h.grain_base == 0
+
+        # Step through all 8 grain sizes (0..7: 64, 96, 192, 256, 384, 768, 1280, 1792),
+        # issuing one contiguous `step_in` pulse at each size and verifying bit-exact DACs/PCM.
+        expected_base = 0
+        for sel_i, expected_len in enumerate((64, 96, 192, 256, 384, 768, 1280, 1792)):
+            assert h.grain_sel == sel_i
+            await h.run_ticks(2, step_mode=True, step_in=True)
+            await h.run_ticks(6, step_mode=True)
+            expected_base += expected_len
+            assert h.grain_base == expected_base
+            if sel_i < 7:
+                await h.run_ticks(2, step_mode=True, grain_up=True)
+                await h.run_ticks(2, step_mode=True)
+
+        # Extra grain_up pulses saturate cleanly at 7 (1792).
+        await h.run_ticks(4, step_mode=True, grain_up=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 7
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(6, step_mode=True)
+        assert h.grain_base == expected_base + 1792
+
+
+@cocotb.test()
+async def cocotb_grain_size_both_reset_shrink_and_flush(dut):
+    """Verify both-HIGH reset to 3, shrink wrap when `grain_off >= new_len`, `t_reset`, and `ena` flush."""
+    async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
+        # Advance 70 samples in default 256-sample grain (`grain_off == 70`).
+        await h.run_ticks(4, step_mode=True)
+        await h.run_ticks(280, step_mode=True)
+        assert h.grain_sel == 3 and h.grain_off >= 64
+
+        # Shrink 3x down to grain_sel=0 (len=64 <= grain_off): must immediately wrap grain_off to 0.
+        for _ in range(3):
+            await h.run_ticks(2, step_mode=True, grain_down=True)
+            await h.run_ticks(2, step_mode=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 0 and h.grain_off < 64
+
+        # t_reset clears (grain_base, grain_off) to (0, 0) while preserving grain_sel == 0.
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_base == 64
+        await h.run_ticks(4, step_mode=True, t_reset=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_base == 0 and h.grain_sel == 0
+
+        # Pressing BOTH grain_up && grain_down simultaneously snaps immediately to 3 (256).
+        await h.run_ticks(4, step_mode=True, grain_up=True, grain_down=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 3
+
+        # Staggered chord: hold grain_up (3 -> 4), then press grain_down while holding grain_up -> snaps to 3;
+        # release grain_up first while holding grain_down -> stays at 3 (no spurious decrement).
+        await h.run_ticks(4, step_mode=True, grain_up=True)
+        await h.run_ticks(4, step_mode=True, grain_up=True, grain_down=True)
+        await h.run_ticks(4, step_mode=True, grain_down=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 3
+
+        # Verify step_in now steps by +256 (default).
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(6, step_mode=True)
+        assert h.grain_base == 256
+
+        # Change grain_sel to 5, then drop ena -> re-enable resets grain_sel cleanly back to 3.
+        for _ in range(2):
+            await h.run_ticks(2, step_mode=True, grain_up=True)
+            await h.run_ticks(2, step_mode=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 5
+
+        await h.adapter.set_ena(0)
+        dut.step_mode.value = 0
+        dut.step_in.value = 0
+        dut.grain_up.value = 0
+        dut.grain_down.value = 0
+        for _ in range(4):
+            await RisingEdge(dut.clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes() == [0] * 8
+
+        await h.adapter.set_ena(1)
+        h.reset_golden_state()
+        await h.run_ticks(4, step_mode=True)
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(6, step_mode=True)
+        assert h.grain_sel == 3 and h.grain_base == 256
 
 
 async def _wait_gclk_and_check_dacs(
@@ -383,6 +490,16 @@ def test_ishikai_sides_and_dmm() -> None:
         "ishikai",
         test_module="ishikai.test_ishikai_cocotb",
         test_filter="cocotb_(sides_and_live_lut_sweep|step_in_dmm_staircase)",
+        min_tests=2,
+    )
+
+
+def test_ishikai_grain_size() -> None:
+    """Verify ISHI-KAI `grain_up`/`grain_down` 8-step table, loop wrap, both-HIGH reset & flush."""
+    run_cocotb_test(
+        "ishikai",
+        test_module="ishikai.test_ishikai_cocotb",
+        test_filter="cocotb_grain_size_",
         min_tests=2,
     )
 
