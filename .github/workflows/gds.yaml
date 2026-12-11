@@ -87,7 +87,7 @@ jobs:
             --junitxml=gen/results_tt_rtl.xml \
             -v
 
-      - name: Build & verify passive ADC/DAC macros & harden 2x2 analog tile
+      - name: Build & verify passive ADC/DAC macros & generate TT config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
@@ -99,6 +99,21 @@ jobs:
             --verilog gen/ttgf/megabytebeat.sv \
             --def-template gen/tt_analog_2x2.def \
             --out gen/tt_config.json
+
+      - name: Run TT pre-PnR 3.3 V closed-loop ngspice d_cosim (w/o SPEF, Magic PEX)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          TT_CORE_RTL: gen/ttgf/megabytebeat.sv
+          SPEF_FILE: "0"
+        run: |
+          uv run pytest ttgf/test_ttgf_ngspice.py \
+            --junitxml=gen/results_tt_ngspice_prepnr.xml \
+            -v
+
+      - name: Harden 2x2 analog tile (LibreLane) & verify post-PnR SPEF/metrics
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
           uv run librelane \
             -m "$PDK_ROOT" \
             -m "$PWD" \
@@ -121,11 +136,12 @@ jobs:
               print(f"{p}: 0 across {len(vals)} entries")
           '
 
-      - name: Upload passive ADC/DAC SPICE, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS co-sim & SDF sim
+      - name: Upload passive ADC/DAC SPICE, XLS RTL, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS, SDF & d_cosim
         uses: actions/upload-artifact@v7
         with:
           name: dac-spice
           path: |
+            gen/ttgf/megabytebeat.sv
             gen/dac/r2r_ladder_8bit.spice
             gen/dac/r2r_ladder_8bit.pex.spice
             gen/adc/r2r_ladder_4bit_sum.spice
@@ -223,7 +239,9 @@ jobs:
             -k "reset or mixed_signal" \
             --junitxml=gen/results_gl_sdf_min.xml \
             -v
-          GATES=yes SIM=verilator uv run pytest ttgf/ \
+          GATES=yes SIM=verilator uv run pytest \
+            ttgf/test_ttgf_cocotb.py \
+            ttgf/test_ttgf_cocotb_extams.py \
             --junitxml=gen/results.xml \
             -v
 
@@ -243,6 +261,60 @@ jobs:
         uses: test-summary/action@v2.6
         with:
           paths: gen/results*.xml
+
+  cosim_test:
+    needs: gds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download passive ADC/DAC SPICE, XLS RTL & post-PnR SPEF
+        uses: actions/download-artifact@v7
+        with:
+          name: dac-spice
+          path: gen
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install ngspice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ngspice
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run TT post-PnR 3.3 V closed-loop ngspice d_cosim (post-PnR SPEF + Magic PEX)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          TT_CORE_RTL: gen/ttgf/megabytebeat.sv
+          SPEF_FILE: gen/final/spef
+        run: |
+          uv run pytest ttgf/test_ttgf_ngspice.py \
+            --junitxml=gen/results_tt_ngspice.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "gen/results*.xml"
 
   viewer:
     needs: gds

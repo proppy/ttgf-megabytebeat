@@ -386,6 +386,25 @@ def test_cosim_spef_fail_closed_and_default_out_nets(
         _cosim._prepare_cosim_dir(tmp_path / "w_bad", div10=False)
 
 
+def test_cosim_clk_div_rtl_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `_resolve_clk_div_rtl` resolves real XLS `clk_div.v` and fails closed when missing."""
+    from ishikai import test_ishikai_ngspice as _cosim
+
+    monkeypatch.delenv("COSIM_CLK_DIV_RTL", raising=False)
+    monkeypatch.delenv("ISHIKAI_CLK_DIV_RTL", raising=False)
+    with pytest.raises(FileNotFoundError, match="clk_div"):
+        _cosim._resolve_clk_div_rtl(tmp_path / "empty_gen")
+
+    clk_v = tmp_path / "gen/ishikai/clk_div.v"
+    clk_v.parent.mkdir(parents=True)
+    clk_v.write_text("module clk_div; endmodule\n", encoding="utf-8")
+    assert _cosim._resolve_clk_div_rtl(tmp_path / "gen") == clk_v
+
+    monkeypatch.setenv("COSIM_CLK_DIV_RTL", str(tmp_path / "missing_clk_div.v"))
+    with pytest.raises(FileNotFoundError, match="COSIM_CLK_DIV_RTL"):
+        _cosim._resolve_clk_div_rtl(tmp_path / "gen")
+
+
 def test_normalize_magic_pex_multiline_subckt_header(tmp_path: Path) -> None:
     """Verify Magic PEX `+`-wrapped `.subckt` headers normalize cleanly to 12 canonical pins."""
     raw_pex = "\n".join(
