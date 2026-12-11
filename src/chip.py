@@ -257,9 +257,18 @@ def _plan_dac_driver_placements(
         if core_x1 - cursor >= CLKBUF20_W - 1e-6:
             bays.append((ry, round(cursor, 2), round(core_x1, 2), is_fs))
 
+    # Alternate top-down and bottom-up pins so mid-ladder bits (4..1) cannot steal the closest
+    # below-ladder bays from `u_term` / `gen_drv[0]` and push `u_term` horizontally past 60 Ohm.
     pin_specs = [
-        *[(f"gen_drv[{b}].u_buf", 4.76 + 2.80 * b) for b in range(7, -1, -1)],
+        ("gen_drv[7].u_buf", 4.76 + 2.80 * 7),
         ("u_term", 1.96),
+        ("gen_drv[6].u_buf", 4.76 + 2.80 * 6),
+        ("gen_drv[0].u_buf", 4.76 + 2.80 * 0),
+        ("gen_drv[5].u_buf", 4.76 + 2.80 * 5),
+        ("gen_drv[1].u_buf", 4.76 + 2.80 * 1),
+        ("gen_drv[4].u_buf", 4.76 + 2.80 * 4),
+        ("gen_drv[2].u_buf", 4.76 + 2.80 * 2),
+        ("gen_drv[3].u_buf", 4.76 + 2.80 * 3),
     ]
     prefixes = [p.removesuffix(".u_r2r") for p in dac_paths]
 

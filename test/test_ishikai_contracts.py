@@ -293,6 +293,32 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
                 f"Overlapping macros: {n1} vs {n2}"
             )
 
+    # Guard against greedy bay starvation pushing `u_term` / drivers past the 60 Ohm SPEF budget.
+    for cell in ("r2r_ladder_8bit", "r2r_ladder_8bit_sum"):
+        for path, info in macros_by_cell[cell].items():
+            mx, my = info["location"]
+            ori = info["orientation"]
+            pin_x = (
+                chip.ADC8_MACRO_W - chip.ADC8_IN_PIN_X
+                if ori == "FN"
+                else (chip.ADC8_IN_PIN_X if cell == "r2r_ladder_8bit_sum" else chip.DAC_IN_PIN_X)
+            )
+            px = mx + pin_x
+            pref = path.removesuffix(".u_r2r")
+            for suf, yoff in [("u_term", 1.96)] + [
+                (f"gen_drv[{b}].u_buf", 4.76 + 2.80 * b) for b in range(8)
+            ]:
+                di = drv_placements[f"{pref}.{suf}"]
+                x, y = di["location"]
+                flip_x = di["orientation"] in ("S", "FN")
+                zx0 = x + (chip.CLKBUF20_W - 33.13) if flip_x else x + 12.74
+                zx1 = x + (chip.CLKBUF20_W - 12.74) if flip_x else x + 33.13
+                dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
+                dy = abs((y + 1.96) - (my + yoff))
+                dist = dx + dy
+                limit = 25.0 if suf == "u_term" else 42.0
+                assert dist < limit, f"{pref}.{suf} Z-pin dist {dist:.1f} um >= {limit} um"
+
 
 # ---------------------------------------------------------------------------
 # 3. Co-sim SPEF/PEX Fail-Closed & Analog Model Disambiguation
