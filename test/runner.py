@@ -343,16 +343,16 @@ def resolve_variant_sources(
             )
 
         tb_v = TEST_DIR / ("tb.v" if variant.name == "tt" else "tb_ishikai_macro.v")
-        sources.extend(
-            [
-                primitives_v,
-                stdcells_v,
-                SRC_DIR / "r2r_ladder_4bit_sum.v",
-                SRC_DIR / "r2r_ladder_8bit.v",
-                gl_netlist,
-                tb_v,
-            ]
-        )
+        gl_sources = [
+            primitives_v,
+            stdcells_v,
+            SRC_DIR / "r2r_ladder_4bit_sum.v",
+            SRC_DIR / "r2r_ladder_8bit.v",
+        ]
+        if variant.name == "ishikai":
+            gl_sources.append(SRC_DIR / "r2r_ladder_8bit_sum.v")
+        gl_sources.extend([gl_netlist, tb_v])
+        sources.extend(gl_sources)
         return sources, (gl_netlist.resolve(),)
 
     common = [
@@ -378,17 +378,23 @@ def resolve_variant_sources(
         clk_div_v = _resolve_file(
             "ISHIKAI_CLK_DIV_RTL", SRC_DIR / "clk_div.v", "generate XLS clk_div RTL first"
         )
+        adc8_v = _resolve_file(
+            "ISHIKAI_ADC8_RTL", SRC_DIR / "adc_ramp_8b.v", "generate XLS adc_ramp_8b RTL first"
+        )
         sources.extend(
             [
                 TEST_DIR / "tb_ishikai_macro.v",
                 ISHIKAI_DIR / "megabytebeat_macro.sv",
                 SRC_DIR / "input_sync.v",
                 clk_div_v,
+                adc8_v,
                 core_rtl,
+                SRC_DIR / "sc_adc_ramp_1ch_8b.v",
+                SRC_DIR / "r2r_ladder_8bit_sum.v",
                 *common,
             ]
         )
-        return sources, (core_rtl.resolve(), clk_div_v.resolve())
+        return sources, (core_rtl.resolve(), clk_div_v.resolve(), adc8_v.resolve())
 
     raise ValueError(f"Unknown variant: {variant.name}")
 

@@ -279,3 +279,164 @@ def test_simulate_mc_rejects_non_positive_trials():
         dac.simulate_dac_mc(Path("unused.spice"), trials=0)
     with pytest.raises(ValueError, match="trials >= 1"):
         adc.simulate_adc_mc(Path("unused.spice"), trials=-1)
+    with pytest.raises(ValueError, match="trials >= 1"):
+        adc.simulate_adc_mc(Path("unused.spice"), trials=0, bits=8)
+
+
+def test_adc8_mc_defaults_and_resistor_mismatch_26_fingers(tmp_path: Path):
+    """Verify 8-bit ADC MC defaults stay backwards-compatible and perturb all 26 ladder fingers."""
+    sig = inspect.signature(adc.simulate_adc_mc)
+    assert sig.parameters["bits"].default == 4
+    assert sig.parameters["include_global"].default is False
+
+    s, cell, pins = adc.build_adc(bits=8, name="r2r_ladder_8bit_sum_mc")
+    spice_path = tmp_path / "r2r_ladder_8bit_sum_mc.spice"
+    spice_path.write_text(analog.export_spice(s.netlist(), cell.name, pins=pins), encoding="utf-8")
+    ng_text = analog.spice_to_ngspice(spice_path)
+    perturbed, count = analog.inject_resistor_mismatch(ng_text, random.Random(101))
+    assert count == 26
+    assert perturbed != ng_text
+
+
+def test_adc8_fet_mismatch_3stage_comparator_and_drivers():
+    """Verify FET mismatch targets all 6 8-bit ADC stdcells (including buf_2 & clkinv_4)."""
+    sc_snippet = "\n".join(
+        [
+            f".subckt {gf180.TIEL_CELL} ZN VDD VNW VPW VSS",
+            "X0 ZN n0 VSS VPW nfet_05v0 w=0.47u l=0.6u",
+            "X1 n0 VDD VDD VNW pfet_05v0 w=0.82u l=0.5u",
+            ".ends",
+            f".subckt {adc.CLKINV_4_CELL} I ZN VDD VNW VPW VSS",
+            *[f"X_n{i} ZN I VSS VPW nfet_05v0 w=0.82u l=0.6u" for i in range(4)],
+            *[f"X_p{i} ZN I VDD VNW pfet_05v0 w=1.22u l=0.5u" for i in range(4)],
+            ".ends",
+            f".subckt {gf180.CLKBUF_20_CELL} I Z VDD VNW VPW VSS",
+            "X0 Z I VSS VPW nfet_05v0 w=0.82u l=0.6u par=4",
+            "X1 Z I VDD VNW pfet_05v0 w=1.22u l=0.5u par=4",
+            ".ends",
+            f".subckt {gf180.AOI21_1_CELL} A1 A2 B ZN VDD VNW VPW VSS",
+            "X0 ZN A1 n1 VPW nfet_05v0 w=0.82u l=0.6u",
+            "X1 ZN A2 VDD VNW pfet_05v0 w=1.22u l=0.5u",
+            ".ends",
+            f".subckt {gf180.INV_1_CELL} I ZN VDD VNW VPW VSS",
+            "X0 ZN I VSS VPW nfet_05v0 w=0.82u l=0.6u",
+            "X1 ZN I VDD VNW pfet_05v0 w=1.22u l=0.5u",
+            ".ends",
+            f".subckt {adc.BUF_2_CELL} I Z VDD VNW VPW VSS",
+            *[f"X_bn{i} Z I VSS VPW nfet_05v0 w=0.82u l=0.6u" for i in range(3)],
+            *[f"X_bp{i} Z I VDD VNW pfet_05v0 w=1.22u l=0.5u" for i in range(3)],
+            ".ends",
+            ".subckt unrelated_cell A Z VDD VNW VPW VSS",
+            "X_u0 Z A VSS VPW nfet_05v0 w=0.82u l=0.6u",
+            ".ends",
+        ]
+    )
+    perturbed, count = analog.inject_fet_mismatch(
+        sc_snippet, adc.ADC_8B_TARGET_CELLS, random.Random(202)
+    )
+    assert count == 2 + 8 + 2 + 2 + 2 + 6
+    assert "X_u0 Z A VSS VPW nfet_05v0" in perturbed
+    assert "M_bn0 " in perturbed and "M_bp2 " in perturbed
+    assert "M_n0 " in perturbed and "M_p3 " in perturbed
+
+    # When the GF180MCU PDK stdcell SPICE is installed, verify exact 82-FET count on real subcircuits.
+    _, _, sc_pdk = gf180.ngspice_pdk_files()
+    if sc_pdk.is_file():
+        subset = adc._extract_sc_subckts(
+            sc_pdk.read_text(encoding="utf-8"), adc.ADC_8B_TARGET_CELLS
+        )
+        _, real_count = analog.inject_fet_mismatch(
+            subset, adc.ADC_8B_TARGET_CELLS, random.Random(303)
+        )
+        assert real_count == 82
+
+
+def test_adc8_corner_result_active_codes_and_standby():
+    """Verify 8-bit AdcCornerResult checks 255 steps, active codes in [0, VDD], and standby I_off."""
+    # Realistic 8-bit curve: Vtrip[-0.15 .. +4.81 V], 247/255 active codes in [0, 5.0 V].
+    trips_ok = tuple(-0.15 + k * (4.96 / 254.0) for k in range(255))
+    lin_ok = analog.measure_linearity(list(trips_ok))
+    res_typ = adc.AdcCornerResult(
+        corner="typical",
+        rcorner="res_typical",
+        vdd=5.0,
+        temp=27.0,
+        trips=trips_ok,
+        linearity=lin_ok,
+        max_dnl_limit=0.75,
+        max_inl_limit=0.50,
+        bits=8,
+        vm_v=2.42,
+        i_off_na=1.55,
+    )
+    assert res_typ.expected_steps == 255
+    assert res_typ.active_codes == 247
+    assert res_typ.trips_in_range is True
+    assert res_typ.standby_ok is True
+    assert res_typ.ok is True
+
+    # ss 4.5 V 125 C at 2.005 nA passes (< 10.0 nA PVT gate), while typ 5.0 V 27 C > 2.0 nA fails.
+    res_ss = adc.AdcCornerResult(
+        corner="ss",
+        rcorner="res_ss",
+        vdd=4.5,
+        temp=125.0,
+        trips=tuple(-0.10 + k * (4.45 / 254.0) for k in range(255)),
+        linearity=lin_ok,
+        max_dnl_limit=0.75,
+        max_inl_limit=0.50,
+        bits=8,
+        i_off_na=2.005,
+    )
+    assert res_ss.standby_ok is True
+    assert res_ss.ok is True
+
+    res_typ_leaky = adc.AdcCornerResult(
+        corner="typical",
+        rcorner="res_typical",
+        vdd=5.0,
+        temp=27.0,
+        trips=trips_ok,
+        linearity=lin_ok,
+        max_dnl_limit=0.75,
+        max_inl_limit=0.50,
+        bits=8,
+        i_off_na=2.50,
+    )
+    assert res_typ_leaky.standby_ok is False
+    assert res_typ_leaky.ok is False
+
+    # Collapsed curve with too few active codes (< 240 on typical) fails trips_in_range.
+    trips_collapsed = tuple(-2.0 + k * (4.0 / 254.0) for k in range(255))
+    res_collapsed = adc.AdcCornerResult(
+        corner="typical",
+        rcorner="res_typical",
+        vdd=5.0,
+        temp=27.0,
+        trips=trips_collapsed,
+        linearity=analog.measure_linearity(list(trips_collapsed)),
+        max_dnl_limit=0.75,
+        max_inl_limit=0.50,
+        bits=8,
+        i_off_na=1.55,
+    )
+    assert res_collapsed.active_codes < 240
+    assert res_collapsed.trips_in_range is False
+    assert res_collapsed.ok is False
+
+
+def test_simulate_adc_corners_validates_bits_and_empty_corners():
+    """Verify simulate_adc_corners rejects unsupported bits and handles empty corner tuples."""
+    with pytest.raises(ValueError, match="Unsupported ADC resolution"):
+        adc.simulate_adc_corners(Path("unused.spice"), bits=6)
+    with pytest.raises(ValueError, match="Unsupported ADC resolution"):
+        adc.simulate_adc_corners(Path("unused.spice"), corners=(), bits=6)
+    assert adc.simulate_adc_corners(Path("unused.spice"), corners=(), bits=4) == []
+    assert adc.simulate_adc_corners(Path("unused.spice"), corners=(), bits=8) == []
+    assert adc.simulate_adc_8b_transient(Path("unused.spice"), corners=()) == []
+
+
+def test_verify_rejects_unsupported_bits_before_tool_checks():
+    """Verify adc.verify rejects unsupported resolutions before invoking native tool checks."""
+    with pytest.raises(ValueError, match="Unsupported ADC resolution"):
+        adc.verify(bits=6)

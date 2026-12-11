@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Timing constraints for ISHI-KAI 5.0 V VDD_BB `megabytebeat_macro`
-# (8.000 MHz external clk, /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz ADC refresh,
-#  /4 = 8000.000 Hz exact DAC audio, 4x ADC + 8x simultaneous DAC + 2-bit side selector).
-# Excludes passive analog inout ports `ua[11:0]` from digital delay/load/driving-cell checks.
-# Keeps u_clk_div, ena_q, and u_icg/E strictly at 1-cycle (125 ns) while constraining u_megabytebeat
-# registers on u_icg/Q as an exact generated clock `gclk` (-edges {1 2 501} -> 31.25 us).
+# (8.000 MHz external clk, /25 clock-gated via u_icg_adc to 320.000 kHz gclk_adc -> 1.250 kHz
+#  8-bit ADC refresh; /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz 4-bit ADC refresh,
+#  /4 = 8000.000 Hz exact DAC audio, 4x 4-bit + 4x 8-bit ADC + 8x simultaneous DAC + side[1:0] + adc_mode[1:0]).
+# Excludes passive analog inout ports `ua[15:0]` from digital delay/load/driving-cell checks.
+# Keeps u_clk_div, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on
+# u_icg/Q (`gclk`, -edges {27 28 527} -> 31.25 us, half-phase staggered) and u_icg_adc/Q (`gclk_adc`, -edges {1 2 51} -> 3.125 us).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
 
@@ -23,7 +24,7 @@ if { [info exists ::env(MAX_CAPACITANCE_CONSTRAINT)] } {
 }
 
 set clocks [get_clocks clk]
-set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset side[*]}]
+set dig_inputs [get_ports {ena rst_n step_in step_mode t_reset side[*] adc_mode[*]}]
 set dig_outputs [get_ports {vdd_bb_hi_s vss_lo_s}]
 set ana_ports [get_ports {ua[*]}]
 
@@ -47,17 +48,29 @@ set cap_load [expr $::env(OUTPUT_CAP_LOAD) / 1000.0]
 puts "\[INFO\] Setting digital output load to: $cap_load"
 set_load $cap_load $dig_outputs
 
-# Analog pins ua[11:0] (4x passive ramp ADC sum_in + 8x passive R-2R DAC out) are non-timed.
+# Analog pins ua[15:0] (4x 4-bit + 4x 8-bit passive ramp ADC sum_in + 8x passive R-2R DAC out) are non-timed.
 set_false_path -from $ana_ports
 set_false_path -to $ana_ports
 
-# u_megabytebeat is physically clocked by u_icg/Q (gclk = 1 clk pulse per 250 cycles = 32.000 kHz).
-# Modeling gclk as an exact generated clock (-edges {1 2 501}) applies the 31.25 us period by
-# netlist topology with zero wildcard matching, keeping u_clk_div, ena_q, and u_icg/E at 125 ns.
+# u_megabytebeat and input_sync are clocked by u_icg/Q (gclk = 1 clk pulse per 250 cycles = 32.000 kHz).
+# u_adc_ramp_8b is clocked by u_icg_adc/Q (gclk_adc = 1 clk pulse per 25 cycles = 320.000 kHz).
+# In `src/clk_div.x`, `tick_adc` fires at `sub_cnt == 24` and `tick_en` fires at `sub_cnt == 12`
+# (`main_cnt == 9`), permanently locking `gclk` 13 master cycles (1.625 us) after `gclk_adc` and
+# 12 master cycles (1.500 us) before the next `gclk_adc` (zero phase drift because 250 = 10 * 25).
+# Modeling both as exact half-phase staggered harmonic generated clocks (`-edges {1 2 51}` and
+# `-edges {27 28 527}`) gives >= 1.50 us setup AND hold margin in both directions across the two
+# unbalanced ICG clock trees while keeping u_clk_div, ena_q, and u_icg*/E at 125 ns.
+# (During reset/disable flush `(~rst_n) | (ena_q & ~ena)` both ICGs pulse together while `rst == 1`,
+# which overrides all data paths synchronously.)
 create_generated_clock -name gclk \
     -source [get_ports clk] \
-    -edges {1 2 501} \
+    -edges {27 28 527} \
     [get_pins u_icg/Q]
+
+create_generated_clock -name gclk_adc \
+    -source [get_ports clk] \
+    -edges {1 2 51} \
+    [get_pins u_icg_adc/Q]
 
 set all_clks [all_clocks]
 set_clock_uncertainty $::env(CLOCK_UNCERTAINTY_CONSTRAINT) $all_clks

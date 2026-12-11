@@ -3,26 +3,39 @@
 //
 // Thin Verilator d_cosim testbench wrapper around the actual ISHI-KAI macro
 // (`ishikai/megabytebeat_macro.sv`) for closed-loop Eurorack SPICE co-simulation
-// (`test/test_cosim.spice`). Feeds the 4 SPICE ADC comparators into `ua[3:0]`,
-// taps the real XLS ramp step and registered 5-track DAC codes out to SPICE,
-// and exposes passive ADC-latch debug probes for pytest assertions.
+// (`test/test_cosim.spice` and 8-bit ADC decks). Feeds the 4x 4-bit SPICE ADC
+// comparators into `ua[3:0]` and 4x 8-bit SPICE ADC comparators into `ua[15:12]`,
+// taps the real XLS ramp steps and 8-track DAC codes out to SPICE, and exposes
+// passive ADC-latch debug probes for pytest assertions.
 
 `default_nettype none
 
 module test_cosim_tb (
     input  wire       clk,
     input  wire       rst_n,
+    input  wire       ena,
     input  wire       bpm_in,
+    input  wire       adc_mode_0,
+    input  wire       adc_mode_1,
     input  wire       cmp_0,
     input  wire       cmp_1,
     input  wire       cmp_2,
     input  wire       cmp_3,
+    input  wire       cmp8_0,
+    input  wire       cmp8_1,
+    input  wire       cmp8_2,
+    input  wire       cmp8_3,
     output wire [3:0] adc_step,
+    output wire [7:0] adc8_step,
     output wire [3:0] dbg_a,
     output wire [3:0] dbg_b,
     output wire [3:0] dbg_c,
     output wire [3:0] dbg_d,
     output wire       dbg_sample_tick,
+    output wire [7:0] dbg_p0,
+    output wire [7:0] dbg_p1,
+    output wire [7:0] dbg_p2,
+    output wire [7:0] dbg_p3,
     output wire [7:0] dac_d_0,
     output wire [7:0] dac_d_1,
     output wire [7:0] dac_d_2,
@@ -32,39 +45,43 @@ module test_cosim_tb (
     output wire [7:0] dac_d_6,
     output wire [7:0] dac_d_7
 );
-    // Instantiate the real 8-DAC ISHI-KAI macro (`ishikai/megabytebeat_macro.sv`), driving SPICE
-    // comparator outputs onto `ua[3:0]` (`r2r_ladder_4bit_sum` forwards `sum_in` under -DSIM)
-    // and feeding the Eurorack Schmitt-trigger pad (`bpm_in`) into `step_in` (free-run Side A).
-    wire [11:0] ua;
+    // Instantiate the real 4x 4b ADC + 4x 8b ADC + 8x 8b DAC ISHI-KAI macro
+    // (`ishikai/megabytebeat_macro.sv`), driving SPICE comparator outputs onto
+    // `ua[3:0]` and `ua[15:12]` (`r2r_ladder_{4,8}bit_sum` forwards `sum_in` under -DSIM).
+    wire [15:0] ua;
     wire        vdd_bb_hi_s, vss_lo_s;
-    assign ua[3:0] = {cmp_3, cmp_2, cmp_1, cmp_0};
+    assign ua[3:0]   = {cmp_3, cmp_2, cmp_1, cmp_0};
+    assign ua[15:12] = {cmp8_3, cmp8_2, cmp8_1, cmp8_0};
     megabytebeat_macro u_dut (
         .clk        (clk),
         .rst_n      (rst_n),
-        .ena        (1'b1),
+        .ena        (ena),
         .step_in    (bpm_in),
         .step_mode  (1'b0),
         .t_reset    (1'b0),
         .side       (2'b00),
+        .adc_mode   ({adc_mode_1, adc_mode_0}),
         .ua         (ua),
         .vdd_bb_hi_s(vdd_bb_hi_s),
         .vss_lo_s   (vss_lo_s)
     );
     wire _unused_macro = &{ua[11:4], vdd_bb_hi_s, vss_lo_s, 1'b0};
 
-    // Tap the real XLS ramp-ADC step (path auto-discovered by test_ishikai_ngspice.py via chip.py)
-    // and registered 8-track Side A DAC codes straight from `u_dut`.
-    assign adc_step = `COSIM_ADC0_INST.step;
-    assign dac_d_0  = u_dut.analog_en ? u_dut.pcm_bus[7:0]   : 8'h00;
-    assign dac_d_1  = u_dut.analog_en ? u_dut.pcm_bus[15:8]  : 8'h00;
-    assign dac_d_2  = u_dut.analog_en ? u_dut.pcm_bus[23:16] : 8'h00;
-    assign dac_d_3  = u_dut.analog_en ? u_dut.pcm_bus[31:24] : 8'h00;
-    assign dac_d_4  = u_dut.analog_en ? u_dut.pcm_bus[39:32] : 8'h00;
-    assign dac_d_5  = u_dut.analog_en ? u_dut.pcm_bus[47:40] : 8'h00;
-    assign dac_d_6  = u_dut.analog_en ? u_dut.pcm_bus[55:48] : 8'h00;
-    assign dac_d_7  = u_dut.analog_en ? u_dut.pcm_bus[63:56] : 8'h00;
+    // Tap the real XLS ramp-ADC steps and actual East DAC `.d` ports directly
+    // (instance paths auto-discovered by test_ishikai_ngspice.py via chip.py, independent of
+    // whether `adc_mode == 2'b11` loopback routes through `pcm_bus` or `dac_codes`).
+    assign adc_step  = `COSIM_ADC0_INST.step;
+    assign adc8_step = `COSIM_ADC8_0_INST.step;
+    assign dac_d_0   = `COSIM_DAC0_INST.d;
+    assign dac_d_1   = `COSIM_DAC1_INST.d;
+    assign dac_d_2   = `COSIM_DAC2_INST.d;
+    assign dac_d_3   = `COSIM_DAC3_INST.d;
+    assign dac_d_4   = `COSIM_DAC4_INST.d;
+    assign dac_d_5   = `COSIM_DAC5_INST.d;
+    assign dac_d_6   = `COSIM_DAC6_INST.d;
+    assign dac_d_7   = `COSIM_DAC7_INST.d;
 
-    // Passive debug monitor mirroring 1-tick pipelined `AdcState` (`cmp_q` + `primed`) on `u_dut.gclk`.
+    // Passive debug monitor mirroring 1-tick pipelined 4-bit `AdcState` on `u_dut.gclk`.
     reg [3:0]  adc_cmp_q   = 4'd0;
     reg        adc_primed  = 1'b0;
     reg [3:0]  adc_done    = 4'd0;
@@ -117,6 +134,72 @@ module test_cosim_tb (
     assign dbg_c           = held_params[11:8];
     assign dbg_d           = held_params[15:12];
     assign dbg_sample_tick = tick_r;
+
+    // Passive debug monitor mirroring 1-tick pipelined 8-bit `AdcRamp8b` on `u_dut.gclk_adc`.
+    // When `COSIM_ADC8_INST` is defined, tap `_en_r` directly for exact standby/re-clamp
+    // fidelity (eliminating `count == 255` ambiguity); otherwise fall back to the step heuristic.
+    reg [3:0]  adc8_cmp_q     = 4'd0;
+    reg        adc8_primed    = 1'b0;
+`ifndef COSIM_ADC8_INST
+    reg [7:0]  adc8_prev_step = 8'hFF;
+`endif
+    reg [3:0]  adc8_done      = 4'd0;
+    reg [7:0]  adc8_v0        = 8'd0;
+    reg [7:0]  adc8_v1        = 8'd0;
+    reg [7:0]  adc8_v2        = 8'd0;
+    reg [7:0]  adc8_v3        = 8'd0;
+    reg [31:0] held_params_8b = 32'd0;
+
+    wire [3:0] cmp8_vec     = {cmp8_3, cmp8_2, cmp8_1, cmp8_0};
+`ifdef COSIM_ADC8_INST
+    wire       adc8_clamped = !`COSIM_ADC8_INST._en_r;
+`else
+    wire       adc8_clamped = (adc8_step == 8'hFF) && (!adc8_primed || (adc8_prev_step != 8'hFE));
+`endif
+    wire [7:0] eval_step8   = adc8_step - 8'd1;
+    wire       is_zero8     = (eval_step8 == 8'd0);
+    wire       is_last8     = adc8_primed && (eval_step8 == 8'd255);
+    wire [3:0] d_prev8      = is_zero8 ? 4'd0 : adc8_done;
+    wire [3:0] trig8        = ~d_prev8 & (~adc8_cmp_q | {4{is_last8}});
+    wire [7:0] nv8_0        = trig8[0] ? eval_step8 : adc8_v0;
+    wire [7:0] nv8_1        = trig8[1] ? eval_step8 : adc8_v1;
+    wire [7:0] nv8_2        = trig8[2] ? eval_step8 : adc8_v2;
+    wire [7:0] nv8_3        = trig8[3] ? eval_step8 : adc8_v3;
+
+    always @(posedge u_dut.gclk_adc) begin
+        if (u_dut.rst || adc8_clamped) begin
+            adc8_cmp_q     <= 4'd0;
+            adc8_primed    <= 1'b0;
+`ifndef COSIM_ADC8_INST
+            adc8_prev_step <= 8'hFF;
+`endif
+            adc8_done      <= 4'd0;
+            adc8_v0        <= 8'd0;
+            adc8_v1        <= 8'd0;
+            adc8_v2        <= 8'd0;
+            adc8_v3        <= 8'd0;
+            held_params_8b <= 32'd0;
+        end else begin
+            adc8_cmp_q     <= cmp8_vec;
+            adc8_primed    <= 1'b1;
+`ifndef COSIM_ADC8_INST
+            adc8_prev_step <= adc8_step;
+`endif
+            if (adc8_primed) begin
+                adc8_done <= d_prev8 | trig8;
+                adc8_v0   <= nv8_0;
+                adc8_v1   <= nv8_1;
+                adc8_v2   <= nv8_2;
+                adc8_v3   <= nv8_3;
+                if (is_last8) held_params_8b <= {nv8_3, nv8_2, nv8_1, nv8_0};
+            end
+        end
+    end
+
+    assign dbg_p0 = held_params_8b[7:0];
+    assign dbg_p1 = held_params_8b[15:8];
+    assign dbg_p2 = held_params_8b[23:16];
+    assign dbg_p3 = held_params_8b[31:24];
 endmodule
 
 `default_nettype wire

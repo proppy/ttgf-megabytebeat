@@ -348,3 +348,51 @@ def eval_tracks_24(t: int, a: int, b: int, c: int, d: int) -> list[int]:
         dmm_ramp(t, a),
         dmm_staircase(t),
     ]
+
+
+def eval_tracks_24_adc8b(
+    t: int,
+    adc_mode: int,
+    params_4b: tuple[int, int, int, int],
+    params_8b: tuple[int, int, int, int],
+) -> list[int]:
+    """Exact 24-track bytebeat/loopback reference matching `MegaBytebeat::samples_8b`."""
+    a, b, c, d = (x & 0xF for x in params_4b)
+    p0, p1, p2, p3 = (x & 0xFF for x in params_8b)
+
+    if adc_mode == 0b00:
+        return eval_tracks_24(t, a, b, c, d)
+    if adc_mode == 0b01:
+        a8, b8, c8, d8 = p0 >> 4, p1 >> 4, p2 >> 4, p3 >> 4
+        tracks = eval_tracks_24(t, a8, b8, c8, d8)
+        tracks[0] = the42melody(t, p0, c8)
+        tracks[1] = fractaltrees(t, p0, p2 + 2)
+        tracks[3] = atunetoshare(t, a8, b8, p2)
+        ta, tb, tc = (t >> a8) & 0xFF, (t >> b8) & 0xFF, (t >> c8) & 0xFF
+        t0 = t & 0xFF
+        tracks[5] = (t0 * ((ta | tb) & (p3 & tc))) & 0xFF
+        tracks[6] = (((t0 * (ta | tb)) & p3 & ta) ^ ((t0 & tc) | ((t >> 6) & 0xFF))) & 0xFF
+        pat32 = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)
+        note = (pat32 >> ((t >> 9) & 30)) & 15
+        tracks[8] = ((t0 * note) | ((t >> 8) & 0xFF)) & 0xFF
+        tracks[17] = (t0 * ((ta & tb) & (p3 & tc))) & 0xFF
+        tracks[21] = (t0 * ((ta | tb) & p3 & tc)) & 0xFF
+        return tracks
+    if adc_mode == 0b10:
+        lb = [a << 4, b << 4, c << 4, d << 4]
+        return lb + lb + [0] * 16
+    if adc_mode == 0b11:
+        lb = [p0, p1, p2, p3]
+        return lb + lb + [0] * 16
+    raise ValueError(f"Invalid adc_mode: {adc_mode}")
+
+
+def select_side_dacs(pcm_24: list[int], side: int) -> list[int]:
+    """Select the 8 DAC bytes driven by `Side` (`0=SIDE_A`, `1=SIDE_B`, `2=BONUS`, `3=DMM`)."""
+    if side == 0:
+        return pcm_24[0:8]
+    if side == 1:
+        return pcm_24[8:16]
+    if side == 2:
+        return pcm_24[16:24]
+    return [pcm_24[23]] * 8

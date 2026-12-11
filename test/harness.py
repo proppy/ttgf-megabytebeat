@@ -45,6 +45,11 @@ class TopDutAdapter:
         self.variant = variant
         self.vdd = variant.vdd if vdd is None else vdd
         self.adc = R2RAdcModel(dut, drive_handle=dut.ua_in, expected_channels=4, vdd=self.vdd)
+        self.adc8 = (
+            R2RAdcModel(dut, drive_handle=dut.ua_in_8b, expected_channels=4, vdd=self.vdd, bits=8)
+            if variant.name == "ishikai"
+            else None
+        )
         self.dac = R2RDacModel(dut, expected_channels=variant.n_dacs, vdd=self.vdd)
         self.core_clk = core_clock_signal(dut, variant)
         self.is_gates = is_gates_mode()
@@ -56,6 +61,7 @@ class TopDutAdapter:
         dac0_sel: int = 0,
         dac1_sel: int = 1,
         side: int = 0,
+        adc_mode: int = 0,
         ena_during_reset: bool | None = None,
     ) -> None:
         """Start the DUT clock and hold `rst_n = 0` for 4 input-clock cycles."""
@@ -73,6 +79,8 @@ class TopDutAdapter:
             self.dut.step_mode.value = 0
             self.dut.t_reset.value = 0
             self.dut.side.value = side & 0x3
+            self.dut.adc_mode.value = adc_mode & 0x3
+            self.dut.ua_in_8b.value = 0
         await ClockCycles(self.dut.clk, 4)
 
     async def release_reset(self, *, enable: bool = True) -> None:
@@ -126,15 +134,20 @@ class TransportHarness:
         *,
         dac0_sel: int = 0,
         dac1_sel: int = 1,
+        side: int = 0,
+        adc_mode: int = 0,
         enable: bool = True,
     ) -> None:
         self.dut = dut
         self.variant = variant
         self.dac0_sel = dac0_sel
         self.dac1_sel = dac1_sel
+        self._init_side = side & 0x3
+        self._init_adc_mode = adc_mode & 0x3
         self._enable = enable
         self.adapter = TopDutAdapter(dut, variant)
         self.adc = self.adapter.adc
+        self.adc8 = self.adapter.adc8
         self.dac = self.adapter.dac
         self.tick = 0
         self.t = 0
@@ -167,19 +180,37 @@ class TransportHarness:
         self.seen_grains.clear()
 
     async def __aenter__(self) -> TransportHarness:
-        await self.adapter.init_in_reset(dac0_sel=self.dac0_sel, dac1_sel=self.dac1_sel)
+        await self.adapter.init_in_reset(
+            dac0_sel=self.dac0_sel,
+            dac1_sel=self.dac1_sel,
+            side=self._init_side,
+            adc_mode=self._init_adc_mode,
+        )
         self.adc.set_codes(list(INIT_PARAMS))
+        if self.adc8 is not None:
+            self.adc8.set_codes([0, 0, 0, 0])
         if self._enable:
             self.adc.start()
+            if self.adc8 is not None:
+                self.adc8.start()
         await self.adapter.release_reset(enable=self._enable)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         self.adc.stop()
+        if self.adc8 is not None:
+            self.adc8.stop()
 
     def set_knobs(self, params: tuple[int, int, int, int]) -> None:
         self._sweep_params = params
         self.adc.set_codes(list(params))
+
+    def set_knobs_8b(self, params_8b: tuple[int, int, int, int]) -> None:
+        assert self.adc8 is not None
+        self.adc8.set_codes(list(params_8b))
+
+    def set_adc_mode(self, mode: int) -> None:
+        self.dut.adc_mode.value = mode & 0x3
 
     async def run_ticks(
         self,

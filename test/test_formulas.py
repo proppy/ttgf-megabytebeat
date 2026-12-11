@@ -275,3 +275,33 @@ def test_all_24_tracks_nontrivial_dynamics_and_knob_sensitivity():
             # dmm_ramp responds to knob a (bit shift selector).
             alt_wave = [eval_tracks_24(t, 4, 0, 0, 0)[idx] for t in window]
             assert alt_wave != base_wave, "Track 22 (dmm_ramp) insensitive to knob a"
+
+
+def test_eval_tracks_24_adc8b_orthogonal_modes():
+    """Verify orthogonal `adc_mode[1:0]`: `00` 4b synth, `01` 8b synth (8 full-8b tracks), `10`/`11` mirrored loopback."""
+    from formulas import eval_tracks_24_adc8b
+
+    t = 0x123456
+    p4 = (10, 2, 10, 5)
+    p8 = (0x2A, 0x37, 0xA0, 0x81)
+
+    # 00: 4-bit synth ignores p8 completely.
+    assert eval_tracks_24_adc8b(t, 0b00, p4, p8) == eval_tracks_24(t, *p4)
+    assert eval_tracks_24_adc8b(t, 0b00, p4, (0, 0, 0, 0)) == eval_tracks_24(t, *p4)
+
+    # 01: 8-bit synth ignores p4; full 8-bit resolution on T0, T1, T3, T5, T6, T8, T17, T21.
+    m01 = eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), p8)
+    assert m01 == eval_tracks_24_adc8b(t, 0b01, (15, 15, 15, 15), p8)
+    hi_base = eval_tracks_24(t, *(x >> 4 for x in p8))
+    for idx in (2, 4, 7, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23):
+        assert m01[idx] == hi_base[idx], f"Track {idx} should match upper-nibble eval"
+    # T1 m0=0 divide-by-zero safety & boundary codes 0..255.
+    for code in (0, 1, 127, 128, 254, 255):
+        out = eval_tracks_24_adc8b(t, 0b01, p4, (code, code, code, code))
+        assert all(0 <= v <= 255 for v in out)
+
+    # 10: 4-bit mirrored loopback across all 8 Side A DACs.
+    assert eval_tracks_24_adc8b(t, 0b10, p4, p8) == [0xA0, 0x20, 0xA0, 0x50] * 2 + [0] * 16
+
+    # 11: 8-bit mirrored loopback across all 8 Side A DACs.
+    assert eval_tracks_24_adc8b(t, 0b11, p4, p8) == list(p8) * 2 + [0] * 16
