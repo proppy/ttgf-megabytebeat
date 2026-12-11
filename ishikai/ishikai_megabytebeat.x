@@ -31,7 +31,7 @@ impl MegaBytebeatIshikai {
         uo_s: chan<u8> out,
         uio_s: chan<u8> out,
     ) -> Self {
-        megabytebeat::MegaBytebeat<megabytebeat::N_TRACKS_24, u32:8, false, false, true>::new(
+        megabytebeat::MegaBytebeat<megabytebeat::N_TRACKS_24, u32:8, false, false, true, true>::new(
             en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, dac_ext_r,
             adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
             .spawn();

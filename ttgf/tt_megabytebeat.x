@@ -23,7 +23,7 @@ pub proc MegaBytebeatTT {
     dac_s: chan<u1[2]> out,
     uo_s: chan<u8> out,
     uio_s: chan<u8> out,
-    adc: adc_ramp::AdcState<u32:4>,
+    adc: adc_ramp::AdcState<u32:4, false>,
     params: u16,
     t: u32,
     pcm: u8[megabytebeat::N_TRACKS],
@@ -43,7 +43,7 @@ impl MegaBytebeatTT {
         uo_s: chan<u8> out,
         uio_s: chan<u8> out,
     ) -> Self {
-        let init = megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS>::new();
+        let init = megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false>::new();
         Self {
             en_r,
             step_r,
@@ -64,7 +64,7 @@ impl MegaBytebeatTT {
     }
 
     fn next(self) {
-        let state = megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS> {
+        let state = megabytebeat::MegaBytebeatState<megabytebeat::N_TRACKS, false> {
             adc: read(self.adc),
             params: read(self.params),
             t: read(self.t),

@@ -72,8 +72,10 @@ pub fn sel_bits(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
 //       * `2'b01`: 8-bit synth (full 8-bit masks/moduli/pattern on T0, T1, T3, T5, T6, T8, T17, T21; top 5 bits u5 on shifts/small multipliers)
 //       * `2'b10`: 4-bit ADC -> DAC mirrored loopback (`Side::SIDE_A` drives `[a<<4, b<<4, c<<4, d<<4] x2` across all 8 DACs; 8b ADCs gated off)
 //       * `2'b11`: 8-bit ADC -> DAC mirrored loopback (`Side::SIDE_A` drives `[p0, p1, p2, p3] x2` across all 8 DACs)
-pub struct MegaBytebeatState<N_TRACKS: u32> {
-    adc: adc_ramp::AdcState<u32:4>,
+//   - `ADC_HYST`: when true, enables 1-LSB digital hysteresis/deadband in the 4-bit `AdcState`
+//     (zero overhead when false; committed state replaces `self.params` when true -> +9 FFs net).
+pub struct MegaBytebeatState<N_TRACKS: u32, ADC_HYST: bool> {
+    adc: adc_ramp::AdcState<u32:4, ADC_HYST>,
     params: u16,
     t: u32,
     pcm: u8[N_TRACKS],
@@ -82,7 +84,7 @@ pub struct MegaBytebeatState<N_TRACKS: u32> {
 impl MegaBytebeatState {
     pub fn new() -> Self {
         Self {
-            adc: adc_ramp::AdcState<u32:4>::new(),
+            adc: adc_ramp::AdcState<u32:4, ADC_HYST>::new(),
             params: u16:0x0a2a,  // a=0xa, b=0x2, c=0xa, d=0x0
             t: u32:0,
             pcm: u8[N_TRACKS]:[0, ...],
@@ -227,7 +229,7 @@ impl MegaBytebeatState {
         params_8b: u32,
     ) -> (Self, u8[N_TRACKS], u1[N_DAC], u8, u8) {
         let adc = self.adc;
-        let params_reg = self.params;
+        let params_reg = const if ADC_HYST { adc.packed_committed() } else { self.params };
         let t = self.t;
         let pcm = self.pcm;
 
@@ -239,8 +241,8 @@ impl MegaBytebeatState {
         let side = if bank_sel { (sel0 as u2) as Side } else { Side::SIDE_A };
 
         let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
-        // Live ADC sweep always updates `self.params` in the background so switching out of
-        // preset mode (sel0 == 5) immediately restores live knobs without waiting 16 ticks.
+        // Live ADC sweep always updates `self.params` (or `adc.committed` when `ADC_HYST`) in the
+        // background so switching out of preset mode (sel0 == 5) immediately restores live knobs.
         let params = if adc_vld { adc_params } else { params_reg };
         let params_eff = match mode {
             u3:5 => u16:0x0a2a,
@@ -251,15 +253,15 @@ impl MegaBytebeatState {
         let sample_tick = (adc.count & u4:3) == u4:3;
         let next_pcm = if sample_tick {
             if ADC_8B {
-                MegaBytebeatState<N_TRACKS>::samples_8b(t, params_eff, adc_mode, params_8b)
+                MegaBytebeatState<N_TRACKS, ADC_HYST>::samples_8b(t, params_eff, adc_mode, params_8b)
             } else {
-                MegaBytebeatState<N_TRACKS>::samples(t, params_eff)
+                MegaBytebeatState<N_TRACKS, ADC_HYST>::samples(t, params_eff)
             }
         } else {
             pcm
         };
-        let next_t =
-            MegaBytebeatState<N_TRACKS>::advance_t(t, sample_tick, step_rising, step_mode, t_rst);
+        let next_t = MegaBytebeatState<N_TRACKS, ADC_HYST>::advance_t(
+            t, sample_tick, step_rising, step_mode, t_rst);
 
         // Registered ADC nibbles for mode 7 readout & loopback (`a=params_reg[3:0]`, ..., `d=params_reg[15:12]`).
         let adc_nibbles = u4[4]:[
@@ -315,18 +317,23 @@ impl MegaBytebeatState {
         let uo_out = if en { uo_raw } else { u8:0 };
         let uio_out = if en { uio_raw } else { u8:0 };
 
-        let next_state = Self { adc: next_adc, params, t: next_t, pcm: next_pcm };
+        // When `ADC_HYST` is enabled, `adc.committed` already holds the committed 16-bit params;
+        // keeping `self.params` constant lets XLS dead-state-eliminate the duplicate 16 FFs.
+        let next_params = const if ADC_HYST { self.params } else { params };
+        let next_state = Self { adc: next_adc, params: next_params, t: next_t, pcm: next_pcm };
         (next_state, pcm, dacs, uo_out, uio_out)
     }
 }
 
-// Single parametric synth proc with optional 4x 8-bit ramp ADC support (`ADC_8B`).
+// Single parametric synth proc with optional 4x 8-bit ramp ADC support (`ADC_8B`) and
+// optional 1-LSB digital hysteresis/deadband on the 4-bit ramp ADC (`ADC_HYST`).
 pub proc MegaBytebeat<
     N_TRACKS: u32,
     N_DAC: u32,
     DAC_SEL: bool,
     DEBUG_MODE: bool,
     ADC_8B: bool,
+    ADC_HYST: bool = {false},
 > {
     en_r: chan<bool> in,
     step_r: chan<bool> in,
@@ -341,7 +348,7 @@ pub proc MegaBytebeat<
     dac_s: chan<u1[N_DAC]> out,
     uo_s: chan<u8> out,
     uio_s: chan<u8> out,
-    adc: adc_ramp::AdcState<u32:4>,
+    adc: adc_ramp::AdcState<u32:4, ADC_HYST>,
     params: u16,
     t: u32,
     pcm: u8[N_TRACKS],
@@ -349,7 +356,7 @@ pub proc MegaBytebeat<
 
 impl MegaBytebeat {
     pub fn samples(t: u32, packed_params: u16) -> u8[N_TRACKS] {
-        MegaBytebeatState<N_TRACKS>::samples(t, packed_params)
+        MegaBytebeatState<N_TRACKS, ADC_HYST>::samples(t, packed_params)
     }
 
     pub fn samples_8b(
@@ -358,7 +365,7 @@ impl MegaBytebeat {
         adc_mode: u2,
         params_8b: u32,
     ) -> u8[N_TRACKS] {
-        MegaBytebeatState<N_TRACKS>::samples_8b(t, packed_params, adc_mode, params_8b)
+        MegaBytebeatState<N_TRACKS, ADC_HYST>::samples_8b(t, packed_params, adc_mode, params_8b)
     }
 
     pub fn advance_t(
@@ -368,7 +375,7 @@ impl MegaBytebeat {
         step_mode: bool,
         t_rst: bool,
     ) -> u32 {
-        MegaBytebeatState<N_TRACKS>::advance_t(t, sample_tick, step_rising, step_mode, t_rst)
+        MegaBytebeatState<N_TRACKS, ADC_HYST>::advance_t(t, sample_tick, step_rising, step_mode, t_rst)
     }
 
     pub fn new(
@@ -386,7 +393,7 @@ impl MegaBytebeat {
         uo_s: chan<u8> out,
         uio_s: chan<u8> out,
     ) -> Self {
-        let init = MegaBytebeatState<N_TRACKS>::new();
+        let init = MegaBytebeatState<N_TRACKS, ADC_HYST>::new();
         Self {
             en_r,
             step_r,
@@ -409,7 +416,7 @@ impl MegaBytebeat {
     }
 
     fn next(self) {
-        let state = MegaBytebeatState<N_TRACKS> {
+        let state = MegaBytebeatState<N_TRACKS, ADC_HYST> {
             adc: read(self.adc),
             params: read(self.params),
             t: read(self.t),
@@ -1470,4 +1477,105 @@ fn megabytebeat_samples_8b_mode11_8b_loopback_test() {
         got,
         u8[24]:[u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0x01, u8:0x80, u8:0xfe, u8:0xff, u8:0, ...],
     );
+}
+
+#[test]
+proc MegaBytebeat4bHysteresisProcTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    step_s: chan<bool> out,
+    step_mode_s: chan<bool> out,
+    t_rst_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    side_s: chan<u2[1]> out,
+    adc_mode_s: chan<u2> out,
+    params_8b_s: chan<u32> out,
+    pcm_r: chan<u8[24]> in,
+    dac_r: chan<u1[8]> in,
+}
+
+impl MegaBytebeat4bHysteresisProcTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (step_s, step_r) = chan<bool>("step");
+        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
+        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (side_s, side_r) = chan<u2[1]>("side");
+        let (_, dac_ext_r) = chan<u8>("dac_ext");
+        let (adc_mode_s, adc_mode_r) = chan<u2>("adc_mode");
+        let (params_8b_s, params_8b_r) = chan<u32>("params_8b");
+        let (pcm_s, pcm_r) = chan<u8[24]>("pcm");
+        let (dac_s, dac_r) = chan<u1[8]>("dac");
+        let (uo_s, _) = chan<u8>("uo");
+        let (uio_s, _) = chan<u8>("uio");
+        MegaBytebeat<N_TRACKS_24, u32:8, false, false, true, true>::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, dac_ext_r,
+            adc_mode_r, params_8b_r, pcm_s, dac_s, uo_s, uio_s)
+            .spawn();
+        Self {
+            terminator,
+            en_s,
+            step_s,
+            step_mode_s,
+            t_rst_s,
+            adc_in_s,
+            side_s,
+            adc_mode_s,
+            params_8b_s,
+            pcm_r,
+            dac_r,
+        }
+    }
+
+    fn next(self) {
+        // Use mode 10 (4-bit ADC -> DAC mirrored loopback: [a<<4, b<<4, c<<4, d<<4] x2) to observe
+        // 4-bit ADC hysteresis directly on `pcm_r`:
+        //   Sweep 1 (ticks  0..15): [0, 1, 14, 15] -> cold-start commits [0, 1, 14, 15] at tick 16, sampled tick 19.
+        //   Sweep 2 (ticks 16..31): [1, 0, 15, 14] -> ch0 holds 0, ch1 snaps 0, ch2 snaps 15, ch3 holds 15 at tick 32.
+        //   Sweep 3 (ticks 32..47): [0, 1, 14, 15] -> dither suppressed: stays [0, 0, 15, 15] at tick 48.
+        //   Sweep 4 (ticks 48..63): [1, 1, 14, 14] -> ch1/ch2 2nd consecutive -> [0, 1, 14, 15] at tick 64.
+        //   Sweep 5 (ticks 64..79): [1, 1, 14, 14] -> ch0/ch3 2nd consecutive -> [1, 1, 14, 14] at tick 80.
+        let sweeps = u4[4][5]:[
+            u4[4]:[0, 1, 14, 15],
+            u4[4]:[1, 0, 15, 14],
+            u4[4]:[0, 1, 14, 15],
+            u4[4]:[1, 1, 14, 14],
+            u4[4]:[1, 1, 14, 14],
+        ];
+        let exp_lb = u8[4][5]:[
+            u8[4]:[0x00, 0x10, 0xe0, 0xf0],
+            u8[4]:[0x00, 0x00, 0xf0, 0xf0],
+            u8[4]:[0x00, 0x00, 0xf0, 0xf0],
+            u8[4]:[0x00, 0x10, 0xe0, 0xf0],
+            u8[4]:[0x10, 0x10, 0xe0, 0xe0],
+        ];
+        let tok = for (tick, tok): (u32, token) in u32:0..u32:85 {
+            let sw = tick >> u32:4;
+            let cv = if sw < u32:5 { sweeps[sw] } else { sweeps[4] };
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.step_s, false);
+            let tok = send(tok, self.step_mode_s, false);
+            let tok = send(tok, self.t_rst_s, false);
+            let tok = send(tok, self.adc_in_s, cv);
+            let tok = send(tok, self.side_s, u2[1]:[u2:0]);
+            let tok = send(tok, self.adc_mode_s, u2:2);
+            let tok = send(tok, self.params_8b_s, u32:0);
+            let (tok, got_pcm) = recv(tok, self.pcm_r);
+            let (tok, _) = recv(tok, self.dac_r);
+            // Sample tick `16*k + 3` updates `pcm` from commit at `16*k`; visible at `16*k + 4`.
+            if tick == u32:20 || tick == u32:36 || tick == u32:52 || tick == u32:68 || tick == u32:84 {
+                let idx = (tick - u32:20) >> u32:4;
+                let e = exp_lb[idx];
+                assert_eq(got_pcm[0], e[0]);
+                assert_eq(got_pcm[1], e[1]);
+                assert_eq(got_pcm[2], e[2]);
+                assert_eq(got_pcm[3], e[3]);
+            } else {
+                ()
+            };
+            tok
+        }(join());
+        send(tok, self.terminator, true);
+    }
 }

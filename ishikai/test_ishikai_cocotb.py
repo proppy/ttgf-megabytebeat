@@ -30,9 +30,9 @@ pytestmark = pytest.mark.cocotb
 
 # Opaque-box convergence margins in `gclk` (32 kHz) ticks:
 # - Cold start: 2 gclk (input_sync) + 26 gclk (257 gclk_adc sweep) + 4 gclk (sample_tick) = 32 -> 40
-# - Mid-run CV change: 52 gclk (2x 256-step sweep) + 4 gclk (sample_tick) = 56 -> 60
+# - Mid-run CV change: 77 gclk (1 in-flight + 2 confirm sweeps for 1-LSB hysteresis) + 4 gclk = 81 -> 84
 _SETTLE_COLD_GCLK = 40
-_SETTLE_MIDRUN_GCLK = 60
+_SETTLE_MIDRUN_GCLK = 84
 
 
 @cocotb.test()
@@ -349,6 +349,134 @@ async def cocotb_adc8b_dynamic_mode_switch_and_ena_flush(dut):
         assert h.adc8.ladder_codes() == [0] * 4
 
 
+@cocotb.test()
+async def cocotb_adc_hysteresis_4b(dut):
+    """Verify 4-bit ADC 1-LSB digital hysteresis suppresses boundary dither while tracking 0/1/14/15."""
+
+    async def _advance_to_step0(h: TransportHarness, *, max_ticks: int = 24) -> None:
+        for _ in range(max_ticks):
+            await RisingEdge(h.adapter.core_clk)
+            await Timer(500, unit="ns")
+            if h.adc.ladder_codes()[0] == 15:  # step_eff == 0
+                return
+        raise AssertionError("4-bit ADC ladder never reached step 0")
+
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
+        # Sweep 1 (cold start): commits boundary codes [0, 1, 14, 15] immediately.
+        h.set_knobs((0, 1, 14, 15))
+        await _advance_to_step0(
+            h
+        )  # end of Sweep 1 (step wraps 15 -> 0); set Sweep 2 before commit edge
+        h.set_knobs((1, 0, 15, 14))
+        # Sweep 1 commits on the next rising edge and updates pcm on sample_tick (+4 ticks).
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 1 << 4, 14 << 4, 15 << 4]
+
+        # Sweep 2 ([1, 0, 15, 14]): ch0 holds 0, ch1 snaps to rail 0, ch2 snaps to rail 15, ch3 holds 15.
+        await _advance_to_step0(h)
+        h.set_knobs((0, 1, 14, 15))  # Sweep 3 (opposite dither)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 0 << 4, 15 << 4, 15 << 4]
+
+        # Sweep 3 ([0, 1, 14, 15]): alternating rail dither stays rock-solid at [0, 0, 15, 15].
+        await _advance_to_step0(h)
+        h.set_knobs((1, 1, 14, 14))  # Sweep 4 (1st steady 1-LSB move for ch0/ch3, 2nd for ch1/ch2)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 0 << 4, 15 << 4, 15 << 4]
+
+        # Sweep 4: ch1/ch2 commit [1, 14]; ch0/ch3 arm pending (still [0, 15]).
+        await _advance_to_step0(h)
+        h.set_knobs((1, 1, 14, 14))  # Sweep 5 (2nd consecutive steady 1-LSB move for ch0/ch3)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 1 << 4, 14 << 4, 15 << 4]
+
+        # Sweep 5: ch0 commits 1, ch3 commits 14 -> all 4 reach [1, 1, 14, 14].
+        await _advance_to_step0(h)
+        h.set_knobs((7, 8, 5, 10))  # Sweep 6 (large >=2 LSB step)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [1 << 4, 1 << 4, 14 << 4, 14 << 4]
+
+        # Sweep 6: large step commits in 1 sweep; Sweep 7 mid-scale dither [8, 7, 6, 9] suppressed.
+        await _advance_to_step0(h)
+        h.set_knobs((8, 7, 6, 9))
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [7 << 4, 8 << 4, 5 << 4, 10 << 4]
+
+        await _advance_to_step0(h)
+        h.set_knobs((7, 8, 5, 10))
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [7 << 4, 8 << 4, 5 << 4, 10 << 4]
+
+
+@cocotb.test()
+async def cocotb_adc_hysteresis_8b(dut):
+    """Verify 8-bit ADC 1-LSB digital hysteresis suppresses 0/1/127/128/254/255 dither & tracks steady steps."""
+
+    async def _advance_8b_to_step0(h: TransportHarness, *, max_ticks: int = 300) -> None:
+        assert h.adc8 is not None
+        for _ in range(max_ticks):
+            await RisingEdge(dut.u_dut.gclk_adc)
+            await Timer(200, unit="ns")
+            if h.adc8.ladder_codes()[0] == 255:  # step_eff == 0
+                return
+        raise AssertionError("8-bit ADC ladder never reached step 0")
+
+    async def _wait_gclk_samples(h: TransportHarness, count: int = 6) -> list[int]:
+        for _ in range(count):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        return h.dac.codes()[:4]
+
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
+        h.set_knobs((10, 2, 10, 0))
+        h.set_knobs_8b((0, 127, 128, 255))
+
+        # Wait for 2-FF adc_mode_sync[0] to enable adc_ramp_8b and start Sweep 1 at step 0,
+        # then advance to the end of Sweep 1 (next step 0) and stage Sweep 2 (1-LSB dither).
+        await _advance_8b_to_step0(h)
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((1, 128, 127, 254))  # Sweep 2: 1-LSB move on all 4 channels (must hold!)
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 2: stage Sweep 3 back to [0, 127, 128, 255] -> alternating dither stays pinned!
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((0, 127, 128, 255))
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 3: stage Sweep 4 [1, 128, 127, 254] (1st steady 1-LSB sweep -> still holds!).
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((1, 128, 127, 254))
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 4: hold [1, 128, 127, 254] for Sweep 5 (2nd consecutive -> commits!).
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((1, 128, 127, 254))
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 5: stage Sweep 6 rail escape [0, 0, 255, 255]; observe Sweep 5 committed [1, 128, 127, 254].
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((0, 0, 255, 255))
+        assert await _wait_gclk_samples(h) == [1, 128, 127, 254]
+
+        # End of Sweep 6: rail codes [0, 0, 255, 255] commit in 1 sweep.
+        await _advance_8b_to_step0(h)
+        assert await _wait_gclk_samples(h) == [0, 0, 255, 255]
+
+
 def test_ishikai_reset_and_standby() -> None:
     """Verify `rst_n=0` and `ena=0` standby power-gating clamps for ISHI-KAI."""
     run_reset_and_standby("ishikai")
@@ -394,6 +522,16 @@ def test_ishikai_adc8b() -> None:
         test_module="ishikai.test_ishikai_cocotb",
         test_filter="cocotb_adc8b_",
         min_tests=5,
+    )
+
+
+def test_ishikai_adc_hysteresis() -> None:
+    """Verify ISHI-KAI 4-bit and 8-bit ADC 1-LSB digital hysteresis & boundary code tracking."""
+    run_cocotb_test(
+        "ishikai",
+        test_module="ishikai.test_ishikai_cocotb",
+        test_filter="cocotb_adc_hysteresis_",
+        min_tests=2,
     )
 
 
