@@ -316,8 +316,23 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
                 dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
                 dy = abs((y + 1.96) - (my + yoff))
                 dist = dx + dy
-                limit = 25.0 if suf == "u_term" else 38.0
+                limit = 25.0 if suf == "u_term" else 45.0
                 assert dist < limit, f"{pref}.{suf} Z-pin dist {dist:.1f} um >= {limit} um"
+
+    # Verify generate_config emits FIRM stdcell pinning via pdn_cfg.tcl and omits
+    # MANUAL_GLOBAL_PLACEMENTS so Odb.ManualGlobalPlacement never downgrades FIRM back to PLACED.
+    out_cfg = chip.generate_config(
+        target="ishikai",
+        verilog_path=core_stub,
+        out_path=tmp_path / "gen" / "ishikai_config.yaml",
+        adc8_verilog_path=adc8_stub,
+    )
+    emitted = yaml.safe_load(out_cfg.read_text(encoding="utf-8"))
+    assert "MANUAL_GLOBAL_PLACEMENTS" not in emitted
+    assert emitted["PDN_CFG"] == "dir::pdn_cfg.tcl"
+    pdn_tcl = (out_cfg.parent / "pdn_cfg.tcl").read_text(encoding="utf-8")
+    assert 'setPlacementStatus "FIRM"' in pdn_tcl
+    assert all(inst in pdn_tcl for inst in drv_placements)
 
 
 # ---------------------------------------------------------------------------

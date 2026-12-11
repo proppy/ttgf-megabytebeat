@@ -145,12 +145,14 @@ def stage_bundle(
 
     shutil.copy2(ishikai_dir / "megabytebeat_macro.sv", bundle_src / "megabytebeat_macro.sv")
     shutil.copy2(ishikai_dir / "megabytebeat_macro.sdc", out_dir / "megabytebeat_macro.sdc")
-    shutil.copy2(ishikai_dir / "pdn_cfg.tcl", out_dir / "pdn_cfg.tcl")
     shutil.copy2(ishikai_dir / "pin_order.cfg", out_dir / "pin_order.cfg")
 
     resolved_cfg = config_path if config_path is not None else (ishikai_dir / "config.yaml")
     if not resolved_cfg.is_file():
         raise FileNotFoundError(f"Missing LibreLane config file: {resolved_cfg}")
+    generated_pdn = resolved_cfg.parent / "pdn_cfg.tcl"
+    pdn_src = generated_pdn if generated_pdn.is_file() else (ishikai_dir / "pdn_cfg.tcl")
+    shutil.copy2(pdn_src, out_dir / "pdn_cfg.tcl")
     config_text = resolved_cfg.read_text(encoding="utf-8")
     (out_dir / "config.yaml").write_text(
         rewrite_config_for_ishikai(config_text),
@@ -193,11 +195,20 @@ def validate_bundle(bundle_dir: Path) -> dict:
         raise RuntimeError(f"Bundle is missing required views: {', '.join(missing)}")
 
     # Verify staged config.yaml is self-contained (every dir:: ref exists inside bundle_dir
-    # and programmatic macro + clkbuf_20 placements are baked in).
+    # and programmatic macro + FIRM stdcell placements are baked in).
     cfg_text = (bundle_dir / "config.yaml").read_text(encoding="utf-8")
-    for token in ("instances:", "MANUAL_GLOBAL_PLACEMENTS:"):
-        if token not in cfg_text:
-            raise RuntimeError(f"Staged bundle config.yaml is missing {token!r}")
+    if "instances:" not in cfg_text:
+        raise RuntimeError("Staged bundle config.yaml is missing 'instances:'")
+    pdn_text = (
+        (bundle_dir / "pdn_cfg.tcl").read_text(encoding="utf-8")
+        if (bundle_dir / "pdn_cfg.tcl").is_file()
+        else ""
+    )
+    if "MANUAL_GLOBAL_PLACEMENTS:" not in cfg_text and 'setPlacementStatus "FIRM"' not in pdn_text:
+        raise RuntimeError(
+            "Staged bundle is missing pinned analog stdcells "
+            "(neither MANUAL_GLOBAL_PLACEMENTS in config.yaml nor FIRM pins in pdn_cfg.tcl)"
+        )
     broken_refs = [
         rel
         for rel in re.findall(r"dir::([^\s,'\"\]]+)", cfg_text)

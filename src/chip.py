@@ -201,6 +201,80 @@ def _build_macro_specs(
     return specs
 
 
+def _compute_cut_row_layout(
+    row_x0: float,
+    row_x1: float,
+    row_y0: float,
+    row_y1: float,
+    macro_boxes: list[tuple[float, float, float, float]],
+) -> tuple[set[float], dict[float, list[tuple[float, float]]]]:
+    """Model OpenROAD `cut_rows` + `tapcell` exactly across all core rows.
+
+    Returns `(boundary_rows, row_blocked)` where:
+    - `boundary_rows`: global double-density tap rows (`ROW_0`, top row, and every macro's
+      top/bottom boundary row across the full core width).
+    - `row_blocked`: per-normal-row blocked X intervals (macro cuts, sub-row endcaps, and
+      per-sub-row `TAP_PITCH` tapcells including clamped trailing tapcells).
+    """
+    n_rows = int(round((row_y1 - row_y0) / ROW_H))
+    all_ys = [round(row_y0 + i * ROW_H, 2) for i in range(n_rows)]
+    if not all_ys:
+        return set(), {}
+
+    boundary_rows: set[float] = {all_ys[0], all_ys[-1]}
+    cut_intervals: dict[float, list[tuple[float, float]]] = {y: [] for y in all_ys}
+    for mx0, my0, mx1, my1 in macro_boxes:
+        hx0 = max(row_x0, _snap_down(mx0 - FP_MACRO_HORIZONTAL_HALO, SITE_W))
+        hx1 = min(row_x1, _snap_up(mx1 + FP_MACRO_HORIZONTAL_HALO, SITE_W))
+        hy0 = my0 - FP_MACRO_VERTICAL_HALO
+        hy1 = my1 + FP_MACRO_VERTICAL_HALO
+        cut_ys = [y for y in all_ys if y < hy1 - 1e-6 and y + ROW_H > hy0 + 1e-6]
+        for y in cut_ys:
+            cut_intervals[y].append((hx0, hx1))
+        if cut_ys:
+            for b in (round(cut_ys[0] - ROW_H, 2), round(cut_ys[-1] + ROW_H, 2)):
+                if b in cut_intervals:
+                    boundary_rows.add(b)
+
+    row_blocked: dict[float, list[tuple[float, float]]] = {}
+    for idx, y in enumerate(all_ys):
+        if y in boundary_rows:
+            continue
+        is_fs = idx % 2 == 1
+        cuts = sorted(cut_intervals[y])
+        subs: list[tuple[float, float]] = []
+        blocked: list[tuple[float, float]] = []
+        cur = row_x0
+        for a, b in cuts:
+            if a > cur + 1e-6:
+                subs.append((round(cur, 2), round(a, 2)))
+            blocked.append((round(max(row_x0, a), 2), round(min(row_x1, b), 2)))
+            cur = max(cur, b)
+        if row_x1 > cur + 1e-6:
+            subs.append((round(cur, 2), round(row_x1, 2)))
+
+        for sx0, sx1 in subs:
+            blocked.append((sx0, round(sx0 + ENDCAP_W, 2)))
+            blocked.append((round(sx1 - ENDCAP_W, 2), sx1))
+            right_lim = round(sx1 - ENDCAP_W - TAP_W, 2)
+            sub_taps: list[float] = []
+            tx = round(sx0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
+            while tx <= right_lim + 1e-6:
+                sub_taps.append(tx)
+                tx = round(tx + TAP_PITCH, 2)
+            if (
+                sub_taps
+                and (sx1 - ENDCAP_W - sub_taps[-1]) > TAP_PITCH - 1e-6
+                and right_lim > sub_taps[-1] + 1e-6
+            ):
+                sub_taps.append(right_lim)
+            for tap_x in sub_taps:
+                blocked.append((tap_x, round(tap_x + TAP_W, 2)))
+
+        row_blocked[y] = blocked
+    return boundary_rows, row_blocked
+
+
 def _plan_dac_driver_placements(
     dac_paths: list[str],
     dac_coords: list[tuple[float, float]],
@@ -209,6 +283,7 @@ def _plan_dac_driver_placements(
     core_x1: float,
     macro_obstacles: list[tuple[float, float, float, float]] | None = None,
     in_pin_xs: list[float] | None = None,
+    row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Place all `clkbuf_20` ladder drivers into disjoint, tapcell-free bays near each macro."""
     obstacles = macro_obstacles or []
@@ -222,12 +297,17 @@ def _plan_dac_driver_placements(
             continue
         seen_rows.add(ry)
         # Collect tapcell and macro-obstacle X intervals blocking this row
-        blocked: list[tuple[float, float]] = []
-        tx = tap0
-        while tx + TAP_W <= core_x1 + 1e-6:
-            if tx >= core_x0 - 1e-6:
-                blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
-            tx = round(tx + TAP_PITCH, 2)
+        if row_blocked_map is not None:
+            if ry not in row_blocked_map:
+                continue
+            blocked: list[tuple[float, float]] = list(row_blocked_map[ry])
+        else:
+            blocked = []
+            tx = tap0
+            while tx + TAP_W <= core_x1 + 1e-6:
+                if tx >= core_x0 - 1e-6:
+                    blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
+                tx = round(tx + TAP_PITCH, 2)
         for ox0, oy0, ox1, oy1 in obstacles:
             if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
                 blocked.append(
@@ -334,6 +414,7 @@ def _plan_adc_cmp_post_placements(
     core_x1: float,
     macro_obstacles: list[tuple[float, float, float, float]] | None = None,
     reserved_placements: list[tuple[float, float, float]] | None = None,
+    row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Pin each ADC's `(u_cmp, u_post)` pair side-by-side in a tapcell-free bay near `vsum`."""
     obstacles = macro_obstacles or []
@@ -345,13 +426,18 @@ def _plan_adc_cmp_post_placements(
         ry = round(row_y, 2)
         if ry in row_blocked:
             continue
+        if row_blocked_map is not None:
+            if ry not in row_blocked_map:
+                continue
+            blocked: list[tuple[float, float]] = list(row_blocked_map[ry])
+        else:
+            blocked = []
+            tx = tap0
+            while tx + TAP_W <= core_x1 + 1e-6:
+                if tx >= core_x0 - 1e-6:
+                    blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
+                tx = round(tx + TAP_PITCH, 2)
         row_info.append((ry, is_fs))
-        blocked: list[tuple[float, float]] = []
-        tx = tap0
-        while tx + TAP_W <= core_x1 + 1e-6:
-            if tx >= core_x0 - 1e-6:
-                blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
-            tx = round(tx + TAP_PITCH, 2)
         for ox0, oy0, ox1, oy1 in obstacles:
             if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
                 blocked.append(
@@ -437,6 +523,7 @@ def _plan_adc8_cmp_trio_placements(
     core_x1: float,
     macro_obstacles: list[tuple[float, float, float, float]] | None = None,
     reserved_placements: list[tuple[float, float, float]] | None = None,
+    row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Pin each 8-bit ADC `(u_cmp, u_inv_cmp, u_post)` trio abutting in a tapcell-free bay."""
     obstacles = macro_obstacles or []
@@ -448,13 +535,18 @@ def _plan_adc8_cmp_trio_placements(
         ry = round(row_y, 2)
         if ry in row_blocked:
             continue
+        if row_blocked_map is not None:
+            if ry not in row_blocked_map:
+                continue
+            blocked: list[tuple[float, float]] = list(row_blocked_map[ry])
+        else:
+            blocked = []
+            tx = tap0
+            while tx + TAP_W <= core_x1 + 1e-6:
+                if tx >= core_x0 - 1e-6:
+                    blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
+                tx = round(tx + TAP_PITCH, 2)
         row_info.append((ry, is_fs))
-        blocked: list[tuple[float, float]] = []
-        tx = tap0
-        while tx + TAP_W <= core_x1 + 1e-6:
-            if tx >= core_x0 - 1e-6:
-                blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
-            tx = round(tx + TAP_PITCH, 2)
         for ox0, oy0, ox1, oy1 in obstacles:
             if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
                 blocked.append(
@@ -836,15 +928,19 @@ def _validate_ishikai_stdcells(
     core_x1: float,
     bottom_boundary_y: float,
     top_boundary_y: float,
+    boundary_rows: set[float] | None = None,
+    row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
 ) -> None:
     """Fail closed on any stdcell OOB, off-grid, wrong parity, tapcell, macro, or pairwise overlap."""
     adc8_post_names = {
         k.removesuffix(".u_inv_cmp") + ".u_post" for k in drv_placements if k.endswith(".u_inv_cmp")
     }
+    bdy_rows = boundary_rows or set()
     std_boxes: list[tuple[str, float, float, float, float]] = []
     for name, info in drv_placements.items():
         x = float(info["location"][0])
         y = float(info["location"][1])
+        ry = round(y, 2)
         orient = str(info["orientation"])
         w = _stdcell_max_width(name, adc8_post_names)
         x1 = round(x + w, 2)
@@ -859,6 +955,8 @@ def _validate_ishikai_stdcells(
                 f"Stdcell {name} Y {y:.2f} outside allowed rows "
                 f"[{bottom_boundary_y:.2f}, {top_boundary_y:.2f})"
             )
+        if ry in bdy_rows:
+            raise RuntimeError(f"Stdcell {name} placed on double-density boundary row y={ry:.2f}")
 
         sx = (x - row_x0) / SITE_W
         sy = (y - row_y0) / ROW_H
@@ -874,15 +972,25 @@ def _validate_ishikai_stdcells(
                 f"(expected {valid_orients})"
             )
 
-        tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
-        tx = tap0
-        while tx + TAP_W <= core_x1 + 1e-6:
-            if tx >= core_x0 - 1e-6 and x < tx + TAP_W - 1e-6 and x1 > tx + 1e-6:
-                raise RuntimeError(
-                    f"Stdcell {name} [{x:.2f}, {x1:.2f}] overlaps tapcell "
-                    f"[{tx:.2f}, {tx + TAP_W:.2f}] at y={y:.2f}"
-                )
-            tx = round(tx + TAP_PITCH, 2)
+        if row_blocked_map is not None:
+            if ry not in row_blocked_map:
+                raise RuntimeError(f"Stdcell {name} row y={ry:.2f} missing from normal row map")
+            for bx0, bx1 in row_blocked_map[ry]:
+                if x < bx1 - 1e-6 and x1 > bx0 + 1e-6:
+                    raise RuntimeError(
+                        f"Stdcell {name} [{x:.2f}, {x1:.2f}] overlaps tap/endcap/cut "
+                        f"[{bx0:.2f}, {bx1:.2f}] at y={y:.2f}"
+                    )
+        else:
+            tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
+            tx = tap0
+            while tx + TAP_W <= core_x1 + 1e-6:
+                if tx >= core_x0 - 1e-6 and x < tx + TAP_W - 1e-6 and x1 > tx + 1e-6:
+                    raise RuntimeError(
+                        f"Stdcell {name} [{x:.2f}, {x1:.2f}] overlaps tapcell "
+                        f"[{tx:.2f}, {tx + TAP_W:.2f}] at y={y:.2f}"
+                    )
+                tx = round(tx + TAP_PITCH, 2)
 
         for mname, ex0, by0, ex1, by1 in macro_bdy_obstacles:
             if x < ex1 - 1e-6 and x1 > ex0 + 1e-6 and y < by1 - 1e-6 and y1 > by0 + 1e-6:
@@ -980,7 +1088,7 @@ def plan_ishikai_placements(
                 pitch_rows = 20
             elif upper.cell in cells_8b:
                 # 4b below 8b: keep lower's top double-tap boundary & cmp rows disjoint from
-                # upper's 2 below-ladder clkbuf_20 driver rows.
+                # upper's below-ladder clkbuf_20 driver rows.
                 pitch_rows = 14
             else:
                 pitch_rows = 10
@@ -1020,18 +1128,28 @@ def plan_ishikai_placements(
             "orientation": orient,
         }
 
-    # Track OpenROAD double-density tap macro-boundary rows per side as defense-in-depth so no
-    # driver or comparator is ever scheduled onto any same-side macro's boundary row.
-    side_boundary_rows: dict[str, set[float]] = {"W": set(), "E": set()}
-    for spec in specs:
-        side = ua_pins[spec.ua_idx][0]
-        _, my = coords_by_path[spec.path]
-        side_boundary_rows[side].add(_snap_up(my + spec.h + FP_MACRO_VERTICAL_HALO, ROW_H))
-        side_boundary_rows[side].add(_snap_down(my - FP_MACRO_VERTICAL_HALO - ROW_H, ROW_H))
+    # Model OpenROAD cut_rows + tapcell exactly: any macro's top/bottom boundary row gets
+    # double-density taps (19.04 um pitch) across the ENTIRE core width, and rows cut by a
+    # West macro restart their right sub-row tapcell phase from the macro's right endcap.
+    macro_boxes = [
+        (
+            coords_by_path[spec.path][0],
+            coords_by_path[spec.path][1],
+            round(coords_by_path[spec.path][0] + spec.w, 2),
+            round(coords_by_path[spec.path][1] + spec.h, 2),
+        )
+        for spec in specs
+    ]
+    boundary_rows, row_blocked_map = _compute_cut_row_layout(
+        row_x0=row_x0,
+        row_x1=row_x1,
+        row_y0=row_y0,
+        row_y1=row_y1,
+        macro_boxes=macro_boxes,
+    )
 
-    # Build tapcell-free driver row lists per side: 6 normal rows directly above and 3 normal rows
-    # directly below each 8-bit ladder's boundary rows (balanced 4-below / 5-above split avoids
-    # packing 6 drivers into the narrow corridor between stacked West 8-bit ADCs).
+    # Build tapcell-free driver row lists per side: 7 candidate rows above and 4 below each
+    # 8-bit ladder's boundary rows, filtered against global double-density boundary rows.
     specs_8b = [spec for spec in specs if spec.cell in cells_8b]
     side_rows: dict[str, list[tuple[float, bool, float]]] = {"W": [], "E": []}
     side_seen_ys: dict[str, set[float]] = {"W": set(), "E": set()}
@@ -1041,13 +1159,9 @@ def plan_ishikai_placements(
         side = ua_pins[spec.ua_idx][0]
         _, my = coords_by_path[spec.path]
         first_above_y = _snap_up(my + spec.h + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-        for r in range(6):
+        for r in range(7):
             ry = round(first_above_y + r * ROW_H, 2)
-            if (
-                ry >= top_boundary_y - 1e-6
-                or ry in side_boundary_rows[side]
-                or ry in side_seen_ys[side]
-            ):
+            if ry >= top_boundary_y - 1e-6 or ry in boundary_rows or ry in side_seen_ys[side]:
                 continue
             side_seen_ys[side].add(ry)
             row_idx = int(round((ry - row_y0) / ROW_H))
@@ -1055,13 +1169,9 @@ def plan_ishikai_placements(
             tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
             side_rows[side].append((ry, is_fs, tap0))
         first_below_y = _snap_down(my - FP_MACRO_VERTICAL_HALO - ROW_H, ROW_H) - ROW_H
-        for r in range(3):
+        for r in range(4):
             ry = round(first_below_y - r * ROW_H, 2)
-            if (
-                ry < bottom_boundary_y - 1e-6
-                or ry in side_boundary_rows[side]
-                or ry in side_seen_ys[side]
-            ):
+            if ry < bottom_boundary_y - 1e-6 or ry in boundary_rows or ry in side_seen_ys[side]:
                 continue
             side_seen_ys[side].add(ry)
             row_idx = int(round((ry - row_y0) / ROW_H))
@@ -1104,6 +1214,7 @@ def plan_ishikai_placements(
             core_x1=core_x1,
             macro_obstacles=[*obstacles, *placed_drv_obstacles],
             in_pin_xs=side_in_pin_xs,
+            row_blocked_map=row_blocked_map,
         )
         drv_placements.update(side_drv)
         placed_drv_obstacles.extend(
@@ -1128,12 +1239,11 @@ def plan_ishikai_placements(
     if adc_specs:
         cmp_rows: list[tuple[float, bool, float]] = []
         for spec in adc_specs:
-            side = ua_pins[spec.ua_idx][0]
             _, my = coords_by_path[spec.path]
             first_above_y = _snap_up(my + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-            for r in range(2):
+            for r in range(3):
                 ry = round(first_above_y + r * ROW_H, 2)
-                if ry >= top_boundary_y - 1e-6 or ry in side_boundary_rows[side]:
+                if ry >= top_boundary_y - 1e-6 or ry in boundary_rows:
                     continue
                 row_idx = int(round((ry - row_y0) / ROW_H))
                 is_fs = row_idx % 2 == 1
@@ -1147,6 +1257,7 @@ def plan_ishikai_placements(
             core_x1=core_x1,
             macro_obstacles=obstacles,
             reserved_placements=drv_reserved,
+            row_blocked_map=row_blocked_map,
         )
         drv_placements.update(adc4_placements)
         adc4_cmp_reserved = [
@@ -1166,12 +1277,11 @@ def plan_ishikai_placements(
     if adc8_specs:
         adc8_cmp_rows: list[tuple[float, bool, float]] = []
         for spec in adc8_specs:
-            side = ua_pins[spec.ua_idx][0]
             _, my = coords_by_path[spec.path]
             first_above_y = _snap_up(my + ADC8_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-            for r in range(3):
+            for r in range(4):
                 ry = round(first_above_y + r * ROW_H, 2)
-                if ry >= top_boundary_y - 1e-6 or ry in side_boundary_rows[side]:
+                if ry >= top_boundary_y - 1e-6 or ry in boundary_rows:
                     continue
                 row_idx = int(round((ry - row_y0) / ROW_H))
                 is_fs = row_idx % 2 == 1
@@ -1187,6 +1297,7 @@ def plan_ishikai_placements(
                 core_x1=core_x1,
                 macro_obstacles=obstacles,
                 reserved_placements=[*drv_reserved, *adc4_cmp_reserved],
+                row_blocked_map=row_blocked_map,
             )
         )
     macro_bdy_obstacles = [
@@ -1208,8 +1319,69 @@ def plan_ishikai_placements(
         core_x1=core_x1,
         bottom_boundary_y=bottom_boundary_y,
         top_boundary_y=top_boundary_y,
+        boundary_rows=boundary_rows,
+        row_blocked_map=row_blocked_map,
     )
     return macros_by_cell, drv_placements
+
+
+_LEF_TO_OA_ORIENT: dict[str, str] = {
+    "N": "R0",
+    "S": "R180",
+    "W": "R90",
+    "E": "R270",
+    "FN": "MY",
+    "FS": "MX",
+    "FW": "MXR90",
+    "FE": "MYR90",
+}
+
+
+def _emit_ishikai_pdn_cfg(
+    base_pdn_path: Path,
+    out_pdn_path: Path,
+    drv_placements: dict[str, dict[str, Any]],
+) -> Path:
+    """Emit `pdn_cfg.tcl` that also locks pinned analog stdcells as `FIRM` after tapcell insertion.
+
+    Running in `OpenROAD.GeneratePDN` (after `CutRows` + `TapEndcapInsertion`, before
+    `GlobalPlacement`) avoids `ODB-0386` uncut-row warnings while preventing `NegotiationLegalizer`
+    and `optimize_mirroring` from evicting unfixed `PLACED` `clkbuf_20` drivers out of their bays.
+    """
+    entries: list[str] = []
+    for inst, info in drv_placements.items():
+        x, y = info["location"]
+        ori = _LEF_TO_OA_ORIENT[str(info["orientation"])]
+        entries.append(f"    {{{inst} {x} {y} {ori}}}")
+
+    tcl_block = (
+        "\n# Pin pre-validated analog driver/comparator stdcells as FIRM\n"
+        "# (after CutRows & TapEndcapInsertion, before GlobalPlacement / DetailedPlacement)\n"
+        "set _blk [ord::get_db_block]\n"
+        "set _dbu [$_blk getDefUnits]\n"
+        "set _pinned_cnt 0\n"
+        "foreach _entry {\n" + "\n".join(entries) + "\n} {\n"
+        "    lassign $_entry _name _x _y _ori\n"
+        "    set _inst [$_blk findInst $_name]\n"
+        '    if {$_inst eq "NULL"} {\n'
+        "        regsub -all {([\\[\\]])} $_name {\\\\\\1} _esc\n"
+        "        set _inst [$_blk findInst $_esc]\n"
+        "    }\n"
+        '    if {$_inst eq "NULL"} {\n'
+        '        error "Pinned stdcell instance not found: $_name"\n'
+        "    }\n"
+        "    $_inst setOrient $_ori\n"
+        "    $_inst setLocation [expr {int(round($_x * $_dbu))}] [expr {int(round($_y * $_dbu))}]\n"
+        '    $_inst setPlacementStatus "FIRM"\n'
+        "    incr _pinned_cnt\n"
+        "}\n"
+        'puts "\\[INFO\\] Pinned $_pinned_cnt analog stdcells as FIRM."\n'
+    )
+    out_pdn_path.write_text(
+        base_pdn_path.read_text(encoding="utf-8") + tcl_block,
+        encoding="utf-8",
+    )
+    return out_pdn_path
 
 
 def _rewrite_dir_refs(obj: Any, src_dir: Path, dst_dir: Path) -> Any:
@@ -1281,7 +1453,22 @@ def generate_config(
     macros_cfg = cfg.setdefault("MACROS", {})
     for cell_name, insts in macros_by_cell.items():
         macros_cfg.setdefault(cell_name, {})["instances"] = insts
-    cfg["MANUAL_GLOBAL_PLACEMENTS"] = drv_placements
+    if target == "ishikai":
+        base_pdn_ref = base_cfg.get("PDN_CFG", "dir::pdn_cfg.tcl")
+        base_pdn_path = (
+            (base_path.parent / base_pdn_ref[len("dir::") :]).resolve()
+            if isinstance(base_pdn_ref, str) and base_pdn_ref.startswith("dir::")
+            else (ISHIKAI_DIR / "pdn_cfg.tcl").resolve()
+        )
+        out_pdn_path = _emit_ishikai_pdn_cfg(
+            base_pdn_path=base_pdn_path,
+            out_pdn_path=out_path.with_name("pdn_cfg.tcl"),
+            drv_placements=drv_placements,
+        )
+        cfg["PDN_CFG"] = f"dir::{out_pdn_path.name}"
+        cfg.pop("MANUAL_GLOBAL_PLACEMENTS", None)
+    else:
+        cfg["MANUAL_GLOBAL_PLACEMENTS"] = drv_placements
 
     if out_path.suffix == ".json":
         out_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
