@@ -115,15 +115,6 @@ async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) ->
     return opt_text, sv_file.read_text(encoding="utf-8")
 
 
-def _norm_sv(text: str) -> str:
-    seen: dict[str, str] = {}
-    return re.sub(
-        r"__\d+\b",
-        lambda m: seen.setdefault(m.group(0), f"__{len(seen)}"),
-        text,
-    )
-
-
 async def _benchmark_target(
     old_dir: Path, new_dir: Path, target: tuple[str, ...]
 ) -> dict[str, object]:
@@ -142,7 +133,8 @@ async def _benchmark_target(
 
     return {
         "target": target[0],
-        "sv_structurally_identical": _norm_sv(old_sv) == _norm_sv(new_sv),
+        "sv_identical": old_sv == new_sv,
+        "sv_lines_delta": len(new_sv.splitlines()) - len(old_sv.splitlines()),
         "opt_lines_old": len(old_opt.splitlines()),
         "opt_lines_new": len(new_opt.splitlines()),
         "opt_lines_delta": len(new_opt.splitlines()) - len(old_opt.splitlines()),
@@ -168,7 +160,7 @@ changelog_task = agent(
 bench_results, changelog = await asyncio.gather(bench_task, changelog_task)
 for r in bench_results:
     log(
-        f"{r['target']}: identical={r['sv_structurally_identical']} "
+        f"{r['target']}: sv_identical={r['sv_identical']} (sv_lines={r['sv_lines_delta']:+d}) "
         f"opt_lines={r['opt_lines_old']}->{r['opt_lines_new']} ({r['opt_lines_delta']:+d}) "
         f"mul_delta={r['mul_delta']:+d}"
     )

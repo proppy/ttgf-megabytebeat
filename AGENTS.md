@@ -6,7 +6,6 @@ Mixed-signal GF180MCU bytebeat synthesizer with two tapeout targets:
 
 ## Repo-wide invariants
 - **Hand-written HDL only**: Never generate `.x` or top-level `.v`/`.sv` wrappers from Python — refactor existing DSLX/Verilog directly. Python under `src/` is strictly for analog macro generators, PDK/EDA wrappers, and PnR config orchestration.
-- **Module ownership under `src/`**: `gf180.py` (PDK constants/models) · `analog.py` (generic DRC/LVS/PEX/ngspice/SPEF) · `dac.py` / `adc.py` (R-2R macro builders, PVT/MC, SPEF checks) · `chip.py` (floorplan/config) · `tools.py` (tool version checks).
 - **Local checks**: `uv run ruff check src ishikai test && uv run ruff format --check src ishikai test` and `uv run pytest`.
 - **Rules**: glob-scoped guardrails live in `.agents/rules/*.md`.
 - **Dynamic Workflows (`/run-workflow`)**:
