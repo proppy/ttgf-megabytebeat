@@ -68,7 +68,7 @@ inputs:
     type: string
     default: 'xls_fifo_wrapper'
   default-fifo-config:
-    description: optional textproto FifoConfigProto for channels without an explicit DSLX depth (e.g. 'depth: 0 bypass: true').
+    description: "optional textproto FifoConfigProto for channels without an explicit DSLX depth (e.g. 'depth: 0 bypass: true')."
     required: false
     type: string
     default: ''
