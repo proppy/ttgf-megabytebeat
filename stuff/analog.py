@@ -108,24 +108,44 @@ def add_m2_pin(
     direction: str,
     analog: bool = False,
     tech=gf180,
+    *,
+    draw_via1: bool = True,
+    antenna_gate_area: float | None = None,
+    antenna_diff_area: float | None = None,
+    cap_pf: float | None = None,
+    max_cap_pf: float | None = None,
 ) -> None:
-    """Drop a Via1 + 0.56 x 0.80 um Metal2 pin pad on `port` and attach LEF/Liberty/LVS metadata."""
+    """Drop a 0.56 x 0.80 um Metal2 pin pad (and optional Via1) on `port` with LEF/LIB/LVS metadata."""
     cx, cy = round(port.dx, 3), round(port.dy, 3)
-    box(c, cx - 0.13, cy - 0.13, cx + 0.13, cy + 0.13, tech.LAYER.via1)
-    box(c, cx - 0.20, cy - 0.20, cx + 0.20, cy + 0.20, tech.LAYER.metal1)
+    if draw_via1:
+        box(c, cx - 0.13, cy - 0.13, cx + 0.13, cy + 0.13, tech.LAYER.via1)
+        box(c, cx - 0.20, cy - 0.20, cx + 0.20, cy + 0.20, tech.LAYER.metal1)
     rect = (round(cx - 0.28, 3), round(cy - 0.40, 3), round(cx + 0.28, 3), round(cy + 0.40, 3))
     box(c, *rect, tech.LAYER.metal2)
     port.info["rect"] = rect
     port.info["direction"] = direction
     port.info["analog"] = analog
     port.info["layer"] = "Metal2"
+    if antenna_gate_area is not None:
+        port.info["antenna_gate_area"] = float(antenna_gate_area)
+    if antenna_diff_area is not None:
+        port.info["antenna_diff_area"] = float(antenna_diff_area)
+    if cap_pf is not None:
+        port.info["cap_pf"] = float(cap_pf)
+    if max_cap_pf is not None:
+        port.info["max_cap_pf"] = float(max_cap_pf)
     add_label(c, port.name, cx, cy, tech.LAYER.metal2_label)
-    # GF180MCU KLayout LVS binds metal2_label to disconnected metal2_ncap; also label M1 under Via1.
-    add_label(c, port.name, cx, cy, tech.LAYER.metal1_label)
+    if draw_via1:
+        # GF180MCU KLayout LVS binds metal2_label to disconnected metal2_ncap; also label M1 under Via1.
+        add_label(c, port.name, cx, cy, tech.LAYER.metal1_label)
+
+
+def _format_antenna_area(val: float) -> str:
+    return "0" if val == 0.0 else f"{val:.6f}"
 
 
 def export_lef(c: kf.DKCell, tech=gf180) -> str:
-    """Return OpenROAD CLASS BLOCK LEF abstract with Metal2 signal pins and M1-M2 obstructions."""
+    """Return OpenROAD CLASS BLOCK LEF abstract with signal/PG pins and M1-M3 obstructions."""
     layer = tech.LAYER
     cell_name = c.name
     total_w = float(c.info["width"])
@@ -137,9 +157,26 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
         return kdb.Region(kcell.begin_shapes_rec(lyr)).merged()
 
     pin_m2 = kdb.Region()
+    pin_m3 = kdb.Region()
     for p in c.ports:
-        pin_m2.insert(kdb.DBox(*p.info["rect"]).to_itype(dbu))
-    obs_m2 = _layer_reg(layer.metal2).not_interacting(pin_m2)
+        pin_lyr = p.info.get("layer", "Metal2")
+        reg_box = kdb.DBox(*p.info["rect"]).to_itype(dbu)
+        if pin_lyr == "Metal2":
+            pin_m2.insert(reg_box)
+        elif pin_lyr == "Metal3":
+            pin_m3.insert(reg_box)
+    pg_pins: list[dict] = list(c.info.get("pg_pins") or [])
+    for pg in pg_pins:
+        pg_lyr = pg.get("layer", "Metal3")
+        for r in pg["rects"]:
+            reg_box = kdb.DBox(*r).to_itype(dbu)
+            if pg_lyr == "Metal2":
+                pin_m2.insert(reg_box)
+            elif pg_lyr == "Metal3":
+                pin_m3.insert(reg_box)
+
+    obs_m2 = _layer_reg(layer.metal2) - pin_m2
+    obs_m3 = (_layer_reg(layer.metal3) - pin_m3) if hasattr(layer, "metal3") else kdb.Region()
 
     lines = [
         "VERSION 5.7 ;",
@@ -160,12 +197,14 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
             f"    DIRECTION {direction} ;",
             "    USE SIGNAL ;",
         ]
-        # Poly resistors (ppolyf_u_1k_6p0) sit on STI field oxide with zero gate oxide and
-        # zero active diffusion; declare explicit 0 areas to clear Odb.CheckMacroAntennaProperties.
+        # Declare explicit antenna gate/diff areas (0 for STI poly resistors, foundry LEF areas
+        # for active stdcell gates/drains) to clear Odb.CheckMacroAntennaProperties.
         if direction in ("INPUT", "INOUT"):
-            lines.append("    ANTENNAGATEAREA 0 ;")
+            gate_area = float(p.info.get("antenna_gate_area", 0.0))
+            lines.append(f"    ANTENNAGATEAREA {_format_antenna_area(gate_area)} ;")
         if direction in ("OUTPUT", "INOUT"):
-            lines.append("    ANTENNADIFFAREA 0 ;")
+            diff_area = float(p.info.get("antenna_diff_area", 0.0))
+            lines.append(f"    ANTENNADIFFAREA {_format_antenna_area(diff_area)} ;")
         lines += [
             "    PORT",
             f"      LAYER {p.info.get('layer', 'Metal2')} ;",
@@ -173,12 +212,36 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
             "    END",
             f"  END {p.name}",
         ]
+    for pg in pg_pins:
+        pg_name = pg["name"]
+        pg_use = str(pg["use"]).upper()
+        pg_lyr = pg.get("layer", "Metal3")
+        pg_shape = str(pg.get("shape", "STRIPE")).upper()
+        lines += [
+            f"  PIN {pg_name}",
+            "    DIRECTION INOUT ;",
+            f"    USE {pg_use} ;",
+            f"    SHAPE {pg_shape} ;",
+            "    PORT",
+            f"      LAYER {pg_lyr} ;",
+            *[
+                f"        RECT {x0:.3f} {y0:.3f} {x1:.3f} {y1:.3f} ;"
+                for x0, y0, x1, y1 in pg["rects"]
+            ],
+            "    END",
+            f"  END {pg_name}",
+        ]
     lines.append("  OBS")
-    for lyr_label, reg in (
+    obs_layers: list[tuple[str, kdb.Region]] = [
         ("Metal1", _layer_reg(layer.metal1)),
         ("Via1", _layer_reg(layer.via1)),
         ("Metal2", obs_m2),
-    ):
+    ]
+    if hasattr(layer, "via2"):
+        obs_layers.append(("Via2", _layer_reg(layer.via2)))
+    if hasattr(layer, "metal3"):
+        obs_layers.append(("Metal3", obs_m3))
+    for lyr_label, reg in obs_layers:
         if not reg.is_empty():
             lines.append(f"      LAYER {lyr_label} ;")
             for poly in reg.each():
@@ -201,7 +264,9 @@ def export_lib(c: kf.DKCell) -> str:
         m = re.fullmatch(r"(.+)\[(\d+)\]", p.name)
         direction = str(p.info["direction"]).lower()
         is_analog = bool(p.info.get("analog", False))
-        cap = 0.0 if direction == "output" else 0.003
+        default_cap = 0.0 if direction == "output" else 0.003
+        cap = float(p.info.get("cap_pf", default_cap))
+        max_cap = p.info.get("max_cap_pf")
         if m:
             bname, idx = m.group(1), int(m.group(2))
             if bname not in buses:
@@ -210,12 +275,22 @@ def export_lib(c: kf.DKCell) -> str:
                     "direction": direction,
                     "analog": is_analog,
                     "cap": cap,
+                    "max_cap": max_cap,
                 }
                 entries.append(("bus", bname, buses[bname]))
             buses[bname]["indices"].append(idx)
         else:
             entries.append(
-                ("pin", p.name, {"direction": direction, "analog": is_analog, "cap": cap})
+                (
+                    "pin",
+                    p.name,
+                    {
+                        "direction": direction,
+                        "analog": is_analog,
+                        "cap": cap,
+                        "max_cap": max_cap,
+                    },
+                )
             )
 
     lines = [
@@ -268,6 +343,8 @@ def export_lib(c: kf.DKCell) -> str:
         if meta["analog"]:
             lines.append("      is_analog : true;")
         lines.append(f"      capacitance : {meta['cap']};")
+        if meta["max_cap"] is not None:
+            lines.append(f"      max_capacitance : {float(meta['max_cap'])};")
         lines.append("    }")
     lines += ["  }", "}", ""]
     return "\n".join(lines)
@@ -317,9 +394,15 @@ def export_spice(nl, cell_name: str, pins: list[str], tech=gf180) -> str:
 
 
 def emit_macro(
-    s: kf.DSchematic, cell: kf.DKCell, pins: list[str], out_dir: Path, tech=gf180
+    s: kf.DSchematic | None,
+    cell: kf.DKCell,
+    pins: list[str],
+    out_dir: Path,
+    tech=gf180,
+    *,
+    spice_text: str | None = None,
 ) -> tuple[Path, Path, Path, Path]:
-    """Write GDS, LEF, Liberty, and LVS/ngspice SPICE netlist for a passive analog macro."""
+    """Write GDS, LEF, Liberty, and LVS/ngspice SPICE netlist for a custom analog macro."""
     out_dir.mkdir(parents=True, exist_ok=True)
     gds = out_dir / f"{cell.name}.gds"
     lef = out_dir / f"{cell.name}.lef"
@@ -328,7 +411,11 @@ def emit_macro(
     cell.write(gds, set_meta_data=False)
     lef.write_text(export_lef(cell, tech=tech))
     lib.write_text(export_lib(cell))
-    spice.write_text(export_spice(s.netlist(), cell.name, pins=pins, tech=tech))
+    if spice_text is not None:
+        spice.write_text(spice_text)
+    else:
+        assert s is not None, "emit_macro requires either `s` (DSchematic) or `spice_text`"
+        spice.write_text(export_spice(s.netlist(), cell.name, pins=pins, tech=tech))
     return gds, lef, lib, spice
 
 
@@ -357,15 +444,39 @@ def run_klayout_drc(
 
 
 def run_klayout_lvs(
-    gds_path: Path, spice_path: Path, run_dir: Path, topcell: str, pins: list[str], tech=gf180
+    gds_path: Path,
+    spice_path: Path,
+    run_dir: Path,
+    topcell: str,
+    pins: list[str],
+    tech=gf180,
+    *,
+    pdk_root: Path | None = None,
 ) -> LvsResult:
-    """Run PDK KLayout LVS script and return structured `LvsResult` with extracted pin names."""
+    """Run PDK KLayout LVS script and return structured `LvsResult` with extracted pin names.
+
+    If `spice_path` instantiates GF180MCU standard cells (`<SC_LIB>__*`), automatically prepends
+    their CDL subcircuit definitions into `run_dir/<topcell>_lvs.cdl` so KLayout LVS flattens and
+    verifies every transistor alongside the poly resistors.
+    """
+    netlist_for_lvs = spice_path
+    spice_text = spice_path.read_text(encoding="utf-8")
+    sc_refs = sorted(set(re.findall(rf"\b({re.escape(tech.SC_LIB)}__\w+)\b", spice_text)))
+    if sc_refs:
+        sc_cdl = tech.sc_pdk_files(pdk_root)[2]
+        if not sc_cdl.is_file():
+            raise FileNotFoundError(f"Missing GF180MCU stdcell CDL for LVS: {sc_cdl}")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        netlist_for_lvs = run_dir / f"{topcell}_lvs.cdl"
+        cdl_defs = tech.extract_sc_subckts(sc_cdl.read_text(encoding="utf-8"), sc_refs)
+        netlist_for_lvs.write_text(cdl_defs + "\n" + spice_text, encoding="utf-8")
+
     res = subprocess.run(
         [
             sys.executable,
             str(tech.LVS_SCRIPT),
             f"--layout={gds_path}",
-            f"--netlist={spice_path}",
+            f"--netlist={netlist_for_lvs}",
             f"--topcell={topcell}",
             f"--run_dir={run_dir}",
             *tech.LVS_ARGS,
@@ -390,15 +501,158 @@ def run_klayout_lvs(
     )
 
 
-def spice_to_ngspice(spice_path: Path, tech=gf180) -> str:
-    """Translate poly resistors in an LVS-verified passive `.spice` subckt to ngspice X-calls."""
+_FOLDABLE_FET_RE = re.compile(
+    r"^(\s*)([MX])(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+"
+    r"(nfet_06v0|pfet_06v0|nfet_05v0|pfet_05v0|nmos_6p0|pmos_6p0)\b(.*)$",
+    re.I,
+)
+_SPICE_KV_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
+_FOLDABLE_FET_KEYS = frozenset({"w", "l", "ad", "as", "pd", "ps", "m"})
+
+
+def fold_parallel_fets(spice_text: str) -> str:
+    """Losslessly fold identical parallel BSIM3v3 MOSFET fingers inside `.subckt` blocks into `m=N`.
+
+    Preserves exact total `m` and exact total drain/source diffusion area and perimeter
+    (`ad*m`, `as*m`, `pd*m`, `ps*m`), accounting for canonical drain/source node ordering.
+    Devices carrying non-foldable parameters (e.g. `par`, `nf`, `delvto`, `sa`, `sb`) are left
+    untouched. Used by `spice_to_ngspice` so Magic PEX flat stdcell extracts (e.g. 20-finger
+    `clkbuf_20` drivers) simulate identically at 5-10x lower matrix size.
+    """
+    lines = _unfold_spice_lines(spice_text)
+    out: list[str] = []
+    in_subckt = False
+    buf: list[str] = []
+
+    def _flush(block: list[str]) -> list[str]:
+        groups: dict[tuple, list] = {}
+        order: list[tuple[str, object]] = []
+        for line in block:
+            m = _FOLDABLE_FET_RE.match(line)
+            if not m:
+                order.append(("raw", line))
+                continue
+            indent, kind, name, d, g, s, b, model, tail = m.groups()
+            kvs = {k.lower(): v for k, v in _SPICE_KV_RE.findall(tail)}
+            if not ({"w", "l"} <= set(kvs)) or not (set(kvs) <= _FOLDABLE_FET_KEYS):
+                order.append(("raw", line))
+                continue
+            swapped = d.lower() > s.lower()
+            d_can, s_can = (s, d) if swapped else (d, s)
+            w_m = parse_spice_length_m(kvs["w"])
+            l_m = parse_spice_length_m(kvs["l"])
+            m_val = float(kvs.get("m", "1"))
+            ad = parse_spice_length_m(kvs["ad"]) if "ad" in kvs else 0.0
+            as_ = parse_spice_length_m(kvs["as"]) if "as" in kvs else 0.0
+            pd = parse_spice_length_m(kvs["pd"]) if "pd" in kvs else 0.0
+            ps = parse_spice_length_m(kvs["ps"]) if "ps" in kvs else 0.0
+            if swapped:
+                ad, as_ = as_, ad
+                pd, ps = ps, pd
+            key = (
+                kind.upper(),
+                model.lower(),
+                d_can.lower(),
+                g.lower(),
+                s_can.lower(),
+                b.lower(),
+                round(w_m * 1e9),
+                round(l_m * 1e9),
+            )
+            if key not in groups:
+                groups[key] = [
+                    indent,
+                    kind,
+                    name,
+                    d_can,
+                    g,
+                    s_can,
+                    b,
+                    model,
+                    kvs["w"],
+                    kvs["l"],
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    False,
+                ]
+                order.append(("grp", key))
+            rec = groups[key]
+            rec[10] += m_val
+            rec[11] += ad * m_val
+            rec[12] += as_ * m_val
+            rec[13] += pd * m_val
+            rec[14] += ps * m_val
+            if any(k in kvs for k in ("ad", "as", "pd", "ps")):
+                rec[15] = True
+
+        res: list[str] = []
+        for tag, payload in order:
+            if tag == "raw":
+                res.append(payload)  # type: ignore[arg-type]
+            else:
+                (
+                    indent,
+                    kind,
+                    name,
+                    d,
+                    g,
+                    s,
+                    b,
+                    model,
+                    w_s,
+                    l_s,
+                    mtot,
+                    ad_s,
+                    as_s,
+                    pd_s,
+                    ps_s,
+                    has_diff,
+                ) = groups[payload]  # type: ignore[index]
+                parts = [f"{indent}{kind}{name} {d} {g} {s} {b} {model}"]
+                if has_diff:
+                    parts.append(
+                        f"ad={ad_s / mtot:.6g} pd={pd_s / mtot:.6g} "
+                        f"as={as_s / mtot:.6g} ps={ps_s / mtot:.6g}"
+                    )
+                parts.append(f"w={w_s} l={l_s}")
+                if mtot != 1.0:
+                    parts.append(f"m={mtot:g}")
+                res.append(" ".join(parts))
+        return res
+
+    for line in lines:
+        if re.match(r"^\s*\.subckt\b", line, re.I):
+            in_subckt = True
+            out.append(line)
+            buf = []
+        elif re.match(r"^\s*\.ends\b", line, re.I) and in_subckt:
+            out.extend(_flush(buf))
+            out.append(line)
+            in_subckt = False
+            buf = []
+        elif in_subckt:
+            buf.append(line)
+        else:
+            out.append(line)
+    if buf:
+        out.extend(buf)
+    suffix = "\n" if spice_text.endswith("\n") else ""
+    return "\n".join(out) + suffix
+
+
+def spice_to_ngspice(spice_path: Path, tech=gf180, *, fold_fets: bool = True) -> str:
+    """Translate poly resistors in an LVS-verified `.spice` subckt to ngspice X-calls."""
     res_pat = re.escape(tech.RES_MODEL)
-    return re.sub(
+    text = re.sub(
         rf"^RR_(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+({res_pat})\s+W=(\S+)\s+L=(\S+)",
         r"XRR_\1 \2 \3 \4 \5 r_width=\6 r_length=\7",
         spice_path.read_text(),
         flags=re.M,
     )
+    return fold_parallel_fets(text) if fold_fets else text
 
 
 def normalize_magic_pex_spice(
@@ -406,16 +660,21 @@ def normalize_magic_pex_spice(
 ) -> tuple[str, int, int, int]:
     """Normalize Magic `-f ngspice` PEX subcircuit to canonical `pins` order with DC-safe caps."""
     txt = re.sub(r"\bVSUBS\b", "VSS", raw_spice)
-    subckt_hdr = f".subckt {cell_name} {' '.join(pins)}"
-    txt, n_hdr = re.subn(
-        rf"^\.subckt\s+{re.escape(cell_name)}\b[^\n]*(?:\n\+[^\n]*)*",
-        subckt_hdr,
-        txt,
-        count=1,
+    hdr_re = re.compile(
+        rf"^\.subckt\s+{re.escape(cell_name)}\b([^\n]*(?:\n\+[^\n]*)*)",
         flags=re.M | re.I,
     )
-    if n_hdr != 1:
+    m_hdr = hdr_re.search(txt)
+    if m_hdr is None:
         raise ValueError(f"Magic PEX output missing `.subckt {cell_name}` header")
+    raw_pins = re.sub(r"\r?\n\+\s*", " ", m_hdr.group(1)).split()
+    if set(raw_pins) != set(pins):
+        raise ValueError(
+            f"Magic PEX pin mismatch on {cell_name}: "
+            f"extracted={sorted(raw_pins)} vs expected={sorted(pins)}"
+        )
+    subckt_hdr = f".subckt {cell_name} {' '.join(pins)}"
+    txt = txt[: m_hdr.start()] + subckt_hdr + txt[m_hdr.end() :]
 
     dc_nodes = set(pins)
     cap_nodes: set[str] = set()
@@ -431,7 +690,16 @@ def normalize_magic_pex_spice(
         parts = clean.split()
         if parts:
             head = parts[0].upper()
-            if head.startswith(("X", "R")) and len(parts) >= 3:
+            if head.startswith("M") and len(parts) >= 6:
+                dc_nodes.update(parts[1:5])
+                n_res += 1
+            elif head.startswith("X") and len(parts) >= 4:
+                # Collect all positional terminal tokens before model name / key=val params.
+                non_kv = [tok for tok in parts[1:] if "=" not in tok]
+                if len(non_kv) >= 2:
+                    dc_nodes.update(non_kv[:-1])
+                n_res += 1
+            elif head.startswith("R") and len(parts) >= 3:
                 dc_nodes.update(parts[1:3])
                 n_res += 1
             elif head.startswith("C") and len(parts) >= 4:

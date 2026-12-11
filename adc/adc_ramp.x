@@ -129,6 +129,47 @@ impl AdcState {
     }
 }
 
+// Standalone 4x 4-bit ramp ADC proc mirroring `AdcRamp8b` (16-step sweep = 2.000 kHz at 32 kHz).
+// Drives registered `params_4b_s` (`{p3, p2, p1, p0}`, reset default `0x0a2a`).
+pub proc AdcRamp4b {
+    en_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
+    params_4b_s: chan<u16> out,
+    adc: AdcState4b,
+    params: u16,
+}
+
+impl AdcRamp4b {
+    pub fn new(
+        en_r: chan<bool> in,
+        adc_in_r: chan<u4[4]> in,
+        params_4b_s: chan<u16> out,
+    ) -> Self {
+        Self {
+            en_r,
+            adc_in_r,
+            params_4b_s,
+            adc: AdcState4b::new(),
+            params: u16:0x0a2a,
+        }
+    }
+
+    fn next(self) {
+        let adc = read(self.adc);
+        let params_reg = read(self.params);
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
+        let tok = join(tok_e, tok_a);
+
+        let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
+        let next_params = if adc_vld { adc_params } else { params_reg };
+
+        send(tok, self.params_4b_s, params_reg);
+        write(self.adc, next_adc);
+        write(self.params, next_params);
+    }
+}
+
 // Standalone 4x 8-bit ramp ADC proc clocked on `gclk_adc` (320.000 kHz).
 // Drives registered `params_8b_s` (`{p3, p2, p1, p0}`) for pure FF-to-FF `gclk_adc -> gclk`
 // synchronous crossing (initial latency: 257 ticks to observe Sweep 1, then every 256 ticks).
@@ -407,6 +448,63 @@ impl AdcRamp8bProcTest {
         let tok = send(tok, self.adc_in_s, u8[4]:[0x12, 0x34, 0x56, 0x78]);
         let (tok, got_reacq) = recv(tok, self.params_8b_r);
         assert_eq(got_reacq, u32:0x78_56_34_12);
+
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+proc AdcRamp4bProcTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    params_4b_r: chan<u16> in,
+}
+
+impl AdcRamp4bProcTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (params_4b_s, params_4b_r) = chan<u16>("params_4b");
+        AdcRamp4b::new(en_r, adc_in_r, params_4b_s).spawn();
+        Self { terminator, en_s, adc_in_s, params_4b_r }
+    }
+
+    fn next(self) {
+        // Sweep 1: ticks 0..15 with [2, 5, 8, 11]; registered output holds default 0x0a2a.
+        let tok = for (_, tok): (u32, token) in u32:0..u32:16 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[2, 5, 8, 11]);
+            let (tok, got) = recv(tok, self.params_4b_r);
+            assert_eq(got, u16:0x0a2a);
+            tok
+        }(join());
+
+        // Tick 16 commits Sweep 1 (0xb852) while capturing step 0 of Sweep 2 [15, 0, 7, 3].
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 7, 3]);
+        let (tok, got16) = recv(tok, self.params_4b_r);
+        assert_eq(got16, u16:0x0a2a);
+
+        // Ticks 17..31 observe Sweep 1 (0xb852) while sweeping steps 1..15 of Sweep 2.
+        let tok = for (_, tok): (u32, token) in u32:1..u32:16 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 7, 3]);
+            let (tok, got) = recv(tok, self.params_4b_r);
+            assert_eq(got, u16:0xb852);
+            tok
+        }(tok);
+
+        // Tick 32 commits Sweep 2 (0x370f); Tick 33 observes Sweep 2.
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
+        let (tok, got32) = recv(tok, self.params_4b_r);
+        assert_eq(got32, u16:0xb852);
+
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
+        let (tok, got33) = recv(tok, self.params_4b_r);
+        assert_eq(got33, u16:0x370f);
 
         send(tok, self.terminator, true);
     }

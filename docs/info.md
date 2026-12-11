@@ -42,7 +42,7 @@ Extended Play of some of the 2011's BYTEBEAT greatest hits on-a-chip:
 
 ## How it works
 
-The unified XLS core runs single-cycle at `32.000 kHz` (`31.25 µs` period, zero multicycle SDC), digitizing 4× analog CV inputs (`a = ua[0]`, `b = ua[1]`, `c = ua[2]`, `d = ua[3]`) via four on-chip **4-bit resistive-summing ramp ADCs** (`r2r_ladder_4bit_sum`, `16`-step ramp → `2.000 kHz` parameter refresh) and computing 5 concurrent 8-bit PCM bytebeat streams at exact `8.000 kHz` (`32.000 kHz / 4`):
+The unified XLS core runs single-cycle at `32.000 kHz` (`31.25 µs` period, zero multicycle SDC), digitizing 4× analog CV inputs (`a = ua[0]`, `b = ua[1]`, `c = ua[2]`, `d = ua[3]`) via four on-chip self-contained **4-bit resistive-summing ramp ADCs** (`sc_adc_ramp_1ch_4b`, `16`-step ramp → `2.000 kHz` parameter refresh) and computing 5 concurrent 8-bit PCM bytebeat streams at exact `8.000 kHz` (`32.000 kHz / 4`):
 
 | Track (`ui` sel) | Formula (4-bit LUT-quantized knobs) | Canonical Knobs |
 | ---------------- | ----------------------------------- | --------------- |

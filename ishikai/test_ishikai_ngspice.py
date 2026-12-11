@@ -38,7 +38,7 @@ import dac  # noqa: E402
 from stuff import analog, chip, gf180  # noqa: E402
 
 TRACKS = 8
-ADC8_CELL_NAME = "r2r_ladder_8bit_sum"
+ADC8_CELL_NAME = adc.CELL_NAME_8B
 # Expected Eurorack divider gain: R_load / (R_dac_out + R_prot + R_load) = 100k / (20.70k + 1k + 100k)
 EURO_GAIN = 100_000.0 / (20_700.0 + 1_000.0 + 100_000.0)
 EURO_LSB_V = (4.9803 * EURO_GAIN) / 255.0
@@ -418,16 +418,31 @@ def _resolve_or_build_ladder_spice(
         loc = " or ".join(str(d) for d in dirs)
         raise FileNotFoundError(f"Missing {cell_name}.pex.spice (or .spice) in {loc}")
     out_spice = work_dir / f"{cell_name}.spice"
-    out_spice.write_text(
-        _emit_schematic_r2r_spice(
-            bits=bits,
-            l_1r=l_1r,
-            l_2r=l_2r,
-            w=w,
-            sum_res=sum_res,
-            cell_name=cell_name,
+    if sum_res:
+        _, _, _, _, _, pins = adc.macro._adc_defaults(bits)
+        out_spice.write_text(
+            adc.macro._build_adc_schematic_spice(
+                bits=bits,
+                cell_name=cell_name,
+                pins=pins,
+                l_1r=l_1r,
+                l_2r=l_2r,
+                w=w,
+            ),
+            encoding="utf-8",
         )
-    )
+    else:
+        out_spice.write_text(
+            _emit_schematic_r2r_spice(
+                bits=bits,
+                l_1r=l_1r,
+                l_2r=l_2r,
+                w=w,
+                sum_res=False,
+                cell_name=cell_name,
+            ),
+            encoding="utf-8",
+        )
     return out_spice
 
 
@@ -576,7 +591,7 @@ def _build_verilator_cosim_so(
     adc_insts = chip.find_adc_macro_instances(core_v, "u_dut.u_megabytebeat")
     if not adc_insts:
         raise RuntimeError(f"No sc_adc_ramp_1ch_4b instances found in {core_v}")
-    adc0_inst = adc_insts[0].removesuffix(".u_r2r")
+    adc0_inst = adc_insts[0]
 
     dac_insts = chip.find_dac_macro_instances(core_v, "u_dut.u_megabytebeat")
     if len(dac_insts) < TRACKS:
@@ -584,10 +599,10 @@ def _build_verilator_cosim_so(
 
     m_adc8 = re.search(r"\badc_ramp_8b\s+(\w+)\s*\(", macro_sv)
     adc8_top_inst = f"u_dut.{m_adc8.group(1)}" if m_adc8 else "u_dut.u_adc_ramp_8b"
-    adc8_insts = chip._find_macro_instances(adc8_v, adc8_top_inst, "sc_adc_ramp_1ch_8b")
+    adc8_insts = chip.find_adc8_macro_instances(adc8_v, adc8_top_inst)
     if not adc8_insts:
         raise RuntimeError(f"No sc_adc_ramp_1ch_8b instances found in {adc8_v}")
-    adc8_0_inst = adc8_insts[0].removesuffix(".u_r2r")
+    adc8_0_inst = adc8_insts[0]
 
     defines = [
         "`define SIM 1",
@@ -613,9 +628,7 @@ def _build_verilator_cosim_so(
                 adc8_v.read_text(),
                 core_v.read_text(),
                 (ADC_DIR / "sc_adc_ramp_1ch_4b.v").read_text(),
-                (ADC_DIR / "r2r_ladder_4bit_sum.v").read_text(),
                 (ADC_DIR / "sc_adc_ramp_1ch_8b.v").read_text(),
-                (ADC_DIR / "r2r_ladder_8bit_sum.v").read_text(),
                 (DAC_DIR / "sc_r2r_dac_8bit.v").read_text(),
                 (DAC_DIR / "r2r_ladder_8bit.v").read_text(),
             ]

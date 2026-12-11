@@ -72,7 +72,6 @@ class _FakeHier(HierarchyObject):
 def _write_synthetic_3bank_spef(
     path: Path,
     *,
-    adc8_ch2_vsum_r: float = 12.5,
     adc4_in_r: tuple[float, ...] = (8.5, 8.5, 8.5, 8.5),
     dac8_out_r: tuple[float, ...] = (11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0),
     adc8_in_r: tuple[float, ...] = (10.5, 10.5, 10.5, 10.5),
@@ -103,11 +102,6 @@ def _write_synthetic_3bank_spef(
 
     for ch in range(4):
         _add_net(f"ua[{ch}]", adc4_in_r[ch], 0.12)
-        pfx = f"u_megabytebeat.adc4_{ch}_inst"
-        _add_net(f"{pfx}.term_drv", 6.0, 0.08)
-        _add_net(f"{pfx}.vsum", 14.0, 0.09)
-        for b in range(4):
-            _add_net(f"{pfx}.in_drv[{b}]", 7.2 + 0.1 * b, 0.05)
 
     for ch in range(8):
         _add_net(f"ua[{4 + ch}]", dac8_out_r[ch], 0.18)
@@ -118,11 +112,6 @@ def _write_synthetic_3bank_spef(
 
     for ch in range(4):
         _add_net(f"ua[{12 + ch}]", adc8_in_r[ch], 0.15)
-        pfx = f"u_adc_ramp_8b.adc8_{ch}_inst"
-        _add_net(f"{pfx}.term_drv", 6.2, 0.08)
-        _add_net(f"{pfx}.vsum", adc8_ch2_vsum_r if ch == 2 else 12.5, 0.11)
-        for b in range(8):
-            _add_net(f"{pfx}.in_drv[{b}]", 8.0 + 0.2 * b, 0.07)
 
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
@@ -176,26 +165,24 @@ def test_sdc_dual_generated_clocks_stagger_parity() -> None:
 
 
 def test_config_yaml_dont_touch_regex() -> None:
-    """Verify `RSZ_DONT_TOUCH_RX` protects 8-bit ADC analog cells/nets without matching ICGs/pre-buffers."""
+    """Verify `RSZ_DONT_TOUCH_RX` protects DAC analog cells/nets + `ua[*]` without matching ICGs/ADC digital pins."""
     cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
     rx = re.compile(cfg["RSZ_DONT_TOUCH_RX"])
     for name in (
-        "u_adc_ramp_8b.ch0.u_tiel",
-        "u_adc_ramp_8b.ch0.u_tiel_cmp",
-        "u_adc_ramp_8b.ch0.u_term",
-        "u_adc_ramp_8b.ch0.gen_drv[7].u_buf",
-        "u_adc_ramp_8b.ch0.u_cmp",
-        "u_adc_ramp_8b.ch0.u_inv_cmp",
-        "u_adc_ramp_8b.ch0.u_r2r",
-        "u_adc_ramp_8b.ch0.vsum",
-        "u_adc_ramp_8b.ch0.in_drv[7]",
-        "u_adc_ramp_8b.ch0.term_drv",
+        "u_megabytebeat.dac0.u_tiel",
+        "u_megabytebeat.dac0.u_term",
+        "u_megabytebeat.dac0.gen_drv[7].u_buf",
+        "u_megabytebeat.dac0.u_r2r",
+        "u_megabytebeat.dac0.in_drv[7]",
+        "u_megabytebeat.dac0.term_drv",
+        "u_tieh",
+        "u_bufh",
+        "u_bufl",
         "ua[12]",
     ):
         assert rx.match(name), f"RSZ_DONT_TOUCH_RX failed to protect {name!r}"
     for name in (
-        "u_adc_ramp_8b.ch0.gen_drv[7].u_pre",
-        "u_adc_ramp_8b.ch0.u_post",
+        "u_adc_ramp_8b.ch0.step[7]",
         "u_adc_ramp_8b.ch0.cmp",
         "u_icg",
         "u_icg_adc",
@@ -209,7 +196,7 @@ def test_config_yaml_dont_touch_regex() -> None:
 
 
 def test_spef_3bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
-    """Verify 4b ADC, 8b ADC, and 8b DAC SPEF checkers disambiguate 3 banks and isolate faults."""
+    """Verify 4b ADC, 8b ADC, and 8b DAC SPEF checkers validate 3 banks and isolate faults."""
     good = _write_synthetic_3bank_spef(tmp_path / "good.spef")
     assert dac.check_dac_parasitics(
         good, channels=8, out_nets=tuple(f"ua[{4 + i}]" for i in range(8))
@@ -221,11 +208,13 @@ def test_spef_3bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
         good, channels=4, bits=8, in_nets=("ua[12]", "ua[13]", "ua[14]", "ua[15]")
     ).ok
 
-    bad = _write_synthetic_3bank_spef(tmp_path / "bad_vsum.spef", adc8_ch2_vsum_r=250.0)
+    bad = _write_synthetic_3bank_spef(
+        tmp_path / "bad_adc8_in.spef", adc8_in_r=(10.5, 10.5, 250.0, 10.5)
+    )
     adc8_res = adc.check_adc_parasitics(
         bad, channels=4, bits=8, in_nets=("ua[12]", "ua[13]", "ua[14]", "ua[15]")
     )
-    assert not adc8_res.ok and any("vsum" in v for v in adc8_res.violations)
+    assert not adc8_res.ok and any("ua[14]" in v for v in adc8_res.violations)
     assert dac.check_dac_parasitics(
         bad, channels=8, out_nets=tuple(f"ua[{4 + i}]" for i in range(8))
     ).ok
@@ -261,16 +250,16 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
     macros_by_cell, drv_placements = chip.plan_ishikai_placements(
         core_stub, base_cfg, ISHIKAI_DIR / "pin_order.cfg", adc8_verilog_path=adc8_stub
     )
-    assert len(macros_by_cell["r2r_ladder_4bit_sum"]) == 4
-    assert len(macros_by_cell["r2r_ladder_8bit_sum"]) == 4
-    assert len(macros_by_cell["r2r_ladder_8bit"]) == 8
-    assert len(drv_placements) >= 108
+    assert len(macros_by_cell[chip.ADC_CELL_NAME]) == 4
+    assert len(macros_by_cell[chip.ADC8_CELL_NAME]) == 4
+    assert len(macros_by_cell[chip.DAC_CELL_NAME]) == 8
+    assert len(drv_placements) == 72  # 8x passive East DACs * 9 clkbuf_20 drivers (0 ADC stdcells)
 
     core_x0, core_y0, core_x1, core_y1 = base_cfg["CORE_AREA"]
     dims = {
-        "r2r_ladder_4bit_sum": (28.00, 15.12),
-        "r2r_ladder_8bit_sum": (70.00, 26.32),
-        "r2r_ladder_8bit": (70.00, 26.32),
+        chip.ADC_CELL_NAME: (chip.ADC_MACRO_W, chip.ADC_MACRO_H),
+        chip.ADC8_CELL_NAME: (chip.ADC8_MACRO_W, chip.ADC8_MACRO_H),
+        chip.DAC_CELL_NAME: (chip.DAC_MACRO_W, chip.DAC_MACRO_H),
     }
     boxes: list[tuple[str, float, float, float, float]] = []
     for cell, inst_map in macros_by_cell.items():
@@ -279,6 +268,12 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
             x, y = info["location"]
             assert core_x0 <= x and x + w <= core_x1, f"{path} out of X bounds"
             assert core_y0 <= y and y + h <= core_y1, f"{path} out of Y bounds"
+            if cell in (chip.ADC_CELL_NAME, chip.ADC8_CELL_NAME):
+                assert info["orientation"] == "FN", f"West ADC {path} must face West (FN)"
+                # Must straddle Metal4 PDN stripe pair 0 ([46.32, 56.32]) cleanly
+                assert x + 0.84 <= 46.32 and x + w - 0.84 >= 56.32, (
+                    f"{path} [{x:.2f}, {x + w:.2f}] misses Metal4 PDN stripe pair 0 [46.32, 56.32]"
+                )
             boxes.append((path, x, y, x + w, y + h))
     for i in range(len(boxes)):
         n1, x1a, y1a, x1b, y1b = boxes[i]
@@ -288,31 +283,24 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
                 f"Overlapping macros: {n1} vs {n2}"
             )
 
-    # Guard against greedy bay starvation pushing `u_term` / drivers past the 60 Ohm SPEF budget.
-    for cell in ("r2r_ladder_8bit", "r2r_ladder_8bit_sum"):
-        for path, info in macros_by_cell[cell].items():
-            mx, my = info["location"]
-            ori = info["orientation"]
-            pin_x = (
-                chip.ADC8_MACRO_W - chip.ADC8_IN_PIN_X
-                if ori == "FN"
-                else (chip.ADC8_IN_PIN_X if cell == "r2r_ladder_8bit_sum" else chip.DAC_IN_PIN_X)
-            )
-            px = mx + pin_x
-            pref = path.removesuffix(".u_r2r")
-            for suf, yoff in [("u_term", 1.96)] + [
-                (f"gen_drv[{b}].u_buf", 4.76 + 2.80 * b) for b in range(8)
-            ]:
-                di = drv_placements[f"{pref}.{suf}"]
-                x, y = di["location"]
-                flip_x = di["orientation"] in ("S", "FN")
-                zx0 = x + (chip.CLKBUF20_W - 33.13) if flip_x else x + 12.74
-                zx1 = x + (chip.CLKBUF20_W - 12.74) if flip_x else x + 33.13
-                dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
-                dy = abs((y + 1.96) - (my + yoff))
-                dist = dx + dy
-                limit = 25.0 if suf == "u_term" else 45.0
-                assert dist < limit, f"{pref}.{suf} Z-pin dist {dist:.1f} um >= {limit} um"
+    # Guard against greedy bay starvation pushing DAC `u_term` / drivers past the 60 Ohm SPEF budget.
+    for path, info in macros_by_cell[chip.DAC_CELL_NAME].items():
+        mx, my = info["location"]
+        px = mx + chip.DAC_IN_PIN_X
+        pref = path.removesuffix(".u_r2r")
+        for suf, yoff in [("u_term", 1.96)] + [
+            (f"gen_drv[{b}].u_buf", 4.76 + 2.80 * b) for b in range(8)
+        ]:
+            di = drv_placements[f"{pref}.{suf}"]
+            x, y = di["location"]
+            flip_x = di["orientation"] in ("S", "FN")
+            zx0 = x + (chip.CLKBUF20_W - 33.13) if flip_x else x + 12.74
+            zx1 = x + (chip.CLKBUF20_W - 12.74) if flip_x else x + 33.13
+            dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
+            dy = abs((y + 1.96) - (my + yoff))
+            dist = dx + dy
+            limit = 25.0 if suf == "u_term" else 45.0
+            assert dist < limit, f"{pref}.{suf} Z-pin dist {dist:.1f} um >= {limit} um"
 
     # Verify generate_config emits FIRM stdcell pinning via pdn_cfg.tcl and omits
     # MANUAL_GLOBAL_PLACEMENTS so Odb.ManualGlobalPlacement never downgrades FIRM back to PLACED.
@@ -327,6 +315,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
     assert emitted["PDN_CFG"] == "dir::pdn_cfg.tcl"
     pdn_tcl = (out_cfg.parent / "pdn_cfg.tcl").read_text(encoding="utf-8")
     assert 'setPlacementStatus "FIRM"' in pdn_tcl
+    assert "define_pdn_grid" in pdn_tcl and "sc_adc_ramp_1ch_4b sc_adc_ramp_1ch_8b" in pdn_tcl
     assert all(inst in pdn_tcl for inst in drv_placements)
 
 
@@ -390,12 +379,12 @@ def test_normalize_magic_pex_multiline_subckt_header(tmp_path: Path) -> None:
     """Verify Magic PEX `+`-wrapped `.subckt` headers normalize cleanly to 12 canonical pins."""
     raw_pex = "\n".join(
         [
-            "* NGSPICE file created from r2r_ladder_8bit_sum.ext",
-            ".subckt r2r_ladder_8bit_sum in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out",
-            "+ term VSUBS sum_in",
-            "R0 term out 1k",
-            "R1 sum_in out 1k",
-            "C0 out VSUBS 1f",
+            "* NGSPICE file created from sc_adc_ramp_1ch_8b.ext",
+            ".subckt sc_adc_ramp_1ch_8b step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0]",
+            "+ adc_in cmp VDD VSUBS",
+            "R0 adc_in vsum 1k",
+            "R1 vsum cmp 1k",
+            "C0 vsum VSUBS 1f",
             ".ends",
             "",
         ]
@@ -411,8 +400,8 @@ def test_normalize_magic_pex_multiline_subckt_header(tmp_path: Path) -> None:
         deck = tmp_path / "nested_check.cir"
         deck.write_text(
             f"{norm}\n"
-            f"XR2R 0 0 0 0 0 0 0 0 0 0 vsum 0 {adc.CELL_NAME_8B}\n"
-            "R_LOAD vsum 0 1k\n"
+            f"XADC 0 0 0 0 0 0 0 0 0 0 0 cmp {adc.CELL_NAME_8B}\n"
+            "R_LOAD cmp 0 1k\n"
             ".control\nop\nquit\n.endc\n.end\n",
             encoding="utf-8",
         )
@@ -421,42 +410,30 @@ def test_normalize_magic_pex_multiline_subckt_header(tmp_path: Path) -> None:
 
 
 def test_analog_model_4b_vs_8b_disambiguation_and_sweep() -> None:
-    """Verify `R2RAdcModel` disambiguates 4b vs 8b ladders (incl. escaped `\\in `) across 0..255."""
+    """Verify `R2RAdcModel` disambiguates 4b vs 8b self-contained ADCs across 0..255."""
     adc4_nodes = [
         _FakeHier(
             f"adc4_{ch}",
             [
-                _FakeHier(
-                    "u_r2r",
-                    [
-                        _FakeSignal("term", 1),
-                        _FakeSignal("in", 4),
-                        _FakeSignal("sum_in", 1),
-                        _FakeSignal("out", 1),
-                    ],
-                )
+                _FakeSignal("step", 4),
+                _FakeSignal("adc_in", 1),
+                _FakeSignal("cmp", 1),
             ],
         )
         for ch in range(4)
     ]
-    adc8_ins: list[_FakeSignal] = []
+    adc8_steps: list[_FakeSignal] = []
     adc8_nodes = []
     for ch in range(4):
-        in_sig = _FakeSignal("\\in " if ch == 1 else "in", 8)
-        adc8_ins.append(in_sig)
+        step_sig = _FakeSignal("\\step " if ch == 1 else "step", 8)
+        adc8_steps.append(step_sig)
         adc8_nodes.append(
             _FakeHier(
                 f"adc8_{ch}",
                 [
-                    _FakeHier(
-                        "u_r2r",
-                        [
-                            _FakeSignal("term", 1),
-                            in_sig,
-                            _FakeSignal("sum_in", 1),
-                            _FakeSignal("out", 1),
-                        ],
-                    )
+                    step_sig,
+                    _FakeSignal("adc_in", 1),
+                    _FakeSignal("cmp", 1),
                 ],
             )
         )
@@ -486,8 +463,8 @@ def test_analog_model_4b_vs_8b_disambiguation_and_sweep() -> None:
         m8.set_codes([target, 255 - target, (target + 37) & 0xFF, 0])
         done, vals = [False] * 4, [255] * 4
         for step in range(256):
-            for sig in adc8_ins:
-                sig.value = (~step) & 0xFF
+            for sig in adc8_steps:
+                sig.value = step
             m8._update_comparators()
             mask = int(m8._drive.value)
             for ch in range(4):

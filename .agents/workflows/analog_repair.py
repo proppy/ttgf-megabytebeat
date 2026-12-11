@@ -13,8 +13,8 @@ mc_runs = str(args.get("mc", "")).strip()
 
 MACRO_CMDS: list[tuple[str, list[list[str]]]] = [
     ("r2r_ladder_8bit", [["uv", "run", "python", "-m", "dac"]]),
-    ("r2r_ladder_4bit_sum", [["uv", "run", "python", "-m", "adc"]]),
-    ("r2r_ladder_8bit_sum", [["uv", "run", "python", "-m", "adc", "--bits", "8"]]),
+    ("sc_adc_ramp_1ch_4b", [["uv", "run", "python", "-m", "adc"]]),
+    ("sc_adc_ramp_1ch_8b", [["uv", "run", "python", "-m", "adc", "--bits", "8"]]),
 ]
 if mc_runs:
     MACRO_CMDS[0][1].append(["uv", "run", "python", "-m", "dac", "--mc", mc_runs])

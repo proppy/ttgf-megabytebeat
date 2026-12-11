@@ -85,6 +85,48 @@ def find_r2r_instances(
     ]
 
 
+def find_adc_handles(
+    dut,
+    width: int,
+) -> list[tuple[str, HierarchyObject, dict]]:
+    """Find all self-contained `sc_adc_ramp_1ch_{4,8}b` macro instances with `step` width `width`."""
+    found: list[tuple[str, HierarchyObject, dict]] = []
+
+    def walk(obj, prefix: str = "") -> None:
+        if isinstance(obj, HierarchyArrayObject):
+            for sub in obj:
+                walk(sub, prefix)
+            return
+        if not isinstance(obj, HierarchyObject):
+            return
+        name = obj._name.strip().lstrip("\\")
+        full = f"{prefix}.{name}" if prefix else name
+        children = {c._name.strip().lstrip("\\"): c for c in obj}
+        if (
+            "step" in children
+            and "adc_in" in children
+            and "cmp" in children
+            and len(children["step"]) == width
+        ):
+            found.append((full, obj, children))
+            return
+        for sub in obj:
+            if isinstance(sub, (HierarchyObject, HierarchyArrayObject)):
+                walk(sub, full)
+
+    walk(dut)
+    found.sort(key=lambda item: _natural_key(item[0]))
+    return found
+
+
+def find_adc_instances(
+    dut,
+    width: int,
+) -> list[tuple[str, dict]]:
+    """Find all self-contained `sc_adc_ramp_1ch_{4,8}b` macro instances with `step` width `width`."""
+    return [(full, children) for full, _, children in find_adc_handles(dut, width)]
+
+
 def _resolve_candidate_path(raw: Path | str) -> Path:
     """Expand `~` and resolve existing CWD- or `REPO_ROOT`-relative paths to absolute `Path`."""
     p = Path(raw).expanduser()
@@ -403,11 +445,11 @@ class DacAmsBridge:
 
 
 class R2RAdcModel:
-    """Event-driven Python analog model for N-bit summing `r2r_ladder_{4,8}bit_sum` ADCs.
+    """Event-driven Python analog model for self-contained N-bit `sc_adc_ramp_1ch_{4,8}b` ADCs.
 
-    Watches each `u_r2r.in[B-1:0]` bus (= `~step[B-1:0]` after driver cells in both RTL and GL)
-    via `ValueChange`, computes the resistive-summing node voltage
-    `V_sum = (V_in + V_dd * in / 2^B) / 2`, and drives `drive_handle` (e.g. `dut.ua_in` or
+    Watches each `sc_adc_ramp_1ch_{4,8}b.step[B-1:0]` bus (in both RTL and GL) via `ValueChange`,
+    models the internal inverting drivers (`in = ~step`), computes the resistive-summing node
+    voltage `V_sum = (V_in + V_dd * in / 2^B) / 2`, and drives `drive_handle` (e.g. `dut.ua_in` or
     `dut.ua_in_8b`) with the comparator decision `V_sum > V_dd / 2`.
     """
 
@@ -422,10 +464,11 @@ class R2RAdcModel:
         self.vdd = vdd
         self.bits = bits
         self._levels = 1 << bits
+        self._mask = self._levels - 1
         self._drive = drive_handle
-        self._insts = find_r2r_instances(dut, width=bits, has_sum_in=True)
+        self._insts = find_adc_instances(dut, width=bits)
         assert len(self._insts) == expected_channels, (
-            f"Expected {expected_channels} {bits}-bit summing R-2R ADC instances, "
+            f"Expected {expected_channels} {bits}-bit ramp ADC instances, "
             f"found {len(self._insts)}: {[p for p, _ in self._insts]}"
         )
         self._vin = [0.0] * expected_channels
@@ -437,13 +480,8 @@ class R2RAdcModel:
         return len(self._insts)
 
     def ladder_codes(self) -> list[int]:
-        """Return inverted ramp codes `in[B-1:0]` arriving at each passive ladder (0 during off)."""
-        out = []
-        for path, pins in self._insts:
-            term = int(pins["term"].value)
-            assert term == 0, f"{path}.term={term}, expected 0"
-            out.append(int(pins["in"].value))
-        return out
+        """Return inverted ramp codes `~step[B-1:0]` driving each internal ladder (0 during off)."""
+        return [((~int(pins["step"].value)) & self._mask) for _, pins in self._insts]
 
     def set_voltages(self, voltages: list[float]) -> None:
         assert len(voltages) == self.channels
@@ -460,10 +498,11 @@ class R2RAdcModel:
     def _update_comparators(self) -> None:
         mask = 0
         for ch, (_, pins) in enumerate(self._insts):
-            in_val = pins["in"].value
-            if not in_val.is_resolvable:
+            step_val = pins["step"].value
+            if not step_val.is_resolvable:
                 continue
-            v_dac = self.vdd * int(in_val) / float(self._levels)
+            in_code = (~int(step_val)) & self._mask
+            v_dac = self.vdd * in_code / float(self._levels)
             v_sum = 0.5 * (self._vin[ch] + v_dac)
             if v_sum > 0.5 * self.vdd:
                 mask |= 1 << ch
@@ -475,7 +514,7 @@ class R2RAdcModel:
         self._last_mask = -1
         self._update_comparators()
         for _, pins in self._insts:
-            self._tasks.append(cocotb.start_soon(self._watch(pins["in"])))
+            self._tasks.append(cocotb.start_soon(self._watch(pins["step"])))
 
     def stop(self) -> None:
         for task in self._tasks:
@@ -519,11 +558,10 @@ class _BitDriveProxy:
 
 
 class _AdcBlockHandle:
-    """Duck-typed handle binding `u_r2r.{term,in}` inputs and `dut.ua_in[ch]` `cmp` output."""
+    """Duck-typed handle binding `sc_adc_ramp_1ch_{4,8}b.step` input and `dut.ua_in[ch]` `cmp` output."""
 
     def __init__(self, pins: dict, drive_handle, mask_state: list[int], ch: int) -> None:
-        self.term = pins["term"]
-        setattr(self, "in", pins["in"])
+        self.step = pins["step"]
         self.cmp = _BitDriveProxy(drive_handle, mask_state, ch)
 
 
@@ -596,9 +634,11 @@ class AdcAmsBridge:
         spice_path = adc.find_spice(explicit_spice)
         if spice_path is None and r2r_spice is None and not os.environ.get("ADC_R2R_SPICE"):
             if analog.kf is not None:
-                s, cell, pins = adc.build_adc()
-                _, _, _, spice_path = analog.emit_macro(s, cell, pins, REPO_ROOT / "gen/adc")
-                dut._log.info("Generated passive ADC SPICE netlist -> %s", spice_path)
+                spice_text, cell, pins = adc.build_adc(require_pdk=True)
+                _, _, _, spice_path = analog.emit_macro(
+                    None, cell, pins, REPO_ROOT / "gen/adc", spice_text=spice_text
+                )
+                dut._log.info("Generated self-contained ADC SPICE netlist -> %s", spice_path)
         if spice_path is None:
             msg = f"{adc.CELL_NAME}.spice not found (set ADC_R2R_SPICE or run uv run python -m adc)"
             if require:
@@ -606,7 +646,7 @@ class AdcAmsBridge:
             dut._log.info("Skipping AdcAmsBridge: %s", msg)
             return None
 
-        insts = find_r2r_handles(dut, width=adc.BITS, has_sum_in=True)
+        insts = find_adc_handles(dut, width=adc.BITS)
         assert len(insts) == expected_channels, (
             f"Expected {expected_channels} {adc.CELL_NAME} instances, "
             f"found {len(insts)}: {[p for p, _, _ in insts]}"
@@ -621,7 +661,7 @@ class AdcAmsBridge:
                 assert spef_res.ok, "; ".join(spef_res.violations)
                 route_rc = spef_res.channels
                 dut._log.info(
-                    "Loaded post-PnR ADC SPEF parasitics (%s, ladder=%s): %s",
+                    "Loaded post-PnR ADC SPEF parasitics (%s, macro=%s): %s",
                     found_spef.name,
                     spice_path.name,
                     adc.format_parasitics_summary(route_rc),
@@ -648,13 +688,9 @@ class AdcAmsBridge:
         return len(self._insts)
 
     def ladder_codes(self) -> list[int]:
-        """Return inverted ramp codes `in[3:0]` arriving at each passive ladder (0 during off)."""
-        out = []
-        for path, _, pins in self._insts:
-            term = int(pins["term"].value)
-            assert term == 0, f"{path}.term={term}, expected 0 (tieh -> clkinv_12)"
-            out.append(int(pins["in"].value))
-        return out
+        """Return inverted ramp codes `~step[3:0]` driving each internal ladder (0 during off)."""
+        mask = (1 << adc.BITS) - 1
+        return [((~int(pins["step"].value)) & mask) for _, _, pins in self._insts]
 
     def measure_trip_points(self, channel: int | None = None) -> list[float]:
         """Measure the 15 BSIM3v3 + R-2R (+ SPEF RC) DC comparator trip voltages via `libngspice0`."""
@@ -701,7 +737,9 @@ class AdcAmsBridge:
 
     def vsum_voltages(self) -> list[float]:
         assert self._bridge is not None, "AdcAmsBridge not started"
-        return [self._bridge.get_analog_voltage(f"adc{ch}", "vsum") for ch in range(self.channels)]
+        return [
+            self._bridge.get_analog_voltage(f"adc{ch}", "sum_in") for ch in range(self.channels)
+        ]
 
     def build_blocks(self, tmp_dir: Path) -> list:
         """Prepare ADC SPICE wrapper in `tmp_dir` and return per-channel `AnalogBlock` instances."""

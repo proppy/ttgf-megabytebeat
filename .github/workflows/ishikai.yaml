@@ -186,10 +186,10 @@ jobs:
             gen/ishikai/megabytebeat.v
             gen/ishikai/clk_div.v
             gen/ishikai/adc_ramp_8b.v
-            gen/adc/r2r_ladder_4bit_sum.spice
-            gen/adc/r2r_ladder_4bit_sum.pex.spice
-            gen/adc/r2r_ladder_8bit_sum.spice
-            gen/adc/r2r_ladder_8bit_sum.pex.spice
+            gen/adc/sc_adc_ramp_1ch_4b.spice
+            gen/adc/sc_adc_ramp_1ch_4b.pex.spice
+            gen/adc/sc_adc_ramp_1ch_8b.spice
+            gen/adc/sc_adc_ramp_1ch_8b.pex.spice
             gen/dac/r2r_ladder_8bit.spice
             gen/dac/r2r_ladder_8bit.pex.spice
             ishikai/final/nl/megabytebeat_macro.nl.v
