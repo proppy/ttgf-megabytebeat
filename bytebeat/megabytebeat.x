@@ -4,14 +4,17 @@
 // Target-Agnostic Mixed-Signal Multi-Track Bytebeat Synthesizer Core.
 //
 // Provides clean, composable XLS procs with zero target-specific modes or dead channels:
-//   - `MegaBytebeatCore<N_TRACKS>`: pure transport (`t: u32`) + multi-track bytebeat synthesizer
-//     (`bytebeat::samples_with<N_TRACKS>`) + registered PCM frame output (`pcm: u8[N_TRACKS]`).
+//   - `MegaBytebeatSynth<N_TRACKS>`: pure transport (`t: u32`) + multi-track bytebeat synthesizer
+//     (`bytebeat::samples_with<N_TRACKS>`) emitting `SynthFrame<N_TRACKS> { sample_tick, pcm }` so
+//     targets can mux pre-latch paths (e.g. frame-synchronous loopback) into one shared `pcm` bank.
+//   - `MegaBytebeatCore<N_TRACKS>`: transport + multi-track synthesizer + registered `pcm` frame
+//     output (`pcm: u8[N_TRACKS]`).
 //   - `MegaBytebeat<N_TRACKS>`: direct 1:1 child-proc composition (`AdcRamp4b` ->
-//     `DirectParamStage` -> `MegaBytebeatCore<N_TRACKS>` -> `N_TRACKS` R-2R DACs)
+//     `DirectParamStage` -> `MegaBytebeatState<N_TRACKS>` -> `N_TRACKS` R-2R DACs)
 //     connected via zero-depth cut-through channels (`chan<T, u32:0>` / `xls_fifo_wrapper`).
 //
-// Target specializations compose `adc_ramp::AdcRamp4b` and `MegaBytebeatCore<N_TRACKS>` with their
-// own front-end parameter adapters and back-end DAC/output mux procs:
+// Target specializations compose `adc_ramp::AdcRamp4b` and `MegaBytebeatCore`/`MegaBytebeatSynth`
+// with their own front-end parameter adapters and back-end DAC/output mux procs:
 //   - `ttgf/tt_megabytebeat.x` (`MegaBytebeatTT`): 5 tracks, 2 muxed DACs, `uo_s`/`uio_s`, Modes 5..7.
 //   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): 24 tracks, 8 DACs, `Side`, `AdcMode`.
 
@@ -27,10 +30,16 @@ pub const N_TRACKS: u32 = u32:5;
 pub const N_TRACKS_24: u32 = bytebeat::N_TRACKS_24;
 pub type TrackSel = uN[std::clog2<u32:32>(N_TRACKS)];
 
-// Per-tick input bundle to `MegaBytebeatCore<N_TRACKS>`.
+// Per-tick input bundle to `MegaBytebeatSynth` / `MegaBytebeatCore`.
 pub struct SynthTick {
     sample_tick: bool,
     params: bytebeat::SynthParams,
+}
+
+// Per-tick synthesizer output emitted by `MegaBytebeatSynth<N_TRACKS>` before frame latching.
+pub struct SynthFrame<N_TRACKS: u32> {
+    sample_tick: bool,
+    pcm: u8[N_TRACKS],
 }
 
 // Evaluate `N_TRACKS` canonical 4-bit bytebeat formulas at phase `t` and packed knobs `packed_params`.
@@ -87,6 +96,46 @@ impl MegaBytebeatState {
         };
         let next_t = advance_t(self.t, st.sample_tick, step_rising, step_mode, t_rst);
         (Self { t: next_t, pcm: next_pcm }, self.pcm)
+    }
+}
+
+// Target-agnostic multi-track bytebeat synthesizer engine (transport phase `t: u32` +
+// `N_TRACKS` pure formulas). Emits `SynthFrame<N_TRACKS>` before frame latching so targets can
+// mux pre-latch paths (e.g. ISHI-KAI frame-synchronous loopback) into one shared `pcm` bank.
+pub proc MegaBytebeatSynth<N_TRACKS: u32> {
+    synth_tick_r: chan<SynthTick> in,
+    step_r: chan<bool> in,
+    step_mode_r: chan<bool> in,
+    t_rst_r: chan<bool> in,
+    frame_s: chan<SynthFrame<N_TRACKS>> out,
+    t: u32,
+}
+
+impl MegaBytebeatSynth {
+    pub fn new(
+        synth_tick_r: chan<SynthTick> in,
+        step_r: chan<bool> in,
+        step_mode_r: chan<bool> in,
+        t_rst_r: chan<bool> in,
+        frame_s: chan<SynthFrame<N_TRACKS>> out,
+    ) -> Self {
+        Self { synth_tick_r, step_r, step_mode_r, t_rst_r, frame_s, t: u32:0 }
+    }
+
+    fn next(self) {
+        let t = read(self.t);
+
+        let (tok_st, st) = recv(join(), self.synth_tick_r);
+        let (tok_s, step_rising) = recv(join(), self.step_r);
+        let (tok_m, step_mode) = recv(join(), self.step_mode_r);
+        let (tok_r, t_rst) = recv(join(), self.t_rst_r);
+        let tok = join(tok_st, tok_s, tok_m, tok_r);
+
+        let pcm = bytebeat::samples_with<N_TRACKS>(t, st.params);
+        let next_t = advance_t(t, st.sample_tick, step_rising, step_mode, t_rst);
+
+        send(tok, self.frame_s, SynthFrame<N_TRACKS> { sample_tick: st.sample_tick, pcm });
+        write(self.t, next_t);
     }
 }
 
@@ -296,6 +345,44 @@ fn megabytebeat_samples_test() {
     assert_eq(got[2], bytebeat::UntitledDroid::sample(u32:2048, p));
     assert_eq(got[3], bytebeat::ATuneToShare::sample(u32:2048, p));
     assert_eq(got[4], bytebeat::SierpinskiHarmony::sample(u32:2048, p));
+}
+
+#[test]
+proc MegaBytebeatSynthTest {
+    terminator: chan<bool> out,
+    synth_tick_s: chan<SynthTick> out,
+    step_s: chan<bool> out,
+    step_mode_s: chan<bool> out,
+    t_rst_s: chan<bool> out,
+    frame_r: chan<SynthFrame<5>> in,
+}
+
+impl MegaBytebeatSynthTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (synth_tick_s, synth_tick_r) = chan<SynthTick>("synth_tick");
+        let (step_s, step_r) = chan<bool>("step");
+        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
+        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
+        let (frame_s, frame_r) = chan<SynthFrame<5>>("frame");
+        MegaBytebeatSynth<u32:5>::new(synth_tick_r, step_r, step_mode_r, t_rst_r, frame_s).spawn();
+        Self { terminator, synth_tick_s, step_s, step_mode_s, t_rst_s, frame_r }
+    }
+
+    fn next(self) {
+        let sp = bytebeat::SynthParams::from_4b(u16:0x0a2a);
+        let tok = for (i, tok): (u32, token) in u32:0..u32:12 {
+            let sample_tick = (i % u32:4) == u32:3;
+            let tok = send(tok, self.synth_tick_s, SynthTick { sample_tick, params: sp });
+            let tok = send(tok, self.step_s, false);
+            let tok = send(tok, self.step_mode_s, false);
+            let tok = send(tok, self.t_rst_s, false);
+            let (tok, got) = recv(tok, self.frame_r);
+            assert_eq(got.sample_tick, sample_tick);
+            assert_eq(got.pcm, samples<u32:5>(i / u32:4, u16:0x0a2a));
+            tok
+        }(join());
+        send(tok, self.terminator, true);
+    }
 }
 
 #[test]
