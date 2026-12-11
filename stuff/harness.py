@@ -372,8 +372,14 @@ async def capture_wav_tracks(
     adapter: TopDutAdapter,
     num_samples: int,
     params: tuple[int, int, int, int] = INIT_PARAMS,
+    *,
+    cv_events: dict[int, tuple[int, int, int, int]] | None = None,
 ) -> tuple[list[bytearray], bytearray]:
-    """Release reset from `init_in_reset()` state, skip Frame 0, and capture `num_samples` frames."""
+    """Release reset from `init_in_reset()` state, skip Frame 0, and capture `num_samples` frames.
+
+    When `cv_events` is provided, updates the 4-bit ADC CV inputs on `FallingEdge(dut.clk)`
+    immediately before each listed `sample_idx` frame (aligned to 16-tick ADC sweep boundaries).
+    """
     variant = adapter.variant
     dut = adapter.dut
     adapter.adc.set_codes(list(params))
@@ -392,7 +398,10 @@ async def capture_wav_tracks(
                 dut.side.value = 1 if tick == 3 else 0
             await RisingEdge(adapter.core_clk)
 
-        for _ in range(num_samples):
+        for sample_idx in range(num_samples):
+            if cv_events and sample_idx in cv_events:
+                await FallingEdge(dut.clk)
+                adapter.adc.set_codes(list(cv_events[sample_idx]))
             frame, uo_byte = await capture_wav_frame(adapter)
             for idx, sample in enumerate(frame):
                 captured[idx].append(sample)
@@ -401,3 +410,114 @@ async def capture_wav_tracks(
     finally:
         adapter.adc.stop()
     return captured, uo_frames
+
+
+async def capture_wav_frame_ams(
+    adapter: TopDutAdapter,
+    dac_ams,
+    *,
+    settle_ns: int = 10_000,
+) -> tuple[list[int], list[float], int | None]:
+    """Capture digital DAC codes and live `DacAmsBridge` voltages across one 4-tick 8 kHz frame."""
+    dut = adapter.dut
+    variant = adapter.variant
+    core_clk = adapter.core_clk
+
+    if variant.name == "tt":
+        tracks = [0] * 5
+        volts = [0.0] * 5
+        dut.ui_in.value = pack_tt_ui(0, 1)
+        await Timer(settle_ns, unit="ns")
+        c0 = adapter.dac.codes()
+        v0 = dac_ams.voltages()
+        tracks[0], tracks[1] = c0[0], c0[1]
+        volts[0], volts[1] = v0[0], v0[1]
+        uo_byte = int(dut.uo_out.value)
+        await RisingEdge(core_clk)
+
+        dut.ui_in.value = pack_tt_ui(2, 3)
+        await Timer(settle_ns, unit="ns")
+        c1 = adapter.dac.codes()
+        v1 = dac_ams.voltages()
+        tracks[2], tracks[3] = c1[0], c1[1]
+        volts[2], volts[3] = v1[0], v1[1]
+        await RisingEdge(core_clk)
+
+        dut.ui_in.value = pack_tt_ui(4, 0)
+        await Timer(settle_ns, unit="ns")
+        tracks[4] = adapter.dac.codes()[0]
+        volts[4] = dac_ams.voltages()[0]
+        await RisingEdge(core_clk)
+
+        await RisingEdge(core_clk)
+        return tracks, volts, uo_byte
+
+    await FallingEdge(dut.clk)
+    dut.side.value = 2
+    await Timer(settle_ns, unit="ns")
+    side_a = adapter.dac.codes()
+    v_a = dac_ams.voltages()
+    await RisingEdge(core_clk)
+
+    await FallingEdge(dut.clk)
+    dut.side.value = 3
+    await Timer(settle_ns, unit="ns")
+    side_b = adapter.dac.codes()
+    v_b = dac_ams.voltages()
+    await RisingEdge(core_clk)
+
+    await FallingEdge(dut.clk)
+    dut.side.value = 0
+    await Timer(settle_ns, unit="ns")
+    bonus = adapter.dac.codes()
+    v_bonus = dac_ams.voltages()
+    await RisingEdge(core_clk)
+
+    await FallingEdge(dut.clk)
+    dut.side.value = 1
+    await Timer(settle_ns, unit="ns")
+    dmm = adapter.dac.codes()
+    assert dmm == [bonus[7]] * 8, f"Side::DMM expected {[bonus[7]] * 8}, got {dmm}"
+    await RisingEdge(core_clk)
+    return side_a + side_b + bonus, v_a + v_b + v_bonus, None
+
+
+async def capture_wav_tracks_ams(
+    adapter: TopDutAdapter,
+    adc_ams,
+    dac_ams,
+    num_samples: int,
+    *,
+    adc_trips: list[float],
+    cv_events: dict[int, tuple[int, int, int, int]] | None = None,
+    settle_ns: int = 10_000,
+) -> tuple[list[bytearray], list[list[float]], bytearray]:
+    """Capture digital codes and live `MixedSignalAmsBridge` analog voltages across `num_samples`.
+
+    Caller must initialize `adc_ams.set_codes(...)` and start `MixedSignalAmsBridge` before
+    calling this helper, and stop the bridge in a `finally` block.
+    """
+    variant = adapter.variant
+    dut = adapter.dut
+    captured = [bytearray() for _ in range(variant.n_tracks)]
+    voltages = [[] for _ in range(variant.n_tracks)]
+    uo_frames = bytearray()
+
+    await adapter.release_reset(enable=True)
+    for tick in range(SAMPLE_TICKS):
+        if variant.name == "ishikai":
+            await FallingEdge(dut.clk)
+            dut.side.value = 1 if tick == 3 else 0
+        await RisingEdge(adapter.core_clk)
+
+    for sample_idx in range(num_samples):
+        if cv_events and sample_idx in cv_events:
+            await FallingEdge(dut.clk)
+            adc_ams.set_codes(list(cv_events[sample_idx]), trips=adc_trips)
+        frame, volts, uo_byte = await capture_wav_frame_ams(adapter, dac_ams, settle_ns=settle_ns)
+        for idx, (sample, v_val) in enumerate(zip(frame, volts, strict=True)):
+            captured[idx].append(sample)
+            voltages[idx].append(v_val)
+        if uo_byte is not None:
+            uo_frames.append(uo_byte)
+    return captured, voltages, uo_frames

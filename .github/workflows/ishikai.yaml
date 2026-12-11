@@ -394,6 +394,13 @@ jobs:
             --junitxml=gen/results_ishikai_ngspice.xml \
             -v
 
+      - name: Upload ISHI-KAI co-sim WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-cosim-wav-outputs
+          path: gen/output/ishikai_cosim
+
       - name: Test Summary
         if: always()
         uses: test-summary/action@v2.6

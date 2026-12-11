@@ -16,7 +16,7 @@ from stuff.top_cocotb_extams import (
     run_dac_ams_pvt,
     run_mixed_signal_ams_end_to_end,
 )
-from stuff.wav_cocotb_extams import run_wav_ams
+from stuff.wav_cocotb_extams import run_wav_ams, run_wav_param_sweep_ams
 
 pytestmark = [pytest.mark.cocotb, pytest.mark.cocotb_extams]
 
@@ -44,3 +44,8 @@ def test_ttgf_adc_ams_pvt() -> None:
 def test_ttgf_wav_ams() -> None:
     """Render and golden-verify 3.3 V 8-bit & 16-bit AMS WAVs across all 5 TT tracks."""
     run_wav_ams("tt")
+
+
+def test_ttgf_wav_param_sweep_ams() -> None:
+    """Render and golden-verify live 3.3 V MixedSignalAmsBridge CV-step WAVs across all 5 TT tracks."""
+    run_wav_param_sweep_ams("tt")

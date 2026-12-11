@@ -24,7 +24,7 @@ from stuff.top_cocotb import (
     run_reset_and_standby,
     run_transport,
 )
-from stuff.wav_cocotb import run_wav
+from stuff.wav_cocotb import run_wav, run_wav_param_sweep
 
 pytestmark = pytest.mark.cocotb
 
@@ -400,3 +400,8 @@ def test_ishikai_adc8b() -> None:
 def test_ishikai_wav() -> None:
     """Render and golden-verify 24-track digital 8 kHz WAVs for ISHI-KAI."""
     run_wav("ishikai")
+
+
+def test_ishikai_wav_param_sweep() -> None:
+    """Render and golden-verify 24-track CV-step parameter-transition 8 kHz WAVs for ISHI-KAI."""
+    run_wav_param_sweep("ishikai")

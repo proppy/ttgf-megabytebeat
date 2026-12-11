@@ -36,12 +36,21 @@ import adc  # noqa: E402
 from bytebeat import formulas  # noqa: E402
 import dac  # noqa: E402
 from stuff import analog, chip, gf180  # noqa: E402
+from stuff.wav import (  # noqa: E402
+    PARAM_SWEEP_INIT,
+    quantize_voltages_8bit,
+    read_wav_8bit,
+    write_wav,
+    write_wav_16bit,
+)
 
 TRACKS = 8
+COSIM_WAV_DIR = REPO_ROOT / "gen" / "output" / "ishikai_cosim" / "param_sweep"
 ADC8_CELL_NAME = "r2r_ladder_8bit_sum"
 # Expected Eurorack divider gain: R_load / (R_dac_out + R_prot + R_load) = 100k / (20.70k + 1k + 100k)
 EURO_GAIN = 100_000.0 / (20_700.0 + 1_000.0 + 100_000.0)
-EURO_LSB_V = (4.9803 * EURO_GAIN) / 255.0
+EURO_FULL_SCALE_V = 4.9803 * EURO_GAIN
+EURO_LSB_V = EURO_FULL_SCALE_V / 255.0
 
 # Physical GF180MCU 5.0 V `typical / res_typical` 27 C transfer curve of `aoi21_1` (`V_M = 2.4175 V`)
 # summing ramp ADC: V_trip[0] = -0.151 V, LSB = 19.59 mV.
@@ -1127,6 +1136,91 @@ def test_end_to_end_bytebeat_analog_waveform(cosim_run: CosimRun):
                     f"v_meas={v_meas:.4f}V v_exp={v_exp:.4f}V"
                 )
     assert max_err_lsb < 1.0, f"Analog DAC error {max_err_lsb:.3f} LSB >= 1.0 LSB ({worst_info})"
+
+
+def test_cv_step_wav_export_and_parity(cosim_run: CosimRun):
+    """Export the 2.12 ms CV-step `d_cosim` capture as 8-bit & 16-bit WAVs and compare against `eval_tracks_24`."""
+    tick_times_us = cosim_run.sample_tick_times_us()
+    assert len(tick_times_us) >= 14, f"Expected >=14 sample_tick pulses, got {len(tick_times_us)}"
+
+    observed_params: list[tuple[int, int, int, int]] = []
+    golden_tracks = [bytearray() for _ in range(TRACKS)]
+    static_tracks = [bytearray() for _ in range(TRACKS)]
+    cosim_voltages: list[list[float]] = [[] for _ in range(TRACKS)]
+    max_err_lsb = 0.0
+    worst_info = ""
+
+    for sample_t, t_tick in enumerate(tick_times_us):
+        t_measure = t_tick + 85.0
+        if t_measure > 2110.0:
+            break
+        r_m = cosim_run.row_at(t_measure)
+        a, b, c, d = cosim_run.decode_abcd(cosim_run.row_at(t_tick + 5.0))
+        observed_params.append((a, b, c, d))
+        exp_codes = _eval_tracks_py(sample_t, a, b, c, d)
+        static_codes = _eval_tracks_py(sample_t, *PARAM_SWEEP_INIT)
+        for k in range(TRACKS):
+            v_meas = cosim_run.sig(r_m, 22 + k)
+            v_exp = (exp_codes[k] / 255.0) * EURO_FULL_SCALE_V
+            err_lsb = abs(v_meas - v_exp) / EURO_LSB_V
+            if err_lsb > max_err_lsb:
+                max_err_lsb = err_lsb
+                worst_info = (
+                    f"sample_t={sample_t} t_tick={t_tick:.1f}us k={k} "
+                    f"abcd=({a},{b},{c},{d}) exp={exp_codes[k]} "
+                    f"v_meas={v_meas:.4f}V v_exp={v_exp:.4f}V"
+                )
+            golden_tracks[k].append(exp_codes[k])
+            static_tracks[k].append(static_codes[k])
+            cosim_voltages[k].append(v_meas)
+
+    num_samples = len(observed_params)
+    assert num_samples >= 14, (
+        f"Expected >=14 settled WAV frames in 2.12 ms capture, got {num_samples}"
+    )
+    assert observed_params[0] == PARAM_SWEEP_INIT, (
+        f"Expected initial reset params {PARAM_SWEEP_INIT}, got {observed_params[0]}"
+    )
+    assert (5, 1, 2, 0) in observed_params, (
+        f"Expected Sweep 1/2 params (5, 1, 2, 0) in observed schedule: {observed_params}"
+    )
+    assert any(p[0] == 5 and p[1] in (9, 10) and p[2] == 4 for p in observed_params), (
+        f"Expected post-CV-step params (5, 9..10, 4, *) in observed schedule: {observed_params}"
+    )
+    assert len(set(observed_params)) >= 3, (
+        f"Expected >=3 distinct CV regimes in WAV export, got {observed_params}"
+    )
+    assert max_err_lsb < 1.0, (
+        f"Continuous d_cosim WAV error {max_err_lsb:.3f} LSB >= 1.0 LSB ({worst_info})"
+    )
+
+    diverged_from_static = 0
+    for k in range(TRACKS):
+        stem = f"{k:02d}_{formulas.TRACK_NAMES_24[k]}"
+        golden_wav = COSIM_WAV_DIR / f"{stem}_golden.wav"
+        cosim_wav = COSIM_WAV_DIR / f"{stem}_cosim.wav"
+        cosim_wav16 = COSIM_WAV_DIR / f"{stem}_cosim_16bit.wav"
+
+        write_wav(golden_wav, bytes(golden_tracks[k]))
+        write_wav(cosim_wav, quantize_voltages_8bit(cosim_voltages[k], EURO_LSB_V))
+        write_wav_16bit(cosim_wav16, cosim_voltages[k], vdd=EURO_FULL_SCALE_V)
+
+        got_pcm = read_wav_8bit(cosim_wav)
+        exp_pcm = read_wav_8bit(golden_wav)
+        assert len(got_pcm) == len(exp_pcm) == num_samples
+        max_code_err = max(abs(g - e) for g, e in zip(got_pcm, exp_pcm, strict=True))
+        assert max_code_err <= 1, (
+            f"[d_cosim] {cosim_wav.name} vs {golden_wav.name}: "
+            f"max_code_err={max_code_err} LSB > 1 LSB (got={list(got_pcm)}, exp={list(exp_pcm)})"
+        )
+        assert cosim_wav16.is_file() and cosim_wav16.stat().st_size > 44
+        if got_pcm != bytes(static_tracks[k]):
+            diverged_from_static += 1
+
+    assert diverged_from_static >= 6, (
+        f"Expected >=6/8 Side A tracks to diverge from static INIT_PARAMS across CV steps, "
+        f"got {diverged_from_static}"
+    )
 
 
 def test_eurorack_cable_settling_and_no_overshoot(cosim_run: CosimRun):
