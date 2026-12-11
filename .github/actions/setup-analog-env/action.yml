@@ -36,6 +36,6 @@ runs:
       shell: bash
       run: uv sync
 
-    - name: Verify native tool versions match LibreLane
+    - name: Verify native analog tool versions match LibreLane
       shell: bash
-      run: uv run python -m stuff.tools
+      run: uv run python -m stuff.tools --tools magic,klayout --no-docker
