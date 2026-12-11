@@ -1008,11 +1008,11 @@ def _div10_env(
 
 
 _LOOPBACK_CV8_V = (0.50, 1.60, 2.80, 4.10)
-# p8 ~= [218.02, 24.04, 41.91, 135.83] -> [0xDA, 0x18, 0x2A, 0x88] (nibbles a4=13, b4=1, c4=2, d4=8):
-# - All 4 low nibbles in {8, 10} (invariant across all 625 +/-2 LSB corners; p2 in [40..44] >= 32).
-# - p0 centered at 218.02 (4k+2): +/-1.5 LSB continuous margin for T0 >= 7 on sample_t in {7, 8}.
-# - All 5 tracks strictly non-zero on {7, 8} (T0>=7, T1>=8, T2=255, T3>=32, T4=3) & {7, 8, 9} (T4=4).
-_SYNTH8_CV8_V = (4.12, 0.32, 0.67, 2.51)
+# p8 ~= [218.02, 39.87, 41.91, 137.88] -> [0xDA, 0x28, 0x2A, 0x8A] (nibbles a4=13, b4=2, c4=2, d4=8):
+# - All 4 low nibbles in {8, 10} (nibble-invariant across all 625 +/-2 LSB corners; p2 in [40..44] >= 32).
+# - p0 (218.02) and p3 (137.88) centered at 4k+2 with b4==c4==2: +/-1.5 LSB continuous margin for all 8
+#   Side A tracks strictly non-zero on sample_t in {7, 8} (min peak [7, 8, 255, 1, 1, 7, 1, 104]).
+_SYNTH8_CV8_V = (4.12, 0.63, 0.67, 2.55)
 
 
 @pytest.fixture(scope="module")
