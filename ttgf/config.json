@@ -48,7 +48,7 @@
   "VERILOG_FILES": [
     "dir::tt_um_proppy_megabytebeat.v",
     "dir::../clk_div/input_sync.v",
-    "dir::../gen/tt/megabytebeat.sv",
+    "dir::../gen/ttgf/megabytebeat.sv",
     "dir::../adc/sc_adc_ramp_1ch_4b.v",
     "dir::../dac/sc_r2r_dac_8bit.v"
   ],

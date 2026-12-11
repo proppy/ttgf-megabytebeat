@@ -33,9 +33,9 @@ jobs:
           xls-version: v0.0.0-11384-gead16df43
           dslx-path: ttgf/tt_megabytebeat.x
           dslx-top: MegaBytebeatTT
-          ir-path: gen/tt/megabytebeat.ir
-          opt-ir-path: gen/tt/megabytebeat.opt.ir
-          verilog-path: gen/tt/megabytebeat.sv
+          ir-path: gen/ttgf/megabytebeat.ir
+          opt-ir-path: gen/ttgf/megabytebeat.opt.ir
+          verilog-path: gen/ttgf/megabytebeat.sv
           verilog-module-name: megabytebeat
           verilog-reset-signal-name: reset
           use-system-verilog: true
@@ -95,7 +95,7 @@ jobs:
             https://raw.githubusercontent.com/TinyTapeout/tt-support-tools/main/tech/gf180mcuD/def/analog/tt_analog_2x2.def \
             -o gen/tt_analog_2x2.def
           uv run python -m ttgf \
-            --verilog gen/tt/megabytebeat.sv \
+            --verilog gen/ttgf/megabytebeat.sv \
             --def-template gen/tt_analog_2x2.def \
             --out gen/tt_config.json
           uv run librelane \

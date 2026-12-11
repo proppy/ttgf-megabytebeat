@@ -1548,7 +1548,7 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     if args.target == "tinytapeout":
-        verilog = args.verilog or (REPO_ROOT / "gen/tt/megabytebeat.sv")
+        verilog = args.verilog or (REPO_ROOT / "gen/ttgf/megabytebeat.sv")
         adc8_verilog = None
         out = args.out or (REPO_ROOT / "gen/tt_config.json")
     else:
