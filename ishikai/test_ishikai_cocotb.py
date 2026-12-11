@@ -162,6 +162,10 @@ async def cocotb_ena_flush_clears_syncs(dut):
         for _ in range(4):
             await RisingEdge(dut.clk)
         await Timer(500, unit="ns")
+        assert int(dut.vdd_bb_hi_s.value) == 1
+        assert int(dut.vss_lo_s.value) == 0
+        assert h.adc.ladder_codes() == [0] * 4
+        assert h.adc8 is not None and h.adc8.ladder_codes() == [0] * 4
         assert h.dac.codes() == [0] * 8
 
         await FallingEdge(dut.clk)
@@ -173,18 +177,17 @@ async def cocotb_ena_flush_clears_syncs(dut):
 
 @cocotb.test()
 async def cocotb_sides_and_live_lut_sweep(dut):
-    """Verify all 4 `Side` banks (SIDE_A, SIDE_B, BONUS, DMM) and live ADC LUT sweeps."""
+    """Verify all 4 `Side` banks (all 24 tracks + DMM) across boundary CVs `(0,0,0,0)` & `(15,15,15,15)` and live sweeps."""
     async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
-        h.set_knobs((5, 1, 3, 2))
-        for side in (0, 1, 2, 3):
-            await h.run_ticks(4, side=side)
-
-        h.set_knobs((15, 0, 15, 0))
-        for side in (0, 1, 2, 3):
-            await h.run_ticks(4, side=side)
-
-        for side in (0, 1, 2, 3):
-            await h.run_ticks(4, side=side)
+        # Each 16-tick pass sweeps all 4 Side banks while latching the next CV vector at tick % 16 == 0:
+        # Pass 0: INIT_PARAMS active, latches (0, 0, 0, 0)
+        # Pass 1: (0, 0, 0, 0) active across all 24 tracks, latches (15, 15, 15, 15)
+        # Pass 2: (15, 15, 15, 15) active across all 24 tracks, latches (5, 1, 3, 2)
+        # Pass 3: (5, 1, 3, 2) active across all 24 tracks
+        for next_cv in ((0, 0, 0, 0), (15, 15, 15, 15), (5, 1, 3, 2), (5, 1, 3, 2)):
+            h.set_knobs(next_cv)
+            for side in (0, 1, 2, 3):
+                await h.run_ticks(4, side=side)
 
 
 @cocotb.test()
@@ -261,24 +264,27 @@ async def cocotb_adc8b_mode00_clamps_8b_ladders(dut):
 
 @cocotb.test()
 async def cocotb_adc8b_mode01_synth_all_sides(dut):
-    """Verify `adc_mode=01` full 8-bit synth across Side A, Side B & Bonus (including T1 `m0=0` safety)."""
+    """Verify `adc_mode=01` full 8-bit synth across Side A/B/Bonus at nominal, all-zero & all-ones 8b CVs."""
     p4 = (15, 0, 15, 0)
     p8 = (0x2A, 0x37, 0xA0, 0x81)
     async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b01) as h:
         h.set_knobs(p4)
-        h.set_knobs_8b(p8)
-        for idx, side in enumerate((0, 1, 2)):
-            wait = _SETTLE_COLD_GCLK if idx == 0 else 4
-            await _wait_gclk_and_check_dacs(
-                h, wait, adc_mode=0b01, params_4b=p4, params_8b=p8, side=side, check_frames=2
-            )
-
-        # Boundary code p8=(0, 0, 0, 0) checks T1 divide-by-zero clamp on hardware.
-        p8_zero = (0, 0, 0, 0)
-        h.set_knobs_8b(p8_zero)
-        await _wait_gclk_and_check_dacs(
-            h, _SETTLE_MIDRUN_GCLK, adc_mode=0b01, params_4b=p4, params_8b=p8_zero, side=0
-        )
+        for vec_idx, vec_p8 in enumerate((p8, (0, 0, 0, 0), (255, 255, 255, 255))):
+            h.set_knobs_8b(vec_p8)
+            for side_idx, side in enumerate((0, 1, 2)):
+                if side_idx == 0:
+                    wait = _SETTLE_COLD_GCLK if vec_idx == 0 else _SETTLE_MIDRUN_GCLK
+                else:
+                    wait = 4
+                await _wait_gclk_and_check_dacs(
+                    h,
+                    wait,
+                    adc_mode=0b01,
+                    params_4b=p4,
+                    params_8b=vec_p8,
+                    side=side,
+                    check_frames=2,
+                )
 
 
 @cocotb.test()
@@ -350,7 +356,7 @@ async def cocotb_adc8b_dynamic_mode_switch_and_ena_flush(dut):
 
 
 def test_ishikai_reset_and_standby() -> None:
-    """Verify `rst_n=0` and `ena=0` standby power-gating clamps for ISHI-KAI."""
+    """Verify `rst_n=0` clamp, `ena=0 -> 1` resume, and mid-run `rst_n=0 -> 1` recovery for ISHI-KAI."""
     run_reset_and_standby("ishikai")
 
 
@@ -360,7 +366,7 @@ def test_ishikai_end_to_end_mixed_signal() -> None:
 
 
 def test_ishikai_transport() -> None:
-    """Verify all 4 transport control tests (`step_mode`, `step_in`, `t_reset`) for ISHI-KAI."""
+    """Verify all 7 transport control & CDC corner-case tests for ISHI-KAI."""
     run_transport("ishikai")
 
 

@@ -258,7 +258,7 @@ jobs:
           GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
         run: |
           uv run pytest ishikai/test_ishikai_cocotb.py \
-            -k "reset or mixed_signal or ties_and_div250" \
+            -k "reset or mixed_signal or transport or ties_and_div250 or sides_and_dmm" \
             --junitxml=gen/results_ishikai_gl_icarus.xml \
             -v
           SDF_FILE="$PWD/ishikai/final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf" \

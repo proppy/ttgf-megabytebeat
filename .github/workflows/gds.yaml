@@ -206,7 +206,7 @@ jobs:
           GATES=yes SIM=icarus uv run pytest \
             ttgf/test_ttgf_cocotb.py \
             ttgf/test_ttgf_cocotb_extams.py \
-            -k "reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux" \
+            -k "reset or mixed_signal or transport or mode5 or mode6 or mode7 or ui_dac_mux or char_mode" \
             --junitxml=gen/results_gl_icarus.xml \
             -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
