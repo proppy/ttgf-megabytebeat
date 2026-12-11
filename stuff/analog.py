@@ -216,12 +216,16 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
         pg_name = pg["name"]
         pg_use = str(pg["use"]).upper()
         pg_lyr = pg.get("layer", "Metal3")
-        pg_shape = str(pg.get("shape", "STRIPE")).upper()
+        pg_shape = pg.get("shape")
+        if pg_shape is not None:
+            pg_shape = str(pg_shape).upper()
+            if pg_shape not in {"ABUTMENT", "RING", "FEEDTHRU"}:
+                raise ValueError(f"Unsupported LEF 5.8 PIN SHAPE {pg_shape!r} on {pg_name}")
         lines += [
             f"  PIN {pg_name}",
             "    DIRECTION INOUT ;",
             f"    USE {pg_use} ;",
-            f"    SHAPE {pg_shape} ;",
+            *([f"    SHAPE {pg_shape} ;"] if pg_shape is not None else []),
             "    PORT",
             f"      LAYER {pg_lyr} ;",
             *[

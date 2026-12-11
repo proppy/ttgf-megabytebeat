@@ -878,8 +878,8 @@ def build_adc(
     cell.info["area"] = width * height
     cell.info["adc_in_pin"] = (sum_x, sum_y)
     cell.info["pg_pins"] = [
-        {"name": "VDD", "use": "POWER", "layer": "Metal3", "shape": "STRIPE", "rects": vdd_rects},
-        {"name": "VSS", "use": "GROUND", "layer": "Metal3", "shape": "STRIPE", "rects": vss_rects},
+        {"name": "VDD", "use": "POWER", "layer": "Metal3", "rects": vdd_rects},
+        {"name": "VSS", "use": "GROUND", "layer": "Metal3", "rects": vss_rects},
     ]
     cell.flatten()
 

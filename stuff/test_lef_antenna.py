@@ -201,7 +201,7 @@ def test_adc_lef_antenna_properties() -> None:
         pg = pins[pg_name]
         assert pg.direction == "INOUT"
         assert pg.use == pg_use
-        assert pg.shape == "STRIPE"
+        assert pg.shape is None
         assert pg.layer == "Metal3"
         assert len(pg.rects) == n_stripes
 
@@ -274,7 +274,7 @@ def test_adc8_lef_antenna_properties() -> None:
         pg = pins[pg_name]
         assert pg.direction == "INOUT"
         assert pg.use == pg_use
-        assert pg.shape == "STRIPE"
+        assert pg.shape is None
         assert pg.layer == "Metal3"
         assert len(pg.rects) == n_stripes
 
