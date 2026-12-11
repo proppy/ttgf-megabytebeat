@@ -133,22 +133,38 @@ EXTRA_EXCLUDED_CELLS:
 # and contradicts its own CTS_MAX_CAP (0.5 pF), causing cross-macro clkbuf_8 repeaters
 # (Liberty max_cap = 1.974 pF) to fail at 0.21-0.26 pF; 0.5 pF matches CTS_MAX_CAP while
 # OpenSTA still enforces every weaker cell's Liberty max_capacitance and 3.0 ns max_transition.
+# 8 MHz / 32 kHz audio macro has >100x gclk timing margin; AREA 2 (matching TT src/config.json)
+# cuts comb area by ~36% and gate count by ~34% vs LibreLane's default DELAY 4, relieving
+# routing congestion and keeping utilization ~45% with zero slew/cap violations.
+SYNTH_STRATEGY: "AREA 2"
 MAX_CAPACITANCE_CONSTRAINT: 0.5
 DEFAULT_CORNER: nom_ss_125C_4v50
-DESIGN_REPAIR_MAX_SLEW_PCT: 30
+DESIGN_REPAIR_MAX_SLEW_PCT: 20
 RUN_POST_GRT_DESIGN_REPAIR: True
 RUN_POST_GRT_RESIZER_TIMING: True
-GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 30
+GRT_DESIGN_REPAIR_MAX_SLEW_PCT: 25
 GRT_DESIGN_REPAIR_MAX_CAP_PCT: 20
 CTS_DISTANCE_BETWEEN_BUFFERS: 80
 CTS_SINK_CLUSTERING_SIZE: 8
 CTS_SINK_CLUSTERING_MAX_DIAMETER: 100
+# Per-corner wire RC matching OpenRCX SPEF extraction (min/nom: 0.88x cap / 0.94x res;
+# max/nom: 1.15-1.17x cap / 1.06-1.14x res) so repair_design sees true max_ss_125C_4v50 RC.
 LAYERS_RC:
-  "*":
+  "min_*":
+    Metal2: {res: 0.212, cap: 0.000194}
+    Metal3: {res: 0.212, cap: 0.000194}
+    Metal4: {res: 0.212, cap: 0.000194}
+    Metal5: {res: 0.055, cap: 0.000194}
+  "nom_*":
     Metal2: {res: 0.225636, cap: 0.00022}
     Metal3: {res: 0.225636, cap: 0.00022}
     Metal4: {res: 0.225636, cap: 0.00022}
     Metal5: {res: 0.0585545, cap: 0.00022}
+  "max_*":
+    Metal2: {res: 0.250, cap: 0.00026}
+    Metal3: {res: 0.250, cap: 0.00026}
+    Metal4: {res: 0.250, cap: 0.00026}
+    Metal5: {res: 0.065, cap: 0.00026}
 PL_TARGET_DENSITY_PCT: 50
 GRT_ALLOW_CONGESTION: True
 PL_RESIZER_HOLD_SLACK_MARGIN: 0.5

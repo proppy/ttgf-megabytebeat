@@ -225,7 +225,7 @@ class _XlsBytebeatJit:
                 vp = c_vp()
                 self._check(
                     self._lib.xls_value_make_ubits(
-                        4, val & 0xF, ctypes.byref(err), ctypes.byref(vp)
+                        5, val & 0x1F, ctypes.byref(err), ctypes.byref(vp)
                     ),
                     err,
                 )

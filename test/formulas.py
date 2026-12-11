@@ -115,10 +115,10 @@ def sierpinskiharmony(t: int, a: int, b: int, c: int, d: int) -> int:
 
 def eval_tracks(t: int, a: int, b: int, c: int, d: int) -> list[int]:
     return [
-        the42melody(t, THE42_MASK_LUT[a], c),
-        fractaltrees(t, FRACTAL_M0_LUT[a], FRACTAL_M1_LUT[c]),
+        the42melody(t, THE42_MASK_LUT[a & 0xF], c),
+        fractaltrees(t, FRACTAL_M0_LUT[a & 0xF], FRACTAL_M1_LUT[c & 0xF]),
         untitleddroid(t, a, b, c, d),
-        atunetoshare(t, a, b, ATUNE_MASK_LUT[c]),
+        atunetoshare(t, a, b, ATUNE_MASK_LUT[c & 0xF]),
         sierpinskiharmony(t, a, b, c, d),
     ]
 
@@ -363,7 +363,7 @@ def eval_tracks_24_adc8b(
     if adc_mode == 0b00:
         return eval_tracks_24(t, a, b, c, d)
     if adc_mode == 0b01:
-        a8, b8, c8, d8 = p0 >> 4, p1 >> 4, p2 >> 4, p3 >> 4
+        a8, b8, c8, d8 = p0 >> 3, p1 >> 3, p2 >> 3, p3 >> 3
         tracks = eval_tracks_24(t, a8, b8, c8, d8)
         tracks[0] = the42melody(t, p0, c8)
         tracks[1] = fractaltrees(t, p0, p2 + 2)
