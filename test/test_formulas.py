@@ -289,12 +289,18 @@ def test_eval_tracks_24_adc8b_orthogonal_modes():
     assert eval_tracks_24_adc8b(t, 0b00, p4, p8) == eval_tracks_24(t, *p4)
     assert eval_tracks_24_adc8b(t, 0b00, p4, (0, 0, 0, 0)) == eval_tracks_24(t, *p4)
 
-    # 01: 8-bit synth ignores p4; full 8-bit resolution on T0, T1, T3, T5, T6, T8, T17, T21.
+    # 01: 8-bit synth ignores p4; full 8-bit resolution on T0, T1, T3, T5, T6, T8, T17, T21,
+    # and top 5 bits (p >> 3, range 0..31) on shift/small-multiplier parameters.
     m01 = eval_tracks_24_adc8b(t, 0b01, (0, 0, 0, 0), p8)
     assert m01 == eval_tracks_24_adc8b(t, 0b01, (15, 15, 15, 15), p8)
-    hi_base = eval_tracks_24(t, *(x >> 4 for x in p8))
+    hi_base = eval_tracks_24(t, *(x >> 3 for x in p8))
     for idx in (2, 4, 7, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23):
-        assert m01[idx] == hi_base[idx], f"Track {idx} should match upper-nibble eval"
+        assert m01[idx] == hi_base[idx], f"Track {idx} should match top-5-bit u5 eval"
+    # Verify u5 range >= 16 actually shifts/scales beyond u4 (e.g., DmmRamp t >> 20 vs t >> 10).
+    assert (
+        eval_tracks_24_adc8b(0x12345678, 0b01, p4, (20 << 3, 0, 0, 0))[22]
+        == (0x12345678 >> 20) & 0xFF
+    )
     # T1 m0=0 divide-by-zero safety & boundary codes 0..255.
     for code in (0, 1, 127, 128, 254, 255):
         out = eval_tracks_24_adc8b(t, 0b01, p4, (code, code, code, code))

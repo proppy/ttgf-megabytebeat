@@ -1008,11 +1008,11 @@ def _div10_env(
 
 
 _LOOPBACK_CV8_V = (0.50, 1.60, 2.80, 4.10)
-# p8 ~= [218.02, 39.87, 41.91, 137.88] -> [0xDA, 0x28, 0x2A, 0x8A] (nibbles a4=13, b4=2, c4=2, d4=8):
-# - All 4 low nibbles in {8, 10} (nibble-invariant across all 625 +/-2 LSB corners; p2 in [40..44] >= 32).
-# - p0 (218.02) and p3 (137.88) centered at 4k+2 with b4==c4==2: +/-1.5 LSB continuous margin for all 8
-#   Side A tracks strictly non-zero on sample_t in {7, 8} (min peak [7, 8, 255, 1, 1, 7, 1, 104]).
-_SYNTH8_CV8_V = (4.12, 0.63, 0.67, 2.55)
+# p8 ~= [218.02, 19.96, 19.96, 137.88] -> [0xDA, 0x14, 0x14, 0x8A] (top-5-bit u5 = [27, 2, 2, 17]):
+# - p0 (218.02) and p3 (137.88) centered at 4k+2 with b5==c5==2 (p1,p2 centered at 8k+4 in [16..23]):
+#   +/-1.5 LSB continuous margin for all 8 Side A tracks strictly non-zero on sample_t in {7, 8}
+#   (min peak [7, 8, 255, 16, 1, 7, 1, 184]) while exercising u5 >= 16 on a5=27 and d5=17.
+_SYNTH8_CV8_V = (4.12, 0.24, 0.24, 2.55)
 
 
 @pytest.fixture(scope="module")
@@ -1252,7 +1252,9 @@ def test_adc8b_standalone_bytebeat_waveform(cosim_run_8b_synth: CosimRun):
                 f"got code {got_p8[ch]}, expected {exp_code} ±2 LSB (physical V_M=2.4175V model)"
             )
         p0, p1, p2, p3 = got_p8
-        assert p2 >= 32, f"Expected p2 >= 32 to exercise the42melody dead-zone fix, got p2={p2}"
+        assert p2 >= 16, (
+            f"Expected p2 >= 16 to exercise c5=2 and non-zero ATuneToShare mask, got p2={p2}"
+        )
         exp_codes = _eval_tracks_mode01_py(sample_t, p0, p1, p2, p3)
         for k in range(TRACKS):
             if exp_codes[k] > 0:

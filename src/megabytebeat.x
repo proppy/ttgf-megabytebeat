@@ -69,7 +69,7 @@ pub fn sel_bits(n_tracks: u32, n_dac: u32, dac_sel: bool) -> u32 {
 //       * `7`:    ADC + ADC->DAC loopback (`uo_s = {b,a}`, `uio_s = {d,c}`; DAC0/DAC1 mirror selected ADCs)
 //   - `ADC_8B`: when true, enables orthogonal 2-bit `adc_mode_r` (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=loopback):
 //       * `2'b00`: 4-bit synth (untouched `bytebeat::samples<N_TRACKS>`, 8-bit ADCs gated off)
-//       * `2'b01`: 8-bit synth (full 8-bit masks/moduli/pattern on T0, T1, T3, T5, T6, T8, T17, T21; upper nibbles on shifts)
+//       * `2'b01`: 8-bit synth (full 8-bit masks/moduli/pattern on T0, T1, T3, T5, T6, T8, T17, T21; top 5 bits u5 on shifts/small multipliers)
 //       * `2'b10`: 4-bit ADC -> DAC mirrored loopback (`Side::SIDE_A` drives `[a<<4, b<<4, c<<4, d<<4] x2` across all 8 DACs; 8b ADCs gated off)
 //       * `2'b11`: 8-bit ADC -> DAC mirrored loopback (`Side::SIDE_A` drives `[p0, p1, p2, p3] x2` across all 8 DACs)
 pub struct MegaBytebeatState<N_TRACKS: u32> {
@@ -100,16 +100,14 @@ impl MegaBytebeatState {
         params_8b: u32,
     ) -> u8[N_TRACKS] {
         let p4 = bytebeat::Params::unpack(packed_params);
+        let p4_a = packed_params[0+:u4];
+        let p4_c = packed_params[8+:u4];
+        let p4_d = packed_params[12+:u4];
         let p0 = params_8b[0+:u8];
         let p1 = params_8b[8+:u8];
         let p2 = params_8b[16+:u8];
         let p3 = params_8b[24+:u8];
-        let p8_hi = bytebeat::Params {
-            a: p0[4+:u4],
-            b: p1[4+:u4],
-            c: p2[4+:u4],
-            d: p3[4+:u4],
-        };
+        let p8_hi = bytebeat::Params::unpack_8b_hi(params_8b);
 
         let use_8b = adc_mode[0+:u1] == u1:1;
         let base_p = if use_8b { p8_hi } else { p4 };
@@ -118,83 +116,74 @@ impl MegaBytebeatState {
         // Single shared eval per full-8b track (XLS DCE eliminates base_all[0,1,3,5,6,8,17,21]).
         let t0 = bytebeat::The42Melody::eval(
             t,
-            if use_8b { p0 } else { bytebeat::The42Melody::MASK_LUT[p4.a] },
-            base_p.c as u8,
+            if use_8b { p0 } else { bytebeat::The42Melody::MASK_LUT[p4_a] },
+            base_p.c,
         );
         let t1 = bytebeat::FractalTrees::eval(
             t,
-            if use_8b { p0 } else { bytebeat::FractalTrees::M0_LUT[p4.a] },
-            if use_8b { (p2 as u9) + u9:2 } else { bytebeat::FractalTrees::M1_LUT[p4.c] },
+            if use_8b { p0 } else { bytebeat::FractalTrees::M0_LUT[p4_a] },
+            if use_8b { (p2 as u9) + u9:2 } else { bytebeat::FractalTrees::M1_LUT[p4_c] },
         );
         let t3 = bytebeat::ATuneToShare::eval(
             t,
             base_p.a,
             base_p.b,
-            if use_8b { p2 } else { bytebeat::ATuneToShare::MASK_LUT[p4.c] },
+            if use_8b { p2 } else { bytebeat::ATuneToShare::MASK_LUT[p4_c] },
         );
         let t5 = bytebeat::ViznutOrig::eval(
             t,
             base_p.a,
             base_p.b,
             base_p.c,
-            if use_8b { p3 } else { ((p4.d as u8) << u8:2) | u8:3 },
+            if use_8b { p3 } else { ((p4_d as u8) << u8:2) | u8:3 },
         );
         let t6 = bytebeat::LostInSpace::eval(
             t,
             base_p.a,
             base_p.b,
             base_p.c,
-            if use_8b { p3 } else { ((p4.d as u8) << u8:2) | u8:2 },
+            if use_8b { p3 } else { ((p4_d as u8) << u8:2) | u8:2 },
         );
-        let pat16 = p4.d ++ p4.c ++ p4.b ++ p4.a;
         let t8 = bytebeat::RrrolaCa98::eval(
             t,
-            if use_8b { params_8b } else { pat16 ++ pat16 },
+            if use_8b { params_8b } else { packed_params ++ packed_params },
         );
         let t17 = bytebeat::Tejeez123::eval(
             t,
             base_p.a,
             base_p.b,
             base_p.c,
-            if use_8b { p3 } else { ((p4.d as u8) << u8:3) | u8:3 },
+            if use_8b { p3 } else { ((p4_d as u8) << u8:3) | u8:3 },
         );
         let t21 = bytebeat::Visy1st::eval(
             t,
             base_p.a,
             base_p.b,
             base_p.c,
-            if use_8b { p3 } else { ((p4.d as u8) << u8:2) | u8:1 },
+            if use_8b { p3 } else { ((p4_d as u8) << u8:2) | u8:1 },
         );
 
-        let synth_all = update(
-            update(
-                update(
-                    update(
-                        update(
-                            update(
-                                update(
-                                    update(base_all, u32:0, t0),
-                                    u32:1, t1,
-                                ),
-                                u32:3, t3,
-                            ),
-                            u32:5, t5,
-                        ),
-                        u32:6, t6,
-                    ),
-                    u32:8, t8,
-                ),
-                u32:17, t17,
-            ),
-            u32:21, t21,
-        );
+        let overrides = (u32, u8)[8]:[
+            (u32:0, t0),
+            (u32:1, t1),
+            (u32:3, t3),
+            (u32:5, t5),
+            (u32:6, t6),
+            (u32:8, t8),
+            (u32:17, t17),
+            (u32:21, t21),
+        ];
+        let synth_all = for (i, acc): (u32, u8[N_TRACKS_24]) in u32:0..u32:8 {
+            let (idx, val) = overrides[i];
+            update(acc, idx, val)
+        }(base_all);
         let synth = array_slice(synth_all, u32:0, u8[N_TRACKS]:[0, ...]);
 
         // Mirrored ADC -> DAC loopback (`adc_mode[1] == 1`): drives all 8 Side A DACs (`[0..3] x2`).
-        let lb0 = if use_8b { p0 } else { (p4.a as u8) << u8:4 };
-        let lb1 = if use_8b { p1 } else { (p4.b as u8) << u8:4 };
-        let lb2 = if use_8b { p2 } else { (p4.c as u8) << u8:4 };
-        let lb3 = if use_8b { p3 } else { (p4.d as u8) << u8:4 };
+        let lb0 = if use_8b { p0 } else { (p4_a as u8) << u8:4 };
+        let lb1 = if use_8b { p1 } else { (packed_params[4+:u4] as u8) << u8:4 };
+        let lb2 = if use_8b { p2 } else { (p4_c as u8) << u8:4 };
+        let lb3 = if use_8b { p3 } else { (p4_d as u8) << u8:4 };
         let lb_all = u8[N_TRACKS_24]:[lb0, lb1, lb2, lb3, lb0, lb1, lb2, lb3, u8:0, ...];
         let lb = array_slice(lb_all, u32:0, u8[N_TRACKS]:[0, ...]);
 
@@ -1424,9 +1413,10 @@ fn megabytebeat_samples_8b_mode00_invariance_test() {
 
 #[test]
 fn megabytebeat_samples_8b_mode01_synth_test() {
-    // Mode 01 (8b synth): independent of 4-bit `packed_params`; full 8-bit on all 8 mask/mod/pattern tracks.
+    // Mode 01 (8b synth): independent of 4-bit `packed_params`; full 8-bit on all 8 mask/mod/pattern tracks,
+    // and top 5 bits (`p[3+:u5]`, 0..31) on shift/small-multiplier parameters.
     let t = u32:0x123456;
-    let p8 = u32:0x81_a0_37_2a;  // p0=0x2a (42), p1=0x37, p2=0xa0 (hi=10), p3=0x81
+    let p8 = u32:0x81_a0_37_2a;  // p0=0x2a (>>3=5), p1=0x37 (>>3=6), p2=0xa0 (>>3=20), p3=0x81 (>>3=16)
     let got_a = MegaBytebeat<N_TRACKS_24, u32:8, false, false, true>::samples_8b(
         t, u16:0x0000, u2:1, p8,
     );
@@ -1435,16 +1425,16 @@ fn megabytebeat_samples_8b_mode01_synth_test() {
     );
     assert_eq(got_a, got_b);
     // All 8 full-8b tracks across Side A, Side B, and Bonus:
-    assert_eq(got_a[0], bytebeat::The42Melody::eval(t, u8:0x2a, u8:10));
+    assert_eq(got_a[0], bytebeat::The42Melody::eval(t, u8:0x2a, u5:20));
     assert_eq(got_a[1], bytebeat::FractalTrees::eval(t, u8:0x2a, u9:162));
-    assert_eq(got_a[3], bytebeat::ATuneToShare::eval(t, u4:2, u4:3, u8:0xa0));
-    assert_eq(got_a[5], bytebeat::ViznutOrig::eval(t, u4:2, u4:3, u4:10, u8:0x81));
-    assert_eq(got_a[6], bytebeat::LostInSpace::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got_a[3], bytebeat::ATuneToShare::eval(t, u5:5, u5:6, u8:0xa0));
+    assert_eq(got_a[5], bytebeat::ViznutOrig::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got_a[6], bytebeat::LostInSpace::eval(t, u5:5, u5:6, u5:20, u8:0x81));
     assert_eq(got_a[8], bytebeat::RrrolaCa98::eval(t, p8));
-    assert_eq(got_a[17], bytebeat::Tejeez123::eval(t, u4:2, u4:3, u4:10, u8:0x81));
-    assert_eq(got_a[21], bytebeat::Visy1st::eval(t, u4:2, u4:3, u4:10, u8:0x81));
-    // Shift-based tracks use upper nibbles {p3[7:4], p2[7:4], p1[7:4], p0[7:4]} = 0x8a32:
-    let p8_hi_all = bytebeat::samples<N_TRACKS_24>(t, u16:0x8a32);
+    assert_eq(got_a[17], bytebeat::Tejeez123::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got_a[21], bytebeat::Visy1st::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    // Shift/small-multiplier tracks use top 5 bits {a=5, b=6, c=20, d=16}:
+    let p8_hi_all = bytebeat::all_samples(t, bytebeat::Params::unpack_8b_hi(p8));
     assert_eq(got_a[2], p8_hi_all[2]);
     assert_eq(got_a[4], p8_hi_all[4]);
     assert_eq(got_a[7], p8_hi_all[7]);
