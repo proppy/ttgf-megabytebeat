@@ -84,11 +84,8 @@ if not failing:
 else:
     phase("Targeted Repair Plan")
     repair = await agent(
-        f"Following `.agents/rules/analog-python.md`, analyze these "
-        f"failing analog macro characterization runs:\n{failing}\n\n"
-        f"Identify the minimal geometry, resistor finger, LEF antenna, or `src/chip.py` bay-placement "
-        f"fix and specify the exact verification commands to confirm zero regression across all "
-        f"macros (do NOT edit files until approved).",
+        f"Apply `.agents/rules/analog-python.md` to diagnose these failing analog macro runs and "
+        f"return a minimal repair plan (do NOT edit files until approved):\n{failing}",
         schema={
             "type": "object",
             "properties": {

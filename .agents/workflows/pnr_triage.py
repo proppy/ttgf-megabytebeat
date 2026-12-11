@@ -110,11 +110,9 @@ log("Profile:", profile)
 
 phase("Root-Cause Diagnosis")
 diagnosis = await agent(
-    f"Following `.agents/rules/pnr-sdc.md`, diagnose this LibreLane failure profile:\n{profile}\n\n"
-    f"Check clock/SDC/hold-buffer root causes FIRST (if hold_buffers_rsz0032 > 600, inspect "
-    f"CTS tree depths and SDC `-edges` before touching density/slew knobs). Inspect the relevant "
-    f"repo files (`ishikai/config.yaml`, `ishikai/megabytebeat_macro.sdc`, `src/clk_div.x`, "
-    f"`src/chip.py`) and return a concrete, minimal repair plan (do NOT edit files).",
+    f"Apply `.agents/rules/pnr-sdc.md` to diagnose this LibreLane failure profile, inspect the "
+    f"relevant config/SDC/RTL files, and return a minimal repair plan (do NOT edit files):\n"
+    f"{profile}",
     schema={
         "type": "object",
         "properties": {
