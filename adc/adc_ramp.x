@@ -129,6 +129,62 @@ impl AdcState {
     }
 }
 
+pub const DEFAULT_PARAMS_4B: u16 = u16:0x0a2a;  // a=0xa, b=0x2, c=0xa, d=0x0
+
+// Per-tick output of the 4-bit ramp ADC proc (`AdcRamp4b`):
+//   - `en`:          forwarded standby-enable flag for downstream DAC/output gating
+//   - `params`:      registered 4x 4-bit packed ADC codes `{d, c, b, a}` (updated on `adc_vld`)
+//   - `sample_tick`: 1/4-rate audio sample strobe (`(adc.count & 3) == 3`, 32.000 kHz / 4 = 8 kHz)
+pub struct Adc4bTick {
+    en: bool,
+    params: u16,
+    sample_tick: bool,
+}
+
+// 4x 4-bit ramp ADC child proc clocked at 32.000 kHz (16-step sweep = 2.000 kHz CV refresh).
+// Emits registered `params` (`0x0a2a` initial) and `sample_tick` (`adc.count % 4 == 3`).
+// Because `adc_vld` only asserts at `adc.count == 0` while `sample_tick` asserts at `count % 4 == 3`,
+// registered `params` is already settled on every `sample_tick` and matches direct ADC readout 1:1.
+pub proc AdcRamp4b {
+    en_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
+    tick_s: chan<Adc4bTick> out,
+    adc: AdcState4b,
+    params: u16,
+}
+
+impl AdcRamp4b {
+    pub fn new(
+        en_r: chan<bool> in,
+        adc_in_r: chan<u4[4]> in,
+        tick_s: chan<Adc4bTick> out,
+    ) -> Self {
+        Self {
+            en_r,
+            adc_in_r,
+            tick_s,
+            adc: AdcState4b::new(),
+            params: DEFAULT_PARAMS_4B,
+        }
+    }
+
+    fn next(self) {
+        let adc = read(self.adc);
+        let params_reg = read(self.params);
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
+        let tok = join(tok_e, tok_a);
+
+        let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
+        let next_params = if adc_vld { adc_params } else { params_reg };
+        let sample_tick = (adc.count & u4:3) == u4:3;
+
+        send(tok, self.tick_s, Adc4bTick { en, params: params_reg, sample_tick });
+        write(self.adc, next_adc);
+        write(self.params, next_params);
+    }
+}
+
 // Standalone 4x 8-bit ramp ADC proc clocked on `gclk_adc` (320.000 kHz).
 // Drives registered `params_8b_s` (`{p3, p2, p1, p0}`) for pure FF-to-FF `gclk_adc -> gclk`
 // synchronous crossing (initial latency: 257 ticks to observe Sweep 1, then every 256 ticks).
@@ -411,3 +467,61 @@ impl AdcRamp8bProcTest {
         send(tok, self.terminator, true);
     }
 }
+
+#[test]
+proc AdcRamp4bProcTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    tick_r: chan<Adc4bTick> in,
+}
+
+impl AdcRamp4bProcTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (tick_s, tick_r) = chan<Adc4bTick>("tick");
+        AdcRamp4b::new(en_r, adc_in_r, tick_s).spawn();
+        Self { terminator, en_s, adc_in_s, tick_r }
+    }
+
+    fn next(self) {
+        // Ticks 0..15: sweep [5, 1, 3, 2], registered params holds DEFAULT_PARAMS_4B, sample_tick every 4 ticks.
+        let tok = for (i, tok): (u32, token) in u32:0..u32:16 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
+            let (tok, got) = recv(tok, self.tick_r);
+            assert_eq(got.en, true);
+            assert_eq(got.params, DEFAULT_PARAMS_4B);
+            assert_eq(got.sample_tick, (i % u32:4) == u32:3);
+            tok
+        }(join());
+
+        // Tick 16: commits Sweep 1 (0x2315) at posedge while pre-posedge output is still DEFAULT_PARAMS_4B.
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
+        let (tok, got16) = recv(tok, self.tick_r);
+        assert_eq(got16.params, DEFAULT_PARAMS_4B);
+        assert_eq(got16.sample_tick, false);
+
+        // Tick 17..19: observe settled 0x2315 (including sample_tick at tick 19).
+        let tok = for (i, tok): (u32, token) in u32:1..u32:4 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
+            let (tok, got) = recv(tok, self.tick_r);
+            assert_eq(got.params, u16:0x2315);
+            assert_eq(got.sample_tick, i == u32:3);
+            tok
+        }(tok);
+
+        // Standby en=false forwards en=false cleanly without corrupting registered params.
+        let tok = send(tok, self.en_s, false);
+        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
+        let (tok, got_off) = recv(tok, self.tick_r);
+        assert_eq(got_off.en, false);
+        assert_eq(got_off.params, u16:0x2315);
+
+        send(tok, self.terminator, true);
+    }
+}
+

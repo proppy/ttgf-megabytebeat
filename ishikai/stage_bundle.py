@@ -17,6 +17,7 @@ REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("gen/ishikai/clk_div.v", "clk_div.v"),
     ("dac/dac.x", "dac.x"),
     ("stuff/input_sync.v", "input_sync.v"),
+    ("stuff/xls_fifo_wrapper.v", "xls_fifo_wrapper.v"),
     ("bytebeat/megabytebeat.x", "megabytebeat.x"),
     ("gen/ishikai/megabytebeat.ir", "megabytebeat.ir"),
     ("gen/ishikai/megabytebeat.opt.ir", "megabytebeat.opt.ir"),

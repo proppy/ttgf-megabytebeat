@@ -360,6 +360,7 @@ def resolve_variant_sources(
         return sources, (gl_netlist.resolve(),)
 
     common = [
+        STUFF_DIR / "xls_fifo_wrapper.v",
         ADC_DIR / "sc_adc_ramp_1ch_4b.v",
         ADC_DIR / "r2r_ladder_4bit_sum.v",
         DAC_DIR / "sc_r2r_dac_8bit.v",

@@ -609,6 +609,7 @@ def _build_verilator_cosim_so(
                 (ISHIKAI_DIR / "test_cosim_tb.v").read_text(),
                 macro_sv,
                 (STUFF_DIR / "input_sync.v").read_text(),
+                (STUFF_DIR / "xls_fifo_wrapper.v").read_text(),
                 _make_clk_div_bypass_v(div10=div10),
                 adc8_v.read_text(),
                 core_v.read_text(),

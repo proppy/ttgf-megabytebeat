@@ -254,13 +254,8 @@ module megabytebeat_macro (
     wire         t_rst_rdy;
     wire         adc_rdy;
     wire         side_rdy;
-    wire         dac_ext_rdy;
     wire         adc_mode_rdy;
     wire         params_8b_rdy;
-    wire [7:0]   uo_unused;
-    wire         uo_vld;
-    wire [7:0]   uio_unused;
-    wire         uio_vld;
 
     megabytebeat u_megabytebeat (
         .clk             (gclk),
@@ -283,10 +278,6 @@ module megabytebeat_macro (
         ._side_r         (side_sync),
         ._side_r_vld     (1'b1),
         ._side_r_rdy     (side_rdy),
-        // Unused: MegaBytebeatIshikai (DEBUG_MODE=false) folds these to zero gates.
-        ._dac_ext_r      (8'd0),
-        ._dac_ext_r_vld  (1'b0),
-        ._dac_ext_r_rdy  (dac_ext_rdy),
         ._adc_mode_r     (adc_mode_sync),
         ._adc_mode_r_vld (1'b1),
         ._adc_mode_r_rdy (adc_mode_rdy),
@@ -298,19 +289,12 @@ module megabytebeat_macro (
         ._pcm_s_rdy      (1'b1),
         ._dac_s          (ua[11:4]),
         ._dac_s_vld      (dac_vld),
-        ._dac_s_rdy      (1'b1),
-        ._uo_s           (uo_unused),
-        ._uo_s_vld       (uo_vld),
-        ._uo_s_rdy       (1'b1),
-        ._uio_s          (uio_unused),
-        ._uio_s_vld      (uio_vld),
-        ._uio_s_rdy      (1'b1)
+        ._dac_s_rdy      (1'b1)
     );
 
     wire _unused = &{
         pcm_bus, pcm_vld, dac_vld, en_rdy, step_rdy, step_mode_rdy, t_rst_rdy,
-        adc_rdy, side_rdy, dac_ext_rdy, adc_mode_rdy, params_8b_rdy,
-        uo_unused, uo_vld, uio_unused, uio_vld,
+        adc_rdy, side_rdy, adc_mode_rdy, params_8b_rdy,
         div_en_rdy, div_tick_en_vld, div_tick_adc_vld,
         adc8_en_rdy, adc8_in_rdy, params_8b_vld,
         step_sync_lvl, step_sync_str, mode_sync_edge, mode_sync_str, trst_sync_edge, trst_sync_str,

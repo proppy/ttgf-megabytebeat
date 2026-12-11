@@ -11,6 +11,7 @@ VERILOG_FILES:
   - dir::../gen/ishikai/adc_ramp_8b.v
   - dir::../gen/ishikai/clk_div.v
   - dir::../stuff/input_sync.v
+  - dir::../stuff/xls_fifo_wrapper.v
   - dir::../gen/ishikai/megabytebeat.v
   - dir::../adc/sc_adc_ramp_1ch_4b.v
   - dir::../adc/sc_adc_ramp_1ch_8b.v
