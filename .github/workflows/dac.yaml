@@ -50,7 +50,7 @@ jobs:
       - name: Setup analog toolchain & GF180MCU PDK
         uses: ./.github/actions/setup-analog-env
 
-      - name: Verify 8-bit R-2R DAC (DRC, LVS, Magic PEX, PVT ngspice, render)
+      - name: Verify 8-bit R-2R DAC (DRC, LVS, Magic extresist PEX, Netgen dual-extractor, PVT/ΔINL ngspice, render)
         run: uv run python -m dac
 
       - name: Verify 8-bit R-2R DAC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)

@@ -104,10 +104,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice
+      - name: Install ngspice & netgen-lvs
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice
+          sudo apt-get install -y ngspice netgen-lvs
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5

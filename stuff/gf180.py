@@ -24,6 +24,7 @@ DRC_SCRIPT = GF180_DIR / "libs.tech/klayout/drc/run_drc.py"
 DRC_ARGS = ("--variant=D",)
 LVS_SCRIPT = GF180_DIR / "libs.tech/klayout/lvs/run_lvs.py"
 LVS_ARGS = ("--variant=D", "--lvs_sub=VSS", "--top_lvl_pins")
+NETGEN_SETUP = GF180_DIR / "libs.tech/netgen/gf180mcuD_setup.tcl"
 NG_DESIGN = GF180_DIR / "libs.tech/ngspice/design.ngspice"
 NG_LIB = GF180_DIR / "libs.tech/ngspice/sm141064.ngspice"
 LYP_PATH = GF180_DIR / "libs.tech/klayout/tech/gf180mcu.lyp"

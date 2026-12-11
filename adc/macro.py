@@ -1591,8 +1591,39 @@ def build(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
     return resolved_dir
 
 
+def compare_adc_corners(
+    pex_results: list[AdcCornerResult],
+    klayout_results: list[AdcCornerResult],
+    *,
+    max_delta_inl_lsb: float = analog.MAX_DUAL_EXTRACTOR_DELTA_INL_LSB,
+) -> list[tuple[AdcCornerResult, analog.DualExtractorInlDelta]]:
+    """Pair Magic PEX and KLayout-extracted ADC corners and compute per-step ΔINL."""
+    if len(pex_results) != len(klayout_results):
+        raise ValueError(
+            f"ADC corner count mismatch: pex={len(pex_results)} vs klayout={len(klayout_results)}"
+        )
+    by_key = {(r.corner, r.rcorner, r.vdd, r.temp): r for r in klayout_results}
+    paired: list[tuple[AdcCornerResult, analog.DualExtractorInlDelta]] = []
+    for pex_r in pex_results:
+        key = (pex_r.corner, pex_r.rcorner, pex_r.vdd, pex_r.temp)
+        kl_r = by_key.get(key)
+        if kl_r is None:
+            raise ValueError(f"Missing KLayout reference corner {key} for ADC ΔINL comparison")
+        paired.append(
+            (
+                pex_r,
+                analog.compare_inl(
+                    pex_r.trips,
+                    kl_r.trips,
+                    max_delta_inl_lsb=max_delta_inl_lsb,
+                ),
+            )
+        )
+    return paired
+
+
 def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
-    """Verify built 4-bit or 8-bit summing R-2R ADC macro (DRC/LVS, PVT ngspice, Magic PEX)."""
+    """Verify built 4-bit or 8-bit summing R-2R ADC macro (DRC/LVS, Magic extresist PEX, Netgen, PVT/ΔINL)."""
     cell_name, _, _, _, _, pins = _adc_defaults(bits)
     tool_checks = tools.check_native_tools(("klayout", "magic"))
     bad_tools = [c for c in tool_checks if not c.ok]
@@ -1610,6 +1641,7 @@ def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
 
     drc_dir = resolved_dir / ("drc_8b" if bits == BITS_8 else "drc")
     lvs_dir = resolved_dir / ("lvs_8b" if bits == BITS_8 else "lvs")
+    netgen_dir = resolved_dir / ("netgen_8b" if bits == BITS_8 else "netgen")
 
     drc = analog.run_klayout_drc(gds, drc_dir)
     assert drc.clean, f"KLayout DRC failed on {gds}:\n{drc.log}"
@@ -1621,30 +1653,74 @@ def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
         f"LVS extracted pin mismatch on {cell_name}: "
         f"extracted={sorted(lvs.ext_pins)} vs expected={sorted(lvs.expected_pins)}"
     )
+    assert lvs.cir_path is not None and lvs.cir_path.is_file(), (
+        f"KLayout LVS did not emit extracted netlist for {cell_name}"
+    )
     print(f"  [Analog check | {cell_name}] KLayout LVS (component-graph schematic vs GDS) matched.")
 
-    prefix = "ADC8 check" if bits == BITS_8 else "ADC check"
-    sch_results = simulate_adc_corners(spice, bits=bits)
-    _report_adc_corners(sch_results, label_prefix=prefix)
-    if bits == BITS_8:
-        _report_adc_8b_transients(
-            simulate_adc_8b_transient(spice, sch_results), label_prefix="ADC8 tran"
-        )
+    klayout_spice = resolved_dir / f"{cell_name}.klayout.spice"
+    klayout_spice.write_text(
+        analog.normalize_klayout_lvs_spice(
+            lvs.cir_path.read_text(encoding="utf-8"), cell_name, pins
+        ),
+        encoding="utf-8",
+    )
 
     pex = extract_adc_pex(gds, resolved_dir, pins=pins, bits=bits)
-    assert pex.ok, (
-        f"Magic PEX extraction on {cell_name} produced n_res={pex.n_res}, n_cap={pex.n_cap}"
+    assert pex.ok and pex.has_extresist and pex.lvs_spice_path is not None, (
+        f"Magic RC PEX extraction on {cell_name} incomplete: "
+        f"n_res={pex.n_res}, n_par_res={pex.n_par_res}, n_cap={pex.n_cap}, "
+        f"lvs_spice_path={pex.lvs_spice_path}"
     )
     print(
         f"  [Magic PEX | {cell_name}] Extracted {pex.spice_path} "
-        f"(R={pex.n_res}, C={pex.n_cap}, bleed={pex.n_float_bleed})"
+        f"(R={pex.n_res}, R_par={pex.n_par_res}, C={pex.n_cap}, bleed={pex.n_float_bleed})"
     )
+
+    netgen = analog.run_netgen_lvs(pex.lvs_spice_path, klayout_spice, cell_name, netgen_dir)
+    assert netgen.bulk_ok, (
+        f"Dual-extractor bulk terminal mismatch on {cell_name}: "
+        f"magic={sorted(set(netgen.magic_bulk_nodes))} vs "
+        f"klayout={sorted(set(netgen.klayout_bulk_nodes))} (expected {{'VSS'}})"
+    )
+    assert netgen.matched_uniquely, (
+        f"Netgen dual-extractor LVS (Magic vs KLayout) failed on {cell_name}:\n{netgen.report}"
+    )
+    print(
+        f"  [Dual-extractor | {cell_name}] Netgen LVS matched uniquely "
+        f"(Magic vs KLayout, bulk=VSS across {len(netgen.magic_bulk_nodes)} resistors)."
+    )
+
+    kl_prefix = "ADC8 KLayout" if bits == BITS_8 else "ADC KLayout"
+    kl_results = simulate_adc_corners(klayout_spice, bits=bits)
+    _report_adc_corners(kl_results, label_prefix=kl_prefix)
+    if bits == BITS_8:
+        _report_adc_8b_transients(
+            simulate_adc_8b_transient(klayout_spice, kl_results), label_prefix="ADC8 tran"
+        )
+
     pex_prefix = "ADC8 PEX check" if bits == BITS_8 else "ADC PEX check"
     pex_results = simulate_adc_corners(pex.spice_path, bits=bits)
     _report_adc_corners(pex_results, label_prefix=pex_prefix)
     if bits == BITS_8:
         _report_adc_8b_transients(
             simulate_adc_8b_transient(pex.spice_path, pex_results), label_prefix="ADC8 PEX tran"
+        )
+
+    steps = 1 << bits
+    for r, delta in compare_adc_corners(pex_results, kl_results):
+        label = f"{cell_name} {r.corner}/{r.rcorner} {r.vdd:.1f}V {r.temp:.0f}C"
+        assert delta.ok, (
+            f"{label}: dual-extractor ΔINL failed "
+            f"(max|INL_Magic_PEX - INL_KLayout|={delta.max_delta_inl:.4f} LSB "
+            f">= {delta.limit_lsb:.2f} LSB at step={delta.worst_code})"
+        )
+        print(
+            f"  [Dual-extractor | {r.corner:7s}/{r.rcorner:11s} {r.vdd:.1f}V {r.temp:4.0f}C] "
+            f"{steps}-step ΔINL OK: max|ΔINL|={delta.max_delta_inl:.4f} LSB "
+            f"(< {delta.limit_lsb:.2f} LSB, step={delta.worst_code}, "
+            f"KLayout={delta.ref_max_inl:.4f}, MagicPEX={delta.pex_max_inl:.4f})",
+            flush=True,
         )
     return resolved_dir
 

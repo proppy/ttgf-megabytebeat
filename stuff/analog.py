@@ -51,6 +51,7 @@ class LvsResult:
     ext_pins: tuple[str, ...]
     expected_pins: tuple[str, ...]
     log: str
+    cir_path: Path | None = None
 
     @property
     def pins_match(self) -> bool:
@@ -63,17 +64,49 @@ class LvsResult:
 
 @dataclass(frozen=True)
 class PexResult:
-    """Structured outcome of a Magic polygon parasitic extraction."""
+    """Structured outcome of a Magic polygon parasitic RC extraction."""
 
     spice_path: Path
     cell_name: str
     n_res: int
     n_cap: int
     n_float_bleed: int
+    lvs_spice_path: Path | None = None
+    n_par_res: int = 0
 
     @property
     def ok(self) -> bool:
         return self.n_res > 0 and self.n_cap > 0
+
+    @property
+    def has_extresist(self) -> bool:
+        return self.n_par_res > 0
+
+
+@dataclass(frozen=True)
+class NetgenLvsResult:
+    """Structured outcome of a Netgen dual-extractor LVS cross-check (Magic vs KLayout)."""
+
+    matched_uniquely: bool
+    cell_name: str
+    report_path: Path
+    report: str
+    log: str
+    magic_bulk_nodes: tuple[str, ...] = ()
+    klayout_bulk_nodes: tuple[str, ...] = ()
+
+    @property
+    def bulk_ok(self) -> bool:
+        return (
+            bool(self.magic_bulk_nodes)
+            and bool(self.klayout_bulk_nodes)
+            and set(self.magic_bulk_nodes) == {"VSS"}
+            and set(self.klayout_bulk_nodes) == {"VSS"}
+        )
+
+    @property
+    def ok(self) -> bool:
+        return self.matched_uniquely and self.bulk_ok
 
 
 @dataclass(frozen=True)
@@ -85,6 +118,29 @@ class LinearityResult:
     max_dnl: float
     max_inl: float
     min_dnl: float = 0.0
+
+
+MAX_DUAL_EXTRACTOR_DELTA_INL_LSB = 0.10
+
+
+@dataclass(frozen=True)
+class DualExtractorInlDelta:
+    """Per-code INL discrepancy between Magic RC PEX and KLayout-extracted transfer curves."""
+
+    n_points: int
+    pex_max_inl: float
+    ref_max_inl: float
+    max_delta_inl: float
+    worst_code: int
+    limit_lsb: float = MAX_DUAL_EXTRACTOR_DELTA_INL_LSB
+
+    @property
+    def max_inl_diff(self) -> float:
+        return abs(self.pex_max_inl - self.ref_max_inl)
+
+    @property
+    def ok(self) -> bool:
+        return math.isfinite(self.max_delta_inl) and self.max_delta_inl < self.limit_lsb
 
 
 def snap_grid(val: float, grid: float = gf180.GRID) -> float:
@@ -387,6 +443,7 @@ def run_klayout_lvs(
         ext_pins=ext_pins,
         expected_pins=tuple(pins),
         log=log,
+        cir_path=cir if cir.is_file() else None,
     )
 
 
@@ -399,6 +456,110 @@ def spice_to_ngspice(spice_path: Path, tech=gf180) -> str:
         spice_path.read_text(),
         flags=re.M,
     )
+
+
+def extract_resistor_bulk_nodes(spice_text: str, tech=gf180) -> tuple[str, ...]:
+    """Return terminal-3 bulk node names for every `tech.RES_MODEL` device in `spice_text`.
+
+    Supports Magic (`X... n1 n2 bulk model ...`), KLayout (`R$... n1 n2 bulk rval model ...`),
+    normalized KLayout (`XR_... n1 n2 bulk model ...`), and schematic (`RR_...`) resistor lines.
+    Missing bulk terminals are recorded as `""` so callers can detect them explicitly.
+    """
+    model_l = tech.RES_MODEL.lower()
+    model_re = re.compile(rf"\b{re.escape(tech.RES_MODEL)}\b", re.I)
+    bulks: list[str] = []
+    for raw_line in _unfold_spice_lines(spice_text):
+        line = raw_line.strip()
+        if not line or line.startswith(("*", ".", "+")):
+            continue
+        if not model_re.search(line):
+            continue
+        parts = line.split()
+        head = parts[0].upper()
+        if not head.startswith(("X", "R")):
+            continue
+        model_idx = next((i for i, tok in enumerate(parts) if tok.lower() == model_l), -1)
+        if model_idx < 0:
+            continue
+        if head.startswith("X"):
+            bulks.append(parts[3] if model_idx >= 4 else "")
+        else:
+            # KLayout emits `R$id n1 n2 bulk <rval> <model> ...` (model_idx == 5);
+            # schematic SPICE emits `RR_id n1 n2 bulk <model> ...` (model_idx == 4).
+            bulks.append(parts[3] if model_idx in (4, 5) else "")
+    return tuple(bulks)
+
+
+def normalize_klayout_lvs_spice(raw_cir: str, cell_name: str, pins: list[str], tech=gf180) -> str:
+    """Normalize KLayout LVS `.cir` into ngspice/netgen `.SUBCKT` with canonical `pins` order."""
+    unfolded = "\n".join(_unfold_spice_lines(raw_cir))
+    txt = re.sub(r"\\\$(\d+)", r"k_\1", unfolded)
+
+    hdr_re = re.compile(rf"^\.SUBCKT\s+{re.escape(cell_name)}\b(.*)$", re.M | re.I)
+    m_hdr = hdr_re.search(txt)
+    if m_hdr is None:
+        raise ValueError(f"KLayout LVS output missing `.SUBCKT {cell_name}` header")
+    ext_pins = m_hdr.group(1).split()
+    if set(ext_pins) != set(pins):
+        raise ValueError(
+            f"KLayout LVS pin set mismatch on {cell_name}: "
+            f"extracted={sorted(ext_pins)} vs expected={sorted(pins)}"
+        )
+    txt = hdr_re.sub(f".SUBCKT {cell_name} {' '.join(pins)}", txt, count=1)
+
+    res_pat = re.escape(tech.RES_MODEL)
+    kl_res_re = re.compile(
+        rf"^R\$?(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+({res_pat})\b(.*)$",
+        re.I,
+    )
+    w_re = re.compile(r"\b(?:r_width|w)=([^\s]+)", re.I)
+    l_re = re.compile(r"\b(?:r_length|l)=([^\s]+)", re.I)
+
+    out_lines: list[str] = []
+    for line in txt.splitlines():
+        m_res = kl_res_re.match(line.strip())
+        if m_res:
+            inst_id, n1, n2, bulk, model, tail = m_res.groups()
+            wm = w_re.search(tail)
+            lm = l_re.search(tail)
+            if wm and lm:
+                out_lines.append(
+                    f"XR_{inst_id} {n1} {n2} {bulk} {model} "
+                    f"r_width={wm.group(1)} r_length={lm.group(1)}"
+                )
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
+
+
+def strip_duplicate_m1_labels(gds_path: Path, out_gds: Path, tech=gf180) -> Path:
+    """Copy `gds_path` to `out_gds`, removing M1 pin labels duplicated on M2 for Magic `extresist`.
+
+    `add_m2_pin()` places identical labels on both Metal2 and Metal1 (because GF180MCU KLayout LVS
+    binds `metal2_label` to disconnected `metal2_ncap`). Leaving both stacked ports on the same net
+    triggers an infinite loop in Magic `extresist`; removing only M1 labels whose exact pin name
+    already exists on M2 lets Magic extract full `Metal2 -> Via1 -> Metal1 -> Contact` resistance
+    without modifying the tapeout GDS.
+    """
+    if kdb is None:
+        raise ImportError("klayout.db is required to deduplicate M1/M2 pin labels")
+    ly = kdb.Layout()
+    ly.read(str(gds_path))
+    m1_lbl = ly.find_layer(34, 10)
+    m2_lbl = ly.find_layer(36, 10)
+    if m1_lbl is not None and m2_lbl is not None:
+        for cell in ly.each_cell():
+            m2_names = {s.text.string for s in cell.shapes(m2_lbl).each() if s.is_text()}
+            if not m2_names:
+                continue
+            to_erase = [
+                s for s in cell.shapes(m1_lbl).each() if s.is_text() and s.text.string in m2_names
+            ]
+            for shape in to_erase:
+                cell.shapes(m1_lbl).erase(shape)
+    out_gds.parent.mkdir(parents=True, exist_ok=True)
+    ly.write(str(out_gds))
+    return out_gds
 
 
 def normalize_magic_pex_spice(
@@ -455,9 +616,12 @@ def run_magic_pex(
     run_dir: Path,
     cthresh_ff: float = 0.001,
     pdk_root: Path | None = None,
+    *,
+    extresist: bool = True,
+    lvs_spice_out: Path | None = None,
     tech=gf180,
 ) -> PexResult:
-    """Extract polygon-level parasitic C + coupling PEX netlist from `gds_path` via native Magic."""
+    """Extract Magic LVS SPICE and polygon-level RC (`extresist`) PEX netlist from `gds_path`."""
     gds_abs = gds_path.resolve()
     out_abs = out_spice.resolve()
     run_abs = run_dir.resolve()
@@ -473,49 +637,151 @@ def run_magic_pex(
     if magic_bin is None:
         raise FileNotFoundError("magic binary not found on PATH")
 
-    raw_path = run_abs / f"{cell_name}.raw.pex.spice"
-    tcl_path = run_abs / "extract_pex.tcl"
-    tcl_path.write_text(
-        "\n".join(
-            [
-                "drc off",
-                "crashbackups disable",
-                "locking disable",
-                f"gds read {gds_abs}",
-                f"load {cell_name}",
-                "select top cell",
-                "extract style ngspice()",
-                "extract do local",
-                "extract do capacitance",
-                "extract do coupling",
-                "extract do adjust",
-                "extract do unique",
-                "extract all",
-                "ext2spice lvs",
-                f"ext2spice cthresh {cthresh_ff}",
-                f"ext2spice -f ngspice -o {raw_path} {cell_name}.ext",
-                "quit -noprompt",
-                "",
-            ]
-        )
+    magic_gds = (
+        strip_duplicate_m1_labels(gds_abs, run_abs / f"{cell_name}.magic_in.gds", tech=tech)
+        if (extresist and kdb is not None)
+        else gds_abs
     )
+
+    raw_lvs_path = run_abs / f"{cell_name}.raw.lvs.spice"
+    raw_pex_path = run_abs / f"{cell_name}.raw.pex.spice"
+    lvs_out_abs = (lvs_spice_out or (run_abs / f"{cell_name}.lvs.spice")).resolve()
+    lvs_out_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    tcl_lines = [
+        "drc off",
+        "crashbackups disable",
+        "locking disable",
+        f"gds read {magic_gds}",
+        f"load {cell_name}",
+        "select top cell",
+        "extract style ngspice()",
+        "extract do local",
+        "extract do capacitance",
+        "extract do coupling",
+        "extract do adjust",
+        "extract do unique",
+        "extract all",
+        "ext2spice lvs",
+        f"ext2spice -f ngspice -o {raw_lvs_path} {cell_name}.ext",
+    ]
+    if extresist:
+        tcl_lines += [
+            "ext2sim labels on",
+            "ext2sim",
+            "extresist simplify off",
+            "extresist threshold 0",
+            "catch {extresist minresist 0}",
+            "catch {extresist mindelay 0}",
+            "extresist all",
+            "ext2spice lvs",
+            f"ext2spice cthresh {cthresh_ff}",
+            "ext2spice rthresh 0",
+            "ext2spice extresist on",
+            f"ext2spice -f ngspice -o {raw_pex_path} {cell_name}.ext",
+        ]
+    else:
+        tcl_lines += [
+            f"ext2spice cthresh {cthresh_ff}",
+            f"ext2spice -f ngspice -o {raw_pex_path} {cell_name}.ext",
+        ]
+    tcl_lines += ["quit -noprompt", ""]
+
+    tcl_path = run_abs / "extract_pex.tcl"
+    tcl_path.write_text("\n".join(tcl_lines))
 
     cmd = [magic_bin, "-dnull", "-noconsole", "-rcfile", str(magicrc), str(tcl_path)]
     env = {**os.environ, "PDK_ROOT": str(root), "PDK": "gf180mcuD"}
     res = subprocess.run(cmd, cwd=run_abs, env=env, capture_output=True, text=True)
-    if res.returncode != 0 or not raw_path.is_file():
+    if res.returncode != 0 or not raw_pex_path.is_file() or not raw_lvs_path.is_file():
         raise RuntimeError(f"Magic PEX failed on {gds_abs}:\n{res.stdout}\n{res.stderr}")
 
+    norm_lvs, _, _, _ = normalize_magic_pex_spice(raw_lvs_path.read_text(), cell_name, pins)
+    lvs_out_abs.write_text(norm_lvs)
+
     norm_spice, n_res, n_cap, n_float_bleed = normalize_magic_pex_spice(
-        raw_path.read_text(), cell_name, pins
+        raw_pex_path.read_text(), cell_name, pins
     )
     out_abs.write_text(norm_spice)
+    n_par_res = sum(
+        1
+        for line in norm_spice.splitlines()
+        if re.match(r"^R(?!_FLT\d+\b)\S+\s+\S+\s+\S+\s+", line.strip(), re.I)
+    )
     return PexResult(
         spice_path=out_abs,
         cell_name=cell_name,
         n_res=n_res,
         n_cap=n_cap,
         n_float_bleed=n_float_bleed,
+        lvs_spice_path=lvs_out_abs,
+        n_par_res=n_par_res,
+    )
+
+
+def run_netgen_lvs(
+    magic_lvs_spice: Path,
+    klayout_lvs_spice: Path,
+    cell_name: str,
+    run_dir: Path,
+    *,
+    pdk_root: Path | None = None,
+    tech=gf180,
+) -> NetgenLvsResult:
+    """Cross-check Magic-extracted SPICE against KLayout-extracted SPICE via `netgen`."""
+    netgen_bin = shutil.which("netgen") or shutil.which("netgen-lvs")
+    if netgen_bin is None:
+        raise FileNotFoundError("netgen / netgen-lvs binary not found on PATH")
+
+    setup_tcl = (
+        Path(pdk_root) / "gf180mcuD/libs.tech/netgen/gf180mcuD_setup.tcl"
+        if pdk_root is not None
+        else tech.NETGEN_SETUP
+    )
+    if not setup_tcl.is_file():
+        raise FileNotFoundError(f"Missing GF180MCU Netgen setup file: {setup_tcl}")
+
+    magic_abs = magic_lvs_spice.resolve()
+    klayout_abs = klayout_lvs_spice.resolve()
+    run_abs = run_dir.resolve()
+    run_abs.mkdir(parents=True, exist_ok=True)
+    report_path = run_abs / f"{cell_name}.netgen.out"
+
+    magic_bulks = extract_resistor_bulk_nodes(magic_abs.read_text(encoding="utf-8"), tech=tech)
+    klayout_bulks = extract_resistor_bulk_nodes(klayout_abs.read_text(encoding="utf-8"), tech=tech)
+
+    res = subprocess.run(
+        [
+            netgen_bin,
+            "-batch",
+            "lvs",
+            f"{magic_abs} {cell_name}",
+            f"{klayout_abs} {cell_name}",
+            str(setup_tcl),
+            str(report_path),
+        ],
+        cwd=run_abs,
+        capture_output=True,
+        text=True,
+    )
+    report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
+    log = res.stdout + res.stderr
+    has_property_errors = (
+        "Property errors were found." in report
+        or "There were property errors." in report
+        or "Property errors were found." in log
+    )
+    matched_uniquely = (
+        res.returncode == 0 and "Circuits match uniquely." in report and not has_property_errors
+    )
+    return NetgenLvsResult(
+        matched_uniquely=matched_uniquely,
+        cell_name=cell_name,
+        report_path=report_path,
+        report=report,
+        log=log,
+        magic_bulk_nodes=magic_bulks,
+        klayout_bulk_nodes=klayout_bulks,
     )
 
 
@@ -696,6 +962,45 @@ def measure_linearity(samples: list[float]) -> LinearityResult:
         max_dnl=max(map(abs, dnls)),
         max_inl=max(map(abs, inls)),
         min_dnl=min(dnls),
+    )
+
+
+def compare_inl(
+    pex_samples: list[float] | tuple[float, ...],
+    ref_samples: list[float] | tuple[float, ...],
+    *,
+    max_delta_inl_lsb: float = MAX_DUAL_EXTRACTOR_DELTA_INL_LSB,
+) -> DualExtractorInlDelta:
+    """Compute max per-code `|INL_pex[k] - INL_ref[k]|` across two transfer curves."""
+    n = len(pex_samples)
+    if n != len(ref_samples):
+        raise ValueError(
+            f"Transfer curve length mismatch for ΔINL comparison: pex={n} vs ref={len(ref_samples)}"
+        )
+    if n < 2:
+        raise ValueError(f"Expected >= 2 samples for ΔINL comparison, got {n}")
+    lsb_pex = (pex_samples[-1] - pex_samples[0]) / (n - 1)
+    lsb_ref = (ref_samples[-1] - ref_samples[0]) / (n - 1)
+    if lsb_pex <= 0.0 or lsb_ref <= 0.0:
+        return DualExtractorInlDelta(
+            n_points=n,
+            pex_max_inl=float("inf"),
+            ref_max_inl=float("inf"),
+            max_delta_inl=float("inf"),
+            worst_code=0,
+            limit_lsb=max_delta_inl_lsb,
+        )
+    inl_pex = [(pex_samples[k] - (pex_samples[0] + k * lsb_pex)) / lsb_pex for k in range(n)]
+    inl_ref = [(ref_samples[k] - (ref_samples[0] + k * lsb_ref)) / lsb_ref for k in range(n)]
+    deltas = [abs(a - b) for a, b in zip(inl_pex, inl_ref, strict=True)]
+    worst_code = max(range(n), key=deltas.__getitem__)
+    return DualExtractorInlDelta(
+        n_points=n,
+        pex_max_inl=max(map(abs, inl_pex)),
+        ref_max_inl=max(map(abs, inl_ref)),
+        max_delta_inl=deltas[worst_code],
+        worst_code=worst_code,
+        limit_lsb=max_delta_inl_lsb,
     )
 
 
