@@ -54,7 +54,7 @@ set_false_path -to $ana_ports
 
 # u_megabytebeat and input_sync are clocked by u_icg/Q (gclk = 1 clk pulse per 250 cycles = 32.000 kHz).
 # u_adc_ramp_8b is clocked by u_icg_adc/Q (gclk_adc = 1 clk pulse per 25 cycles = 320.000 kHz).
-# In `src/clk_div.x`, `tick_adc` fires at `sub_cnt == 24` and `tick_en` fires at `sub_cnt == 12`
+# In `ishikai/clk_div.x`, `tick_adc` fires at `sub_cnt == 24` and `tick_en` fires at `sub_cnt == 12`
 # (`main_cnt == 9`), permanently locking `gclk` 13 master cycles (1.625 us) after `gclk_adc` and
 # 12 master cycles (1.500 us) before the next `gclk_adc` (zero phase drift because 250 = 10 * 25).
 # Modeling both as exact half-phase staggered harmonic generated clocks (`-edges {1 2 51}` and

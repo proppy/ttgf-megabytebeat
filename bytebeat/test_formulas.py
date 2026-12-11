@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for shared bytebeat LUT reference models (`test/formulas.py`)."""
+"""Unit tests for shared bytebeat LUT reference models (`bytebeat/formulas.py`)."""
 
 from __future__ import annotations
 
@@ -120,8 +120,8 @@ def test_canonical_lut_parity():
 
 
 def test_ci_ams_and_cosim_invariants():
-    """Guard CI-only AMS invariants: `test_top_cocotb_extams::test_dac_ams_pvt` 127/128 carry & `test_ishikai_ngspice` >3.5 V step."""
-    # 1. test_top_cocotb_extams::test_dac_ams_pvt: frames 124:132 for tracks 2 & 4 with ADC [5, 1, 3, 0]
+    """Guard CI-only AMS invariants: `stuff/top_cocotb_extams.py::cocotb_dac_ams_pvt` 127/128 carry & `test_ishikai_ngspice` >3.5 V step."""
+    # 1. stuff/top_cocotb_extams.py::cocotb_dac_ams_pvt: frames 124:132 for tracks 2 & 4 with ADC [5, 1, 3, 0]
     #    must include both 127 and 128 to exercise the R-2R MSB carry transition.
     seen_codes: set[int] = set()
     for t in range(124, 132):

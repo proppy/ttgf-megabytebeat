@@ -3,7 +3,7 @@
 //
 // Thin Verilator d_cosim testbench wrapper around the actual ISHI-KAI macro
 // (`ishikai/megabytebeat_macro.sv`) for closed-loop Eurorack SPICE co-simulation
-// (`test/test_cosim.spice` and 8-bit ADC decks). Feeds the 4x 4-bit SPICE ADC
+// (`ishikai/test_cosim.spice` and 8-bit ADC decks). Feeds the 4x 4-bit SPICE ADC
 // comparators into `ua[3:0]` and 4x 8-bit SPICE ADC comparators into `ua[15:12]`,
 // taps the real XLS ramp steps and 8-track DAC codes out to SPICE, and exposes
 // passive ADC-latch debug probes for pytest assertions.
@@ -68,7 +68,7 @@ module test_cosim_tb (
     wire _unused_macro = &{ua[11:4], vdd_bb_hi_s, vss_lo_s, 1'b0};
 
     // Tap the real XLS ramp-ADC steps and actual East DAC `.d` ports directly
-    // (instance paths auto-discovered by test_ishikai_ngspice.py via chip.py, independent of
+    // (instance paths auto-discovered by test_ishikai_ngspice.py via stuff/chip.py, independent of
     // whether `adc_mode == 2'b11` loopback routes through `pcm_bus` or `dac_codes`).
     assign adc_step  = `COSIM_ADC0_INST.step;
     assign adc8_step = `COSIM_ADC8_0_INST.step;

@@ -22,7 +22,7 @@ runs:
         if [ ! -x "${VLT_DIR}/bin/verilator" ]; then
           mkdir -p "${VLT_DIR}"
           ZIP_PATH="${RUNNER_TEMP}/verilator.zip"
-          curl --fail --show-error --silent -L \
+          curl --fail --show-error --silent --retry 3 --retry-delay 5 -L \
             "https://github.com/veryl-lang/verilator-package/releases/download/${{ inputs.verilator-version }}/verilator-ubuntu-24.04.zip" \
             -o "${ZIP_PATH}"
           unzip -q -o "${ZIP_PATH}" -d "${VLT_DIR}"

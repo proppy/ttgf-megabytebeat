@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lowering-integrity WAV tests (`model <-> ir-jit`) via `libxls.so` C API (`ctypes`).
 
-Compiles `src/bytebeat.x` (`__bytebeat__all_samples`) through XLS's DSLX -> IR -> LLVM JIT
+Compiles `bytebeat/bytebeat.x` (`__bytebeat__all_samples`) through XLS's DSLX -> IR -> LLVM JIT
 pipeline via `lib/libxls.so` bundled in the `proppy/xls` release archive and asserts bit-exact
-parity against the Python reference model (`test/formulas.py`) across:
-  - 24 tracks x 8,000 samples (1.000 s @ 8 kHz) at default `INIT_PARAMS` -> `test/output/dslx/`
+parity against the Python reference model (`bytebeat/formulas.py`) across:
+  - 24 tracks x 8,000 samples (1.000 s @ 8 kHz) at default `INIT_PARAMS` -> `gen/output/dslx/`
   - 24 tracks x 256 samples across 16 diverse `(a, b, c, d)` knob combinations
 """
 
@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
+from stuff import find_xls_stdlib as _find_xls_stdlib, xls_version_key  # noqa: E402
 from stuff.wav import SAMPLE_RATE, write_wav  # noqa: E402
 
 INIT_PARAMS = (0xA, 0x2, 0xA, 0x0)
@@ -54,31 +55,15 @@ def _find_libxls() -> Path | None:
                 xls_dir / "libxls.so",
             ]
         )
-    for xls_dir in sorted(Path("/tmp").glob("xls-*"), reverse=True):
+    for xls_dir in sorted(
+        Path("/tmp").glob("xls-*"),
+        key=lambda p: xls_version_key(p.name),
+        reverse=True,
+    ):
         candidates.extend([xls_dir / "lib/libxls.so", xls_dir / "lib/libxls.dylib"])
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
-    return None
-
-
-def _find_xls_stdlib() -> Path | None:
-    """Locate XLS DSLX stdlib dir via `XLS_STDLIB_PATH` or alongside `interpreter_main`."""
-    explicit = os.environ.get("XLS_STDLIB_PATH", "").strip()
-    if explicit:
-        path = Path(explicit).expanduser()
-        if not path.is_dir():
-            raise FileNotFoundError(f"XLS_STDLIB_PATH set but not found: {path}")
-        return path.resolve()
-
-    interp = shutil.which("interpreter_main")
-    if interp:
-        cand = Path(interp).resolve().parent / "xls/dslx/stdlib"
-        if cand.is_dir():
-            return cand
-    for cand in sorted(Path("/tmp").glob("xls-*/xls/dslx/stdlib"), reverse=True):
-        if cand.is_dir():
-            return cand
     return None
 
 

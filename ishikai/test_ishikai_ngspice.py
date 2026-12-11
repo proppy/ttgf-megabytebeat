@@ -28,7 +28,7 @@ ISHIKAI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ISHIKAI_DIR.parent
 ADC_DIR = REPO_ROOT / "adc"
 DAC_DIR = REPO_ROOT / "dac"
-CLK_DIV_DIR = REPO_ROOT / "clk_div"
+STUFF_DIR = REPO_ROOT / "stuff"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -608,7 +608,7 @@ def _build_verilator_cosim_so(
                 "\n".join(defines),
                 (ISHIKAI_DIR / "test_cosim_tb.v").read_text(),
                 macro_sv,
-                (CLK_DIV_DIR / "input_sync.v").read_text(),
+                (STUFF_DIR / "input_sync.v").read_text(),
                 _make_clk_div_bypass_v(div10=div10),
                 adc8_v.read_text(),
                 core_v.read_text(),
@@ -910,7 +910,7 @@ V_IO_VSS vss_io 0 0.0
 
 * Direct core-level digital stimuli: the 5 non-clock digital gf180mcu_fd_io__in_s pads
 * (XPAD_BPM, XPAD_RST, XPAD_ENA, XPAD_MODE0, XPAD_MODE1, including PD=vdd_core pull-downs and
-* -5 V..+8 V ESD/Schmitt) are physically verified in baseline test/test_cosim.spice; all 8 ADCs,
+* -5 V..+8 V ESD/Schmitt) are physically verified in baseline ishikai/test_cosim.spice; all 8 ADCs,
 * 8 DACs, and 16 asig_5p0 analog pads remain full transistor-level.
 * 320.000 kHz input clock (T = 3.125 us); /10 bypass produces exact 32.000 kHz gclk
 V_CLK clk_core 0 PULSE(0 5.0 5u 20n 20n 1.5625u 3.125u)

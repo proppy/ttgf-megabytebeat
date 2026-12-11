@@ -13,10 +13,10 @@ REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("adc/adc_ramp.x", "adc_ramp.x"),
     ("gen/ishikai/adc_ramp_8b.v", "adc_ramp_8b.v"),
     ("bytebeat/bytebeat.x", "bytebeat.x"),
-    ("clk_div/clk_div.x", "clk_div.x"),
+    ("ishikai/clk_div.x", "clk_div.x"),
     ("gen/ishikai/clk_div.v", "clk_div.v"),
     ("dac/dac.x", "dac.x"),
-    ("clk_div/input_sync.v", "input_sync.v"),
+    ("stuff/input_sync.v", "input_sync.v"),
     ("bytebeat/megabytebeat.x", "megabytebeat.x"),
     ("gen/ishikai/megabytebeat.ir", "megabytebeat.ir"),
     ("gen/ishikai/megabytebeat.opt.ir", "megabytebeat.opt.ir"),
@@ -99,10 +99,9 @@ def rewrite_config_for_ishikai(config_text: str) -> str:
     """Rewrite dir:: paths (from either ishikai/ or gen/) for chip/macros/megabytebeat/."""
     rewritten = config_text
     for prefix in (
-        "dir::../src/",
         "dir::../adc/",
         "dir::../dac/",
-        "dir::../clk_div/",
+        "dir::../stuff/",
         "dir::../gen/ishikai/",
         "dir::ishikai/",
     ):

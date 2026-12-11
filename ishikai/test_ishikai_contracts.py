@@ -16,7 +16,6 @@ import yaml
 
 ISHIKAI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ISHIKAI_DIR.parent
-CLK_DIV_DIR = REPO_ROOT / "clk_div"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -135,13 +134,13 @@ def _write_synthetic_3bank_spef(
 
 
 def test_sdc_dual_generated_clocks_stagger_parity() -> None:
-    """Guard SDC `-edges` parity with `src/clk_div.x` half-phase stagger & reset flush safety."""
+    """Guard SDC `-edges` parity with `ishikai/clk_div.x` half-phase stagger & reset flush safety."""
     sdc = (ISHIKAI_DIR / "megabytebeat_macro.sdc").read_text(encoding="utf-8")
-    clk_div = (CLK_DIV_DIR / "clk_div.x").read_text(encoding="utf-8")
+    clk_div = (ISHIKAI_DIR / "clk_div.x").read_text(encoding="utf-8")
     sv = (ISHIKAI_DIR / "megabytebeat_macro.sv").read_text(encoding="utf-8")
 
     m_div = re.search(r"ClkDivDual\s*<\s*u32:(\d+)\s*,\s*u32:(\d+)\s*>", clk_div)
-    assert m_div, "Missing ClkDivDual<u32:SUB, u32:MAIN> in src/clk_div.x"
+    assert m_div, "Missing ClkDivDual<u32:SUB, u32:MAIN> in ishikai/clk_div.x"
     sub_div, main_div = int(m_div.group(1)), int(m_div.group(2))
     assert re.search(r"sub_mid\s*=\s*sub_cnt\s*==\s*\(\(SUB_DIV\s*/\s*u32:2\)", clk_div)
     assert re.search(r"tick_en\s*=\s*en\s*&&\s*sub_mid\s*&&\s*main_last", clk_div)

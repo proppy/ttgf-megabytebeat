@@ -10,7 +10,7 @@ DESIGN_NAME: megabytebeat_macro
 VERILOG_FILES:
   - dir::../gen/ishikai/adc_ramp_8b.v
   - dir::../gen/ishikai/clk_div.v
-  - dir::../clk_div/input_sync.v
+  - dir::../stuff/input_sync.v
   - dir::../gen/ishikai/megabytebeat.v
   - dir::../adc/sc_adc_ramp_1ch_4b.v
   - dir::../adc/sc_adc_ramp_1ch_8b.v
@@ -133,7 +133,7 @@ EXTRA_EXCLUDED_CELLS:
 # and contradicts its own CTS_MAX_CAP (0.5 pF), causing cross-macro clkbuf_8 repeaters
 # (Liberty max_cap = 1.974 pF) to fail at 0.21-0.26 pF; 0.5 pF matches CTS_MAX_CAP while
 # OpenSTA still enforces every weaker cell's Liberty max_capacitance and 3.0 ns max_transition.
-# 8 MHz / 32 kHz audio macro has >100x gclk timing margin; AREA 2 (matching TT src/config.json)
+# 8 MHz / 32 kHz audio macro has >100x gclk timing margin; AREA 2 (matching TT ttgf/config.json)
 # cuts comb area by ~36% and gate count by ~34% vs LibreLane's default DELAY 4, relieving
 # routing congestion and keeping utilization ~45% with zero slew/cap violations.
 SYNTH_STRATEGY: "AREA 2"

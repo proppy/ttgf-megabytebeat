@@ -1,4 +1,4 @@
-![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg)
+[![gds](../../actions/workflows/gds.yaml/badge.svg)](../../actions/workflows/gds.yaml) [![ishikai](../../actions/workflows/ishikai.yaml/badge.svg)](../../actions/workflows/ishikai.yaml) [![bytebeat](../../actions/workflows/bytebeat.yaml/badge.svg)](../../actions/workflows/bytebeat.yaml) [![adc](../../actions/workflows/adc.yaml/badge.svg)](../../actions/workflows/adc.yaml) [![dac](../../actions/workflows/dac.yaml/badge.svg)](../../actions/workflows/dac.yaml) [![stuff](../../actions/workflows/stuff.yaml/badge.svg)](../../actions/workflows/stuff.yaml) [![docs](../../actions/workflows/docs.yaml/badge.svg)](../../actions/workflows/docs.yaml) [![lint](../../actions/workflows/lint.yaml/badge.svg)](../../actions/workflows/lint.yaml)
 
 # Bytebeat's Mega Hits 2011 (EP)
 
@@ -37,7 +37,7 @@
 ```
 
 Extended Play / LP of canonical 2011 & popular Dollchan BYTEBEAT greatest hits on-a-chip:
-- **Tiny Tapeout (`MegaBytebeatTT`)**: frozen at Tracks `0..4` (`MegaBytebeat<5, 2, true, true>`, with per-formula 16-entry LUTs on Tracks 0, 1, 3).
+- **Tiny Tapeout (`MegaBytebeatTT`)**: Tracks `0..4` (`MegaBytebeatState<5>::step<2, true, true, false>`, with per-formula 16-entry LUTs on Tracks 0, 1, 3).
 - **ISHI-KAI (`MegaBytebeatIshikai`)**: all 24 tracks (`0..23`) on 8 simultaneous 8-bit R-2R DACs (`ua[11:4]`) with a 2-bit `Side` selector (`side[1:0]`: `SIDE_A` = Tracks `0..7`, `SIDE_B` = Tracks `8..15`, `BONUS` = Tracks `16..23`, `DMM` = Track `23` staircase broadcast across all 8 DACs).
 
 | Track | Side | ID | Title | Artist (Year) | Category | Default (`{d,c,b,a}`) |

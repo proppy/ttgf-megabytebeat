@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side variant metadata, simulator build cache, SDF/SPEF resolution, and cocotb runner.
 
-Contains zero cocotb DUT driver code (see `test/harness.py`) and zero WAV I/O (see `test/wav.py`).
+Contains zero cocotb DUT driver code (see `stuff/harness.py`) and zero WAV I/O (see `stuff/wav.py`).
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ STUFF_DIR = Path(__file__).resolve().parent
 REPO_ROOT = STUFF_DIR.parent
 ADC_DIR = REPO_ROOT / "adc"
 DAC_DIR = REPO_ROOT / "dac"
-CLK_DIV_DIR = REPO_ROOT / "clk_div"
 TTGF_DIR = REPO_ROOT / "ttgf"
 ISHIKAI_DIR = REPO_ROOT / "ishikai"
 GEN_DIR = REPO_ROOT / "gen"
@@ -372,7 +371,7 @@ def resolve_variant_sources(
             [
                 TTGF_DIR / "tb.v",
                 TTGF_DIR / "tt_um_proppy_megabytebeat.v",
-                CLK_DIV_DIR / "input_sync.v",
+                STUFF_DIR / "input_sync.v",
                 core_rtl,
                 *common,
             ]
@@ -394,7 +393,7 @@ def resolve_variant_sources(
             [
                 ISHIKAI_DIR / "tb_ishikai_macro.v",
                 ISHIKAI_DIR / "megabytebeat_macro.sv",
-                CLK_DIV_DIR / "input_sync.v",
+                STUFF_DIR / "input_sync.v",
                 clk_div_v,
                 adc8_v,
                 core_rtl,
@@ -425,7 +424,7 @@ def ensure_sim_build(
     gl_netlist: Path | None,
     waves: bool,
 ) -> Path:
-    """Compile (once per pytest session & unique config) into an isolated `test/sim_build/` dir."""
+    """Compile (once per pytest session & unique config) into an isolated `gen/sim_build/` dir."""
     sources, key_rtl = resolve_variant_sources(variant, sim=sim, gates=gates, gl_netlist=gl_netlist)
     use_power_pins = gates and _netlist_has_power_pins(key_rtl[0], variant.dut_module)
     cache_key = (
@@ -481,7 +480,7 @@ def ensure_sim_build(
     runner.build(
         sources=sources,
         defines=defines,
-        includes=[TTGF_DIR, ADC_DIR, DAC_DIR, CLK_DIV_DIR],
+        includes=[TTGF_DIR, ADC_DIR, DAC_DIR, STUFF_DIR],
         build_args=build_args,
         hdl_toplevel=variant.hdl_toplevel,
         timescale=("1ns", "1ps"),
@@ -577,7 +576,7 @@ def run_cocotb_test(
         env.update(extra_env)
 
     # Resolve path env vars consumed inside the cocotb child process (which runs with
-    # CWD = `test/sim_build/<variant>_<sim>_<mode>/`) against caller CWD / `REPO_ROOT`.
+    # CWD = `gen/sim_build/<variant>_<sim>_<mode>/`) against caller CWD / `REPO_ROOT`.
     for key, allow_disable in _CHILD_PATH_ENV_VARS:
         raw = env.get(key)
         if raw is None:

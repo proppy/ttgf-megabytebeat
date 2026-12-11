@@ -6,7 +6,7 @@ VDD vdd 0 {vdd}
 VSS vss 0 0.0
 VCODE vcode 0 0.0
 
-* Decode integer code v(vcode) = 0..255 into 8 logic bits matching src/sc_r2r_dac_8bit.v
+* Decode integer code v(vcode) = 0..255 into 8 logic bits matching dac/sc_r2r_dac_8bit.v
 B_D0 d0 0 V = (floor(floor(v(vcode)+0.5)/1)   - 2*floor(floor(v(vcode)+0.5)/2))   > 0.5 ? v(vdd) : 0.0
 B_D1 d1 0 V = (floor(floor(v(vcode)+0.5)/2)   - 2*floor(floor(v(vcode)+0.5)/4))   > 0.5 ? v(vdd) : 0.0
 B_D2 d2 0 V = (floor(floor(v(vcode)+0.5)/4)   - 2*floor(floor(v(vcode)+0.5)/8))   > 0.5 ? v(vdd) : 0.0

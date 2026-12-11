@@ -2,7 +2,7 @@
 * Expects env.spice in CWD defining PDK corner models, vdd param, 7t5v0 stdcells, and r2r_ladder_4bit_sum.
 .include env.spice
 
-* Structural channel matching src/sc_adc_ramp_1ch_4b.v
+* Structural channel matching adc/sc_adc_ramp_1ch_4b.v
 .SUBCKT sc_adc_ramp_1ch_4b vdd vss s3 s2 s1 s0 adc_in cmp
 X_TIEH hi vdd vdd vss vss gf180mcu_fd_sc_mcu7t5v0__tieh
 X_TERM hi drv_term vdd vdd vss vss gf180mcu_fd_sc_mcu7t5v0__clkinv_12

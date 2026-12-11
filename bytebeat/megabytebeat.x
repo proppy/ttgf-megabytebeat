@@ -4,12 +4,12 @@
 // Unified Mixed-Signal Multi-Track Bytebeat Synthesizer Proc (parametric on `N_TRACKS`, `N_DAC`,
 // `DAC_SEL`, `DEBUG_MODE`, & `ADC_8B`).
 // Composes 4x 4-bit ramp ADCs (`adc_ramp::AdcState::step` via #[extern_verilog]),
-// `N_TRACKS` canonical bytebeat formulas from `src/bytebeat.x` (single shared `t: u32` counter
+// `N_TRACKS` canonical bytebeat formulas from `bytebeat/bytebeat.x` (single shared `t: u32` counter
 // enabling XLS cross-track CSE via `bytebeat::samples<N_TRACKS>`), and `N_DAC` 8-bit poly R-2R DACs
 // (`dac::r2r_dac_bank<N_DAC>` via #[extern_verilog]) with combinational `en` standby power-gating.
 //
 // Specialized by thin target top wrappers:
-//   - `src/tt_megabytebeat.x` (`MegaBytebeatTT`): `MegaBytebeat<u32:5, u32:2, true, true, false>`
+//   - `ttgf/tt_megabytebeat.x` (`MegaBytebeatTT`): `MegaBytebeatState<N_TRACKS>::step<u32:2, true, true, false>`
 //     (5 tracks, 2 muxed DACs + raw 8-bit parallel PCM on `uo_s` + zero-FF characterization modes on `dac0_sel = 5..7`)
 //   - `ishikai/ishikai_megabytebeat.x` (`MegaBytebeatIshikai`): `MegaBytebeat<u32:24, u32:8, false, false, true>`
 //     (24 tracks, 8 simultaneous DACs selected by `Side : u2` = `SIDE_A`/`SIDE_B`/`BONUS`/`DMM`,

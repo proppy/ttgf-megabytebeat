@@ -261,7 +261,7 @@ class DacAmsBridge:
                 _, _, _, spice_path = analog.emit_macro(s, cell, pins, REPO_ROOT / "gen/dac")
                 dut._log.info("Generated passive DAC SPICE netlist -> %s", spice_path)
         if spice_path is None:
-            msg = f"{dac.CELL_NAME}.spice not found (set R2R_SPICE or run src/dac.py)"
+            msg = f"{dac.CELL_NAME}.spice not found (set R2R_SPICE or run uv run python -m dac)"
             if require:
                 raise RuntimeError(f"AMS_NGSPICE={mode} requested, but {msg}")
             dut._log.info("Skipping DacAmsBridge: %s", msg)
@@ -600,7 +600,7 @@ class AdcAmsBridge:
                 _, _, _, spice_path = analog.emit_macro(s, cell, pins, REPO_ROOT / "gen/adc")
                 dut._log.info("Generated passive ADC SPICE netlist -> %s", spice_path)
         if spice_path is None:
-            msg = f"{adc.CELL_NAME}.spice not found (set ADC_R2R_SPICE or run src/adc.py)"
+            msg = f"{adc.CELL_NAME}.spice not found (set ADC_R2R_SPICE or run uv run python -m adc)"
             if require:
                 raise RuntimeError(f"AMS_NGSPICE={mode} requested, but {msg}")
             dut._log.info("Skipping AdcAmsBridge: %s", msg)

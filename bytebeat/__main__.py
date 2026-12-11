@@ -11,16 +11,19 @@ import sys
 import pytest
 
 from bytebeat import BYTEBEAT_DIR
-from stuff import DSLX_SEARCH_PATH_STR
+from stuff import DSLX_SEARCH_PATH_STR, find_xls_stdlib
 
 
 def main(argv: list[str] | None = None) -> int:
     interp = shutil.which("interpreter_main")
     if interp:
+        stdlib = find_xls_stdlib()
+        stdlib_args = [f"--dslx_stdlib_path={stdlib}"] if stdlib is not None else []
         for dslx in ("bytebeat.x", "megabytebeat.x"):
             cmd = [
                 interp,
                 "--compare=jit",
+                *stdlib_args,
                 f"--dslx_path={DSLX_SEARCH_PATH_STR}",
                 str(BYTEBEAT_DIR / dslx),
             ]

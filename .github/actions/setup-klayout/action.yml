@@ -10,16 +10,27 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Cache KLayout ${{ inputs.klayout-version }} package
+      id: cache-klayout
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/klayout/klayout_${{ inputs.klayout-version }}-1_amd64.deb
+        key: klayout-${{ runner.os }}-ubuntu-24.04-${{ inputs.klayout-version }}
+
     - name: Install KLayout ${{ inputs.klayout-version }}
       shell: bash
       run: |
         set -euo pipefail
         KL_VER="${{ inputs.klayout-version }}"
-        DEB_PATH="${RUNNER_TEMP}/klayout_${KL_VER}-1_amd64.deb"
-        curl -fsSL \
-          "https://www.klayout.org/downloads/Ubuntu-24/klayout_${KL_VER}-1_amd64.deb" \
-          -o "${DEB_PATH}"
+        CACHE_DIR="${HOME}/.cache/klayout"
+        DEB_PATH="${CACHE_DIR}/klayout_${KL_VER}-1_amd64.deb"
+        mkdir -p "${CACHE_DIR}"
+        if [ ! -s "${DEB_PATH}" ]; then
+          curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 20 \
+            "https://www.klayout.org/downloads/Ubuntu-24/klayout_${KL_VER}-1_amd64.deb" \
+            -o "${DEB_PATH}.tmp"
+          mv "${DEB_PATH}.tmp" "${DEB_PATH}"
+        fi
         sudo apt-get update -qq
         sudo apt-get install -y -qq "${DEB_PATH}"
-        rm -f "${DEB_PATH}"
         klayout -v

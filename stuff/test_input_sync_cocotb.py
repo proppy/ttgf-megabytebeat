@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Standalone cocotb + pytest unit tests for `src/input_sync.v`."""
+"""Standalone cocotb + pytest unit tests for `stuff/input_sync.v`."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ from stuff.runner import patched_environ
 
 pytestmark = pytest.mark.cocotb
 
-CLK_DIV_DIR = Path(__file__).resolve().parent
-REPO_ROOT = CLK_DIV_DIR.parent
-INPUT_SYNC_V = CLK_DIV_DIR / "input_sync.v"
+STUFF_DIR = Path(__file__).resolve().parent
+REPO_ROOT = STUFF_DIR.parent
+INPUT_SYNC_V = STUFF_DIR / "input_sync.v"
 
 
 async def _reset_dut(dut) -> None:
@@ -143,7 +143,7 @@ def _run_input_sync(
         results_xml = get_runner(sim).test(
             hdl_toplevel="input_sync",
             hdl_toplevel_lang="verilog",
-            test_module="clk_div.test_input_sync_cocotb",
+            test_module="stuff.test_input_sync_cocotb",
             test_filter=test_filter,
             build_dir=build_dir,
             extra_env=env,
@@ -153,7 +153,7 @@ def _run_input_sync(
 
 
 def test_input_sync_pulse_stretch(tmp_path: Path) -> None:
-    """Run all PULSE_STRETCH=1 cocotb unit tests on `src/input_sync.v`."""
+    """Run all PULSE_STRETCH=1 cocotb unit tests on `stuff/input_sync.v`."""
     _run_input_sync(
         tmp_path,
         pulse_stretch=1,
@@ -163,7 +163,7 @@ def test_input_sync_pulse_stretch(tmp_path: Path) -> None:
 
 
 def test_input_sync_level_only(tmp_path: Path) -> None:
-    """Run PULSE_STRETCH=0 cocotb unit test on `src/input_sync.v`."""
+    """Run PULSE_STRETCH=0 cocotb unit test on `stuff/input_sync.v`."""
     _run_input_sync(
         tmp_path,
         pulse_stretch=0,

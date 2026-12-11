@@ -4,17 +4,43 @@ on:
   push:
     paths:
       - "adc/**"
+      - "dac/__init__.py"
+      - "dac/macro.py"
+      - "stuff/__init__.py"
       - "stuff/analog.py"
       - "stuff/gf180.py"
       - "stuff/tools.py"
       - "pyproject.toml"
       - ".github/workflows/adc.yaml"
+      - ".github/actions/setup-xls/**"
       - ".github/actions/setup-analog-env/**"
       - ".github/actions/setup-klayout/**"
       - ".github/actions/setup-magic/**"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  dslx:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup XLS
+        uses: ./.github/actions/setup-xls
+
+      - name: Run ADC DSLX tests (interpreter + JIT)
+        run: |
+          interpreter_main --compare=jit \
+            --dslx_stdlib_path="$XLS_STDLIB_PATH" \
+            --dslx_path="adc" \
+            adc/adc_ramp.x
+
   adc:
     name: adc_${{ matrix.bits }}b
     runs-on: ubuntu-24.04

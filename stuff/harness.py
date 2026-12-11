@@ -119,7 +119,7 @@ class TopDutAdapter:
             return False
         assert hasattr(self.dut.u_dut, "pcm_bus"), (
             "[ishikai] Expected dut.u_dut.pcm_bus to be exposed in RTL "
-            "(check test/verilator.vlt public_flat_rd)"
+            "(check stuff/verilator.vlt public_flat_rd)"
         )
         return True
 

@@ -4,17 +4,41 @@ on:
   push:
     paths:
       - "dac/**"
+      - "stuff/__init__.py"
       - "stuff/analog.py"
       - "stuff/gf180.py"
       - "stuff/tools.py"
       - "pyproject.toml"
       - ".github/workflows/dac.yaml"
+      - ".github/actions/setup-xls/**"
       - ".github/actions/setup-analog-env/**"
       - ".github/actions/setup-klayout/**"
       - ".github/actions/setup-magic/**"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  dslx:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Setup XLS
+        uses: ./.github/actions/setup-xls
+
+      - name: Run DAC DSLX tests (interpreter + JIT)
+        run: |
+          interpreter_main --compare=jit \
+            --dslx_stdlib_path="$XLS_STDLIB_PATH" \
+            --dslx_path="dac" \
+            dac/dac.x
+
   dac:
     runs-on: ubuntu-24.04
     steps:
