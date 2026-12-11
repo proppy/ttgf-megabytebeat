@@ -576,13 +576,19 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
             )
 
     # Guard OpenROAD PSM against PSM-0079 when LibreLane passes -vsrc without set_pdnsim_net_voltage
-    for sdc_path in (
-        ISHIKAI_DIR / "megabytebeat_macro.sdc",
-        REPO_ROOT / "ttgf/tt_um_proppy_megabytebeat.sdc",
+    for sdc_path, vdd_net, gnd_net in (
+        (ISHIKAI_DIR / "megabytebeat_macro.sdc", "VDD_BB", "VSS"),
+        (REPO_ROOT / "ttgf/tt_um_proppy_megabytebeat.sdc", "VPWR", "VGND"),
     ):
         sdc_txt = sdc_path.read_text(encoding="utf-8")
         assert "set_voltage $::env(LIB_VOLTAGE)" in sdc_txt, (
             f"Missing LIB_VOLTAGE set_voltage guard in {sdc_path.name}"
+        )
+        assert f"set_pdnsim_net_voltage -net {vdd_net} -voltage $::env(LIB_VOLTAGE)" in sdc_txt, (
+            f"Missing set_pdnsim_net_voltage for {vdd_net} in {sdc_path.name}"
+        )
+        assert f"set_pdnsim_net_voltage -net {gnd_net} -voltage 0" in sdc_txt, (
+            f"Missing set_pdnsim_net_voltage for {gnd_net} in {sdc_path.name}"
         )
 
     # Zero overlap between VDD_BB inner-ring boxes and VSS outer-ring boxes
