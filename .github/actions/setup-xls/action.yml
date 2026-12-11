@@ -29,16 +29,24 @@ runs:
       id: resolve
       shell: bash
       run: |
+        set -euo pipefail
         REPO="${{ inputs.xls-repo }}"
         VER="${{ inputs.xls-version }}"
         REPO="${REPO:-proppy/xls}"
         VER="${VER:-v0.0.0-11384-gead16df43}"
+        DIR="${RUNNER_TEMP}/xls-${VER}-linux-x64"
         echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
         echo "version=${VER}" >> "$GITHUB_OUTPUT"
-        echo "dir=${RUNNER_TEMP}/xls-${VER}-linux-x64" >> "$GITHUB_OUTPUT"
+        echo "dir=${DIR}" >> "$GITHUB_OUTPUT"
+        if [ -x "${DIR}/interpreter_main" ]; then
+          echo "present=true"
+        else
+          echo "present=false"
+        fi >> "$GITHUB_OUTPUT"
 
     - name: Cache XLS ${{ steps.resolve.outputs.version }}
       id: cache-xls
+      if: steps.resolve.outputs.present != 'true'
       uses: actions/cache@v4
       with:
         path: ${{ steps.resolve.outputs.dir }}

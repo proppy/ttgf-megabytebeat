@@ -28,7 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
-from stuff import find_xls_stdlib as _find_xls_stdlib  # noqa: E402
+from stuff import find_xls_stdlib as _find_xls_stdlib, xls_version_key  # noqa: E402
 from stuff.wav import SAMPLE_RATE, write_wav  # noqa: E402
 
 INIT_PARAMS = (0xA, 0x2, 0xA, 0x0)
@@ -55,7 +55,11 @@ def _find_libxls() -> Path | None:
                 xls_dir / "libxls.so",
             ]
         )
-    for xls_dir in sorted(Path("/tmp").glob("xls-*"), reverse=True):
+    for xls_dir in sorted(
+        Path("/tmp").glob("xls-*"),
+        key=lambda p: xls_version_key(p.name),
+        reverse=True,
+    ):
         candidates.extend([xls_dir / "lib/libxls.so", xls_dir / "lib/libxls.dylib"])
     for cand in candidates:
         if cand.is_file():

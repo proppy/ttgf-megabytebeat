@@ -45,7 +45,10 @@ def _discover_versions() -> tuple[str, str]:
         raise RuntimeError(
             "No xls-version found in .github/workflows/*.yaml or .github/actions/*/action.yml"
         )
-    old_ver = sorted(versions)[-1]
+    old_ver = sorted(
+        versions,
+        key=lambda v: [int(t) if t.isdigit() else t for t in re.split(r"([0-9]+)", v)],
+    )[-1]
 
     new_ver = str(args.get("xls_version", "")).strip()
     if not new_ver:

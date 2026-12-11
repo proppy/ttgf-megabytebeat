@@ -83,12 +83,12 @@ runs:
         xls-version: ${{ inputs.xls-version }}
     - name: test DSLX
       run: |
-        interpreter_main --compare=jit --dslx_stdlib_path=${{ steps.setup-xls.outputs.stdlib-path }} --dslx_path=${{ inputs.dslx-search-path }} ${{ inputs.dslx-path }}
+        interpreter_main --compare=jit "--dslx_stdlib_path=${{ steps.setup-xls.outputs.stdlib-path }}" --dslx_path=${{ inputs.dslx-search-path }} ${{ inputs.dslx-path }}
       shell: bash
     - name: convert DSLX to XLS ir
       run: |
         mkdir -p "$(dirname "${{ inputs.ir-path }}")" "$(dirname "${{ inputs.opt-ir-path }}")" "$(dirname "${{ inputs.verilog-path }}")"
-        ir_converter_main --dslx_stdlib_path=${{ steps.setup-xls.outputs.stdlib-path }} --dslx_path=${{ inputs.dslx-search-path }} --top=${{ inputs.dslx-top }} ${{ inputs.dslx-path }} > ${{ inputs.ir-path }}
+        ir_converter_main "--dslx_stdlib_path=${{ steps.setup-xls.outputs.stdlib-path }}" --dslx_path=${{ inputs.dslx-search-path }} --top=${{ inputs.dslx-top }} ${{ inputs.dslx-path }} > ${{ inputs.ir-path }}
       shell: bash
     - name: optimize XLS IR
       run: |
