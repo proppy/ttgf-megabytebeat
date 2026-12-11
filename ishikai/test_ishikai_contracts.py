@@ -575,6 +575,16 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
                 f"{label} VSRC ({x}, {y}) must lie on perimeter ring, not inside CORE_AREA"
             )
 
+    # Guard OpenROAD PSM against PSM-0079 when LibreLane passes -vsrc without set_pdnsim_net_voltage
+    for sdc_path in (
+        ISHIKAI_DIR / "megabytebeat_macro.sdc",
+        REPO_ROOT / "ttgf/tt_um_proppy_megabytebeat.sdc",
+    ):
+        sdc_txt = sdc_path.read_text(encoding="utf-8")
+        assert "set_voltage $::env(LIB_VOLTAGE)" in sdc_txt, (
+            f"Missing LIB_VOLTAGE set_voltage guard in {sdc_path.name}"
+        )
+
     # Zero overlap between VDD_BB inner-ring boxes and VSS outer-ring boxes
     for x1, y1, s1, _ in vdd_pts:
         for x2, y2, s2, _ in vss_pts:

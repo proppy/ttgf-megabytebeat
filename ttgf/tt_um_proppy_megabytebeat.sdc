@@ -58,3 +58,9 @@ if { [info exists ::env(OPENLANE_SDC_IDEAL_CLOCKS)] && $::env(OPENLANE_SDC_IDEAL
 } else {
     set_propagated_clock [all_clocks]
 }
+
+# Provide supply voltage to OpenROAD PSM when VSRC_LOC_FILES is set
+# (LibreLane's irdrop.tcl omits set_pdnsim_net_voltage in that branch, causing PSM-0079).
+if { [info exists ::env(LIB_VOLTAGE)] } {
+    set_voltage $::env(LIB_VOLTAGE)
+}
