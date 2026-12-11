@@ -22,14 +22,12 @@ from cocotb.handle import Force, HierarchyArrayObject, HierarchyObject, Release
 from cocotb.triggers import ValueChange
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import adc  # noqa: E402
-import analog  # noqa: E402
 import dac  # noqa: E402
-import gf180  # noqa: E402
+from stuff import analog, gf180  # noqa: E402
 
 
 def _natural_key(text: str) -> list[int | str]:

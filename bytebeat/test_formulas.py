@@ -7,11 +7,11 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-TEST_DIR = Path(__file__).resolve().parent
-if str(TEST_DIR) not in sys.path:
-    sys.path.insert(0, str(TEST_DIR))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from formulas import (  # noqa: E402
+from bytebeat.formulas import (  # noqa: E402
     ATUNE_MASK_LUT,
     DEFAULT_PARAMS_24,
     FRACTAL_M0_LUT,
@@ -279,7 +279,7 @@ def test_all_24_tracks_nontrivial_dynamics_and_knob_sensitivity():
 
 def test_eval_tracks_24_adc8b_orthogonal_modes():
     """Verify orthogonal `adc_mode[1:0]`: `00` 4b synth, `01` 8b synth (8 full-8b tracks), `10`/`11` mirrored loopback."""
-    from formulas import eval_tracks_24_adc8b
+    from bytebeat.formulas import eval_tracks_24_adc8b
 
     t = 0x123456
     p4 = (10, 2, 10, 5)

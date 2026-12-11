@@ -28,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover - layout/netlist export only needed for GDS generation
     kf = kdb = NetlistPort = PortRef = UnionFind = None  # type: ignore[assignment]
 
-import gf180
+from stuff import gf180
 
 Rect = tuple[float, float, float, float]
 

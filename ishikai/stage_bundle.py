@@ -9,24 +9,24 @@ import re
 import shutil
 from pathlib import Path
 
-REQUIRED_SRC_FILES = (
-    "adc_ramp.x",
-    "adc_ramp_8b.v",
-    "bytebeat.x",
-    "clk_div.x",
-    "clk_div.v",
-    "dac.x",
-    "input_sync.v",
-    "megabytebeat.x",
-    "megabytebeat.ir",
-    "megabytebeat.opt.ir",
-    "megabytebeat.v",
-    "r2r_ladder_4bit_sum.v",
-    "r2r_ladder_8bit.v",
-    "r2r_ladder_8bit_sum.v",
-    "sc_adc_ramp_1ch_4b.v",
-    "sc_adc_ramp_1ch_8b.v",
-    "sc_r2r_dac_8bit.v",
+REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
+    ("adc/adc_ramp.x", "adc_ramp.x"),
+    ("gen/ishikai/adc_ramp_8b.v", "adc_ramp_8b.v"),
+    ("bytebeat/bytebeat.x", "bytebeat.x"),
+    ("clk_div/clk_div.x", "clk_div.x"),
+    ("gen/ishikai/clk_div.v", "clk_div.v"),
+    ("dac/dac.x", "dac.x"),
+    ("clk_div/input_sync.v", "input_sync.v"),
+    ("bytebeat/megabytebeat.x", "megabytebeat.x"),
+    ("gen/ishikai/megabytebeat.ir", "megabytebeat.ir"),
+    ("gen/ishikai/megabytebeat.opt.ir", "megabytebeat.opt.ir"),
+    ("gen/ishikai/megabytebeat.v", "megabytebeat.v"),
+    ("adc/r2r_ladder_4bit_sum.v", "r2r_ladder_4bit_sum.v"),
+    ("dac/r2r_ladder_8bit.v", "r2r_ladder_8bit.v"),
+    ("adc/r2r_ladder_8bit_sum.v", "r2r_ladder_8bit_sum.v"),
+    ("adc/sc_adc_ramp_1ch_4b.v", "sc_adc_ramp_1ch_4b.v"),
+    ("adc/sc_adc_ramp_1ch_8b.v", "sc_adc_ramp_1ch_8b.v"),
+    ("dac/sc_r2r_dac_8bit.v", "sc_r2r_dac_8bit.v"),
 )
 
 REQUIRED_MACRO_FILES = (
@@ -97,7 +97,16 @@ def _get_antenna_violations(metrics: dict) -> int | None:
 
 def rewrite_config_for_ishikai(config_text: str) -> str:
     """Rewrite dir:: paths (from either ishikai/ or gen/) for chip/macros/megabytebeat/."""
-    rewritten = config_text.replace("dir::../src/", "dir::src/")
+    rewritten = config_text
+    for prefix in (
+        "dir::../src/",
+        "dir::../adc/",
+        "dir::../dac/",
+        "dir::../clk_div/",
+        "dir::../gen/ishikai/",
+        "dir::ishikai/",
+    ):
+        rewritten = rewritten.replace(prefix, "dir::src/")
     rewritten = rewritten.replace(
         "dir::../ishikai/megabytebeat_macro.sv", "dir::src/megabytebeat_macro.sv"
     )
@@ -116,7 +125,6 @@ def stage_bundle(
     config_path: Path | None = None,
 ) -> dict:
     """Copy sources, analog sub-macros, self-contained config, pin order, SDC, and final views."""
-    src_dir = repo_root / "src"
     gen_dir = repo_root / "gen"
     ishikai_dir = repo_root / "ishikai"
 
@@ -129,11 +137,11 @@ def stage_bundle(
     bundle_macros.mkdir(parents=True)
     bundle_final.mkdir(parents=True)
 
-    for name in REQUIRED_SRC_FILES:
-        path = src_dir / name
+    for rel_src, dst_name in REQUIRED_SRC_FILES:
+        path = repo_root / rel_src
         if not path.is_file():
             raise FileNotFoundError(f"Missing required source file: {path}")
-        shutil.copy2(path, bundle_src / name)
+        shutil.copy2(path, bundle_src / dst_name)
 
     for rel in REQUIRED_MACRO_FILES:
         path = gen_dir / rel

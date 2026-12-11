@@ -14,13 +14,13 @@ from cocotb_tools.check_results import get_results
 from cocotb_tools.runner import get_runner
 import pytest
 
-from runner import patched_environ
+from stuff.runner import patched_environ
 
 pytestmark = pytest.mark.cocotb
 
-TEST_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TEST_DIR.parent
-INPUT_SYNC_V = REPO_ROOT / "src" / "input_sync.v"
+CLK_DIV_DIR = Path(__file__).resolve().parent
+REPO_ROOT = CLK_DIV_DIR.parent
+INPUT_SYNC_V = CLK_DIV_DIR / "input_sync.v"
 
 
 async def _reset_dut(dut) -> None:
@@ -133,9 +133,9 @@ def _run_input_sync(
     )
     env = {
         "PYTHONPATH": (
-            f"{TEST_DIR}{os.pathsep}{os.environ['PYTHONPATH']}"
+            f"{REPO_ROOT}{os.pathsep}{os.environ['PYTHONPATH']}"
             if os.environ.get("PYTHONPATH")
-            else str(TEST_DIR)
+            else str(REPO_ROOT)
         )
     }
     env_overrides = {**env, "COCOTB_TEST_FILTER": test_filter}
@@ -143,7 +143,7 @@ def _run_input_sync(
         results_xml = get_runner(sim).test(
             hdl_toplevel="input_sync",
             hdl_toplevel_lang="verilog",
-            test_module="test_input_sync_cocotb",
+            test_module="clk_div.test_input_sync_cocotb",
             test_filter=test_filter,
             build_dir=build_dir,
             extra_env=env,

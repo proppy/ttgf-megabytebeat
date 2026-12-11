@@ -15,9 +15,9 @@ import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 import pytest
 
-from formulas import eval_tracks_24
-from harness import TopDutAdapter, TransportHarness, current_variant
-from runner import (
+from bytebeat.formulas import eval_tracks_24
+from stuff.harness import TopDutAdapter, TransportHarness, current_variant
+from stuff.runner import (
     INIT_PARAMS,
     SAMPLE_TICKS,
     VARIANT_NAMES,

@@ -14,8 +14,9 @@ import shutil
 import subprocess
 import tempfile
 
+DSLX_PATH = "adc:dac:bytebeat:clk_div:ttgf:ishikai"
 TARGETS = [
-    ("TT", "src/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
+    ("TT", "ttgf/tt_megabytebeat.x", "MegaBytebeatTT", "31250000", "gf180mcu_3v3", "500"),
     (
         "ISHIKAI",
         "ishikai/ishikai_megabytebeat.x",
@@ -24,7 +25,7 @@ TARGETS = [
         "gf180mcu_5v0",
         "500",
     ),
-    ("ClkDiv250", "src/clk_div.x", "ClkDiv250", "125000", "gf180mcu_5v0", ""),
+    ("ClkDiv250", "clk_div/clk_div.x", "ClkDiv250", "125000", "gf180mcu_5v0", ""),
 ]
 
 
@@ -83,7 +84,7 @@ async def _compile_one(xls_dir: Path, target: tuple[str, ...], out_dir: Path) ->
         [
             str(xls_dir / "ir_converter_main"),
             f"--dslx_stdlib_path={stdlib}",
-            "--dslx_path=src",
+            f"--dslx_path={DSLX_PATH}",
             f"--top={top}",
             dslx_path,
         ]
@@ -168,14 +169,18 @@ log("Changelog highlights:", changelog)
 
 phase("Deterministic DSLX & IR-JIT Verification")
 stdlib_new = str(new_dir / "xls/dslx/stdlib")
-dslx_files = sorted(Path("src").glob("*.x")) + sorted(Path("ishikai").glob("*.x"))
+dslx_files = [
+    p
+    for d in ("adc", "clk_div", "dac", "bytebeat", "ttgf", "ishikai")
+    for p in sorted(Path(d).glob("*.x"))
+]
 for f in dslx_files:
     subprocess.run(
         [
             str(new_dir / "interpreter_main"),
             "--compare=jit",
             f"--dslx_stdlib_path={stdlib_new}",
-            "--dslx_path=src",
+            f"--dslx_path={DSLX_PATH}",
             str(f),
         ],
         check=True,
@@ -187,7 +192,9 @@ env["PATH"] = f"{new_dir}:{env.get('PATH', '')}"
 env["LIBXLS_PATH"] = str(new_dir / "lib/libxls.so")
 env["XLS_STDLIB_PATH"] = stdlib_new
 try:
-    subprocess.run(["uv", "run", "pytest", "-v", "test/test_wav_xls_jit.py"], env=env, check=True)
+    subprocess.run(
+        ["uv", "run", "pytest", "-v", "bytebeat/test_wav_xls_jit.py"], env=env, check=True
+    )
     log("IR-JIT WAV parity PASSED.")
 finally:
     shutil.rmtree(Path("test/output"), ignore_errors=True)

@@ -47,10 +47,10 @@
   "USE_SLANG": true,
   "VERILOG_FILES": [
     "dir::tt_um_proppy_megabytebeat.v",
-    "dir::input_sync.v",
-    "dir::megabytebeat.sv",
-    "dir::sc_adc_ramp_1ch_4b.v",
-    "dir::sc_r2r_dac_8bit.v"
+    "dir::../clk_div/input_sync.v",
+    "dir::../gen/ttgf/megabytebeat.sv",
+    "dir::../adc/sc_adc_ramp_1ch_4b.v",
+    "dir::../dac/sc_r2r_dac_8bit.v"
   ],
   "PNR_SDC_FILE": "dir::tt_um_proppy_megabytebeat.sdc",
   "SIGNOFF_SDC_FILE": "dir::tt_um_proppy_megabytebeat.sdc",
@@ -58,7 +58,7 @@
     "r2r_ladder_4bit_sum": {
       "gds": ["dir::../gen/adc/r2r_ladder_4bit_sum.gds"],
       "lef": ["dir::../gen/adc/r2r_ladder_4bit_sum.lef"],
-      "vh": ["dir::r2r_ladder_4bit_sum.v"],
+      "vh": ["dir::../adc/r2r_ladder_4bit_sum.v"],
       "lib": {
         "*": ["dir::../gen/adc/r2r_ladder_4bit_sum.lib"]
       },
@@ -67,7 +67,7 @@
     "r2r_ladder_8bit": {
       "gds": ["dir::../gen/dac/r2r_ladder_8bit.gds"],
       "lef": ["dir::../gen/dac/r2r_ladder_8bit.lef"],
-      "vh": ["dir::r2r_ladder_8bit.v"],
+      "vh": ["dir::../dac/r2r_ladder_8bit.v"],
       "lib": {
         "*": ["dir::../gen/dac/r2r_ladder_8bit.lib"]
       },

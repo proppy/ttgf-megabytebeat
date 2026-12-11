@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "ishikai/**, src/config.json"
+globs: "ishikai/**, ttgf/**, stuff/chip.py"
 description: "LibreLane/OpenROAD PnR configs, multi-clock ICG SDC constraints, placement, and signoff debugging rules."
 ---
 

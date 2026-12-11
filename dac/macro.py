@@ -26,12 +26,11 @@ except ImportError:  # pragma: no cover - layout build only needed for GDS gener
     kf = None  # type: ignore[assignment]
     Placement = None  # type: ignore[assignment]
 
-import analog
-import gf180
-import tools
+from stuff import analog, gf180, tools
 
-SRC_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SRC_DIR.parent
+DAC_DIR = Path(__file__).resolve().parent
+SRC_DIR = DAC_DIR
+REPO_ROOT = DAC_DIR.parent
 BITS = 8
 CELL_NAME = "r2r_ladder_8bit"
 AMS_SUBCKT = "sc_r2r_dac_8bit"

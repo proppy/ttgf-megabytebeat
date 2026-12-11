@@ -15,9 +15,9 @@ import cocotb
 from cocotb.triggers import ClockCycles, FallingEdge, Timer
 import pytest
 
-from formulas import eval_tracks
-from harness import TopDutAdapter
-from runner import (
+from bytebeat.formulas import eval_tracks
+from stuff.harness import TopDutAdapter
+from stuff.runner import (
     CORE_PERIOD_PS,
     INIT_PARAMS,
     SAMPLE_TICKS,
@@ -177,7 +177,7 @@ def test_tt_mode5_preset_adc_bypass() -> None:
     """Verify TT Mode 5 (`ui_in[4:2]=5`) preset `0x0a2a` bypass & live recovery."""
     run_cocotb_test(
         "tt",
-        test_module="test_tt_cocotb",
+        test_module="ttgf.test_tt_cocotb",
         test_filter="cocotb_mode5_preset_adc_bypass",
         min_tests=1,
     )
@@ -187,7 +187,7 @@ def test_tt_mode6_dac_characterization() -> None:
     """Verify TT Mode 6 (`ui_in[4:2]=6`) direct `uio_in` -> DAC0/DAC1 characterization."""
     run_cocotb_test(
         "tt",
-        test_module="test_tt_cocotb",
+        test_module="ttgf.test_tt_cocotb",
         test_filter="cocotb_mode6_dac_characterization",
         min_tests=1,
     )
@@ -197,7 +197,7 @@ def test_tt_mode7_adc_and_loopback_characterization() -> None:
     """Verify TT Mode 7 (`ui_in[4:2]=7`) 16-bit ADC readout & ADC->DAC loopback."""
     run_cocotb_test(
         "tt",
-        test_module="test_tt_cocotb",
+        test_module="ttgf.test_tt_cocotb",
         test_filter="cocotb_mode7_adc_and_loopback_characterization",
         min_tests=1,
     )
@@ -207,7 +207,7 @@ def test_tt_ui_dac_mux() -> None:
     """Verify all 25 independent TT `ui_in[4:2]`/`ui_in[7:5]` 2-DAC mux combinations & `uo_out` parity."""
     run_cocotb_test(
         "tt",
-        test_module="test_tt_cocotb",
+        test_module="ttgf.test_tt_cocotb",
         test_filter="cocotb_ui_dac_mux",
         min_tests=1,
     )

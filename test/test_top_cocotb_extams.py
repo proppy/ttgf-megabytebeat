@@ -20,16 +20,15 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 import pytest
 
 TEST_DIR = Path(__file__).resolve().parent
-SRC_DIR = TEST_DIR.parent / "src"
-for _p in (TEST_DIR, SRC_DIR):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+REPO_ROOT = TEST_DIR.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import analog  # noqa: E402
-from analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge  # noqa: E402
-from formulas import eval_tracks_24  # noqa: E402
-from harness import TopDutAdapter, current_variant  # noqa: E402
-from runner import (  # noqa: E402
+from bytebeat.formulas import eval_tracks_24  # noqa: E402
+from stuff import analog  # noqa: E402
+from stuff.analog_model import AdcAmsBridge, DacAmsBridge, MixedSignalAmsBridge  # noqa: E402
+from stuff.harness import TopDutAdapter, current_variant  # noqa: E402
+from stuff.runner import (  # noqa: E402
     CORE_PERIOD_PS,
     INIT_PARAMS,
     SAMPLE_TICKS,

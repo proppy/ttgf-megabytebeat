@@ -10,9 +10,9 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
-from analog_model import R2RAdcModel, R2RDacModel
-from formulas import eval_tracks_24
-from runner import (
+from bytebeat.formulas import eval_tracks_24
+from stuff.analog_model import R2RAdcModel, R2RDacModel
+from stuff.runner import (
     INIT_PARAMS,
     SAMPLE_TICKS,
     VARIANTS,

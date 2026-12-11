@@ -13,14 +13,13 @@ import sys
 
 import pytest
 
-SRC_DIR = Path(__file__).resolve().parent.parent / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import adc  # noqa: E402
-import analog  # noqa: E402
 import dac  # noqa: E402
-import gf180  # noqa: E402
+from stuff import analog, gf180  # noqa: E402
 
 
 def test_parse_spice_length_m():
@@ -342,7 +341,7 @@ def test_adc8_fet_mismatch_3stage_comparator_and_drivers():
     # When the GF180MCU PDK stdcell SPICE is installed, verify exact 82-FET count on real subcircuits.
     _, _, sc_pdk = gf180.ngspice_pdk_files()
     if sc_pdk.is_file():
-        subset = adc._extract_sc_subckts(
+        subset = adc.macro._extract_sc_subckts(
             sc_pdk.read_text(encoding="utf-8"), adc.ADC_8B_TARGET_CELLS
         )
         _, real_count = analog.inject_fet_mismatch(

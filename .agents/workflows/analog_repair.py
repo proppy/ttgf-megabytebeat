@@ -12,19 +12,20 @@ spef_dir = args.get("spef_dir", "").strip()
 mc_runs = str(args.get("mc", "")).strip()
 
 MACRO_CMDS: list[tuple[str, list[list[str]]]] = [
-    ("r2r_ladder_8bit", [["uv", "run", "python", "src/dac.py"]]),
-    ("r2r_ladder_4bit_sum", [["uv", "run", "python", "src/adc.py"]]),
+    ("r2r_ladder_8bit", [["uv", "run", "python", "-m", "dac"]]),
+    ("r2r_ladder_4bit_sum", [["uv", "run", "python", "-m", "adc"]]),
 ]
 if mc_runs:
-    MACRO_CMDS[0][1].append(["uv", "run", "python", "src/dac.py", "--mc", mc_runs])
-    MACRO_CMDS[1][1].append(["uv", "run", "python", "src/adc.py", "--mc", mc_runs])
+    MACRO_CMDS[0][1].append(["uv", "run", "python", "-m", "dac", "--mc", mc_runs])
+    MACRO_CMDS[1][1].append(["uv", "run", "python", "-m", "adc", "--mc", mc_runs])
 if spef_dir and Path(spef_dir).exists():
     MACRO_CMDS[0][1].append(
         [
             "uv",
             "run",
             "python",
-            "src/dac.py",
+            "-m",
+            "dac",
             "--check-spef",
             spef_dir,
             "--channels",
@@ -33,7 +34,7 @@ if spef_dir and Path(spef_dir).exists():
             "ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]",
         ]
     )
-    MACRO_CMDS[1][1].append(["uv", "run", "python", "src/adc.py", "--check-spef", spef_dir])
+    MACRO_CMDS[1][1].append(["uv", "run", "python", "-m", "adc", "--check-spef", spef_dir])
 
 
 async def _run_macro(macro: str, cmds: list[list[str]]) -> dict:
