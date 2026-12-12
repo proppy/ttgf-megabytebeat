@@ -152,6 +152,7 @@ async def cocotb_div250_active_and_flush(dut):
 async def cocotb_ena_flush_clears_syncs(dut):
     """Verify `ena 1->0` flush clears `input_sync` state so re-enabling starts cleanly from `t=0`."""
     async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
+        await h.run_ticks(4, step_mode=True, side=2)
         await h.run_ticks(8, step_mode=True, step_in=True, side=2)
         assert (h.t >> 8) == 1
 
@@ -250,6 +251,117 @@ async def cocotb_async_rst_n_during_clk_high_and_subcycle_ena_flush(dut):
         got_rec = adapter.dac.codes()[:4]
         assert got_rec == [0 << 4, 1 << 4, 14 << 4, 15 << 4], (
             f"CDC-1 regression: sub-cycle ena=1 recovery corrupted: got {got_rec}"
+        )
+    finally:
+        adapter.adc.stop()
+
+
+@cocotb.test()
+async def cocotb_reset_wakeup_held_high_suppressed(dut):
+    """Verify M-14 (`CDC-3`): holding `step_in`/`grain_up`/`grain_down` HIGH across `rst_n` or `ena` wake-up emits 0 spurious edges."""
+    from stuff.harness import TopDutAdapter
+
+    adapter = TopDutAdapter(dut, VARIANTS["ishikai"])
+    await adapter.init_in_reset(side=3)
+    adapter.adc.set_codes([10, 2, 10, 0])
+    adapter.adc.start()
+
+    async def _pulse_step_twice() -> list[int]:
+        for _ in range(2):
+            dut.step_in.value = 1
+            await adapter.wait_core_ticks(2)
+            dut.step_in.value = 0
+            await adapter.wait_core_ticks(4)
+        await adapter.wait_core_ticks(4)
+        await Timer(500, unit="ns")
+        return adapter.dac.codes()
+
+    try:
+        # 1. Global `rst_n` release with `step_in=1` and `grain_up=1` already held HIGH:
+        #    Must NOT advance `grain_base` (DMM stays [0]*8) or bump `grain_sel` off default 3 (256).
+        dut.step_mode.value = 1
+        dut.step_in.value = 1
+        dut.grain_up.value = 1
+        dut.grain_down.value = 0
+        dut.side.value = 3
+        await adapter.release_reset(enable=True)
+        await adapter.wait_core_ticks(16)
+        await Timer(500, unit="ns")
+        assert adapter.dac.codes() == [0] * 8, (
+            f"CDC-3: spurious step_in on rst_n release: got DMM {adapter.dac.codes()}"
+        )
+
+        # Release held inputs, then apply 2 real `step_in` pulses:
+        #   sel=2 (192) -> 2*192=384 -> [1]*8; sel=3 (256) -> 2*256=512 -> [2]*8; sel=4 (384) -> 2*384=768 -> [3]*8.
+        dut.step_in.value = 0
+        dut.grain_up.value = 0
+        await adapter.wait_core_ticks(4)
+        got = await _pulse_step_twice()
+        assert got == [2] * 8, (
+            f"CDC-3: rst_n release with grain_up=1 shifted grain_sel off default 3: got DMM {got}"
+        )
+
+        # 2. `ena 1 -> 0 -> 1` standby wake-up with `step_in=1` and `grain_down=1` held HIGH:
+        #    Must NOT advance `grain_base` or decrement `grain_sel` off default 3 (256).
+        await adapter.set_ena(0)
+        for _ in range(4):
+            await RisingEdge(dut.clk)
+        await Timer(500, unit="ns")
+        assert adapter.dac.codes() == [0] * 8
+
+        dut.step_mode.value = 1
+        dut.step_in.value = 1
+        dut.grain_up.value = 0
+        dut.grain_down.value = 1
+        dut.side.value = 3
+        await adapter.set_ena(1)
+        await adapter.wait_core_ticks(16)
+        await Timer(500, unit="ns")
+        assert adapter.dac.codes() == [0] * 8, (
+            f"CDC-3: spurious step_in on ena wake-up (grain_down=1): got DMM {adapter.dac.codes()}"
+        )
+
+        dut.step_in.value = 0
+        dut.grain_down.value = 0
+        await adapter.wait_core_ticks(4)
+        got = await _pulse_step_twice()
+        assert got == [2] * 8, (
+            f"CDC-3: ena wake-up with grain_down=1 shifted grain_sel off default 3: got DMM {got}"
+        )
+
+        # 3. `ena 1 -> 0 -> 1` wake-up with `step_in=1` and `grain_up=1` held HIGH, then confirm
+        #    subsequent real `grain_up` rising edge still increments `grain_sel` (3 -> 4, len=384).
+        await adapter.set_ena(0)
+        for _ in range(4):
+            await RisingEdge(dut.clk)
+        dut.step_mode.value = 1
+        dut.step_in.value = 1
+        dut.grain_up.value = 1
+        dut.grain_down.value = 0
+        dut.side.value = 3
+        await adapter.set_ena(1)
+        await adapter.wait_core_ticks(16)
+        await Timer(500, unit="ns")
+        assert adapter.dac.codes() == [0] * 8, (
+            f"CDC-3: spurious step_in on ena wake-up (grain_up=1): got DMM {adapter.dac.codes()}"
+        )
+
+        dut.step_in.value = 0
+        dut.grain_up.value = 0
+        await adapter.wait_core_ticks(4)
+        got = await _pulse_step_twice()
+        assert got == [2] * 8, (
+            f"CDC-3: ena wake-up with grain_up=1 shifted grain_sel off default 3: got DMM {got}"
+        )
+
+        # Real `grain_up` pulse (3 -> 4, len=384): 2 more steps -> 512 + 2*384 = 1280 -> [5]*8.
+        dut.grain_up.value = 1
+        await adapter.wait_core_ticks(2)
+        dut.grain_up.value = 0
+        await adapter.wait_core_ticks(4)
+        got = await _pulse_step_twice()
+        assert got == [5] * 8, (
+            f"CDC-3: subsequent real grain_up pulse failed to increment grain_sel: got DMM {got}"
         )
     finally:
         adapter.adc.stop()
@@ -779,9 +891,10 @@ def test_ishikai_ties_and_div250() -> None:
         test_filter=(
             "cocotb_(standby_ties_and_clamp|div250_quiet_when_disabled|"
             "div250_active_and_flush|ena_flush_clears_syncs|"
-            "async_rst_n_during_clk_high_and_subcycle_ena_flush)"
+            "async_rst_n_during_clk_high_and_subcycle_ena_flush|"
+            "reset_wakeup_held_high_suppressed)"
         ),
-        min_tests=5,
+        min_tests=6,
     )
 
 

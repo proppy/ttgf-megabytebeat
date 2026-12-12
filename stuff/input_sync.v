@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // 2-FF asynchronous input synchronizer with optional /N-tick rising-edge pulse
-// stretcher (`PULSE_STRETCH = 1`): captures narrow external Eurorack triggers
-// arriving between `tick_en` pulses without double-firing on held-HIGH inputs.
+// stretcher (`PULSE_STRETCH = 1`) and optional reset-edge suppression
+// (`SUPPRESS_RESET_EDGE = 1`): captures narrow external Eurorack triggers
+// arriving between `tick_en` pulses without double-firing on held-HIGH inputs,
+// and (when `SUPPRESS_RESET_EDGE = 1`) masks any spurious rising edge on reset
+// release when `async_in` is already held HIGH.
 //
 //                    2-FF CDC            Edge detect & /N-tick stretch (PULSE_STRETCH=1)
 //                 +-----+  +-----+
 //   async_in ---->| ff0 |->| ff1 |---+--------------------------------------> sync_level
 //                 +-----+  +-----+   |
-//                                    +--> +------+   rising = ff1 & !prev
+//                                    +--> +------+   rising = ff1 & !prev & armed
 //                                    |    | prev |-> (+)----+--> (|) -------> sync_edge
 //                                    |    +------+          |     ^
 //                                    |                      v     |
@@ -26,7 +29,8 @@
 `default_nettype none
 
 module input_sync #(
-    parameter PULSE_STRETCH = 1
+    parameter PULSE_STRETCH = 1,
+    parameter SUPPRESS_RESET_EDGE = 0
 ) (
     input  wire clk,
     input  wire rst,
@@ -51,7 +55,24 @@ module input_sync #(
     generate
         if (PULSE_STRETCH != 0) begin : gen_stretch
             reg prev, pend;
-            wire rising = ff1 && !prev;
+            wire armed;
+            if (SUPPRESS_RESET_EDGE != 0) begin : gen_reset_arm
+                // 2-FF saturating counter (0->1->2->3): arms after 3 post-reset clocks once
+                // `prev` holds the initial post-reset `async_in` sample, suppressing any spurious
+                // rising edge if `async_in` was already HIGH when `rst` released.
+                reg [1:0] arm_cnt;
+                always @(posedge clk) begin
+                    if (rst)
+                        arm_cnt <= 2'd0;
+                    else if (arm_cnt != 2'd3)
+                        arm_cnt <= arm_cnt + 2'd1;
+                end
+                assign armed = (arm_cnt == 2'd3);
+            end else begin : gen_no_reset_arm
+                assign armed = 1'b1;
+            end
+
+            wire rising = ff1 && !prev && armed;
             always @(posedge clk) begin
                 if (rst) begin
                     prev <= 1'b0;

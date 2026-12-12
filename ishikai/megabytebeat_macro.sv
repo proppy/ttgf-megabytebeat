@@ -167,11 +167,13 @@ module megabytebeat_macro (
     // 2-FF CDC synchronizers (`input_sync`, clocked on `gclk` = 32.000 kHz, tick_en=1) for
     // async Eurorack transport, grain-size controls, side selector & ADC mode — zero dynamic
     // switching when `ena == 0`:
-    //   - step_in:       `sync_edge` emits a single-tick rising-edge pulse (`step_rising`)
+    //   - step_in:       `sync_edge` emits a single-tick rising-edge pulse (`step_rising`,
+    //                    `SUPPRESS_RESET_EDGE=1` suppresses spurious edges if held HIGH across reset/wake-up)
     //   - step_mode:     static mode level (`sync_level`, 0 = free-run, 1 = external grain-step)
     //   - t_reset:       active-HIGH soft reset of `t` (`sync_level`)
-    //   - grain_up/down: `sync_edge` saturating increment/decrement of `grain_sel` (`0..7`),
-    //                    both high (`grain_up_lvl & grain_down_lvl`) snaps immediately to `3` (256)
+    //   - grain_up/down: `sync_edge` saturating increment/decrement of `grain_sel` (`0..7`,
+    //                    `SUPPRESS_RESET_EDGE=1`), both high (`grain_up_lvl & grain_down_lvl`) snaps
+    //                    immediately to `3` (256)
     //   - side[1:0]:     static LP bank (`0=SIDE_A`, `1=SIDE_B`, `2=BONUS`, `3=DMM`)
     //   - adc_mode[1:0]: orthogonal 2-bit ADC mode (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=mirrored loopback)
     wire       step_sync_lvl, step_rising, step_sync_str;
@@ -186,7 +188,7 @@ module megabytebeat_macro (
     wire       adc_mode0_edge, adc_mode0_str;
     wire       adc_mode1_edge, adc_mode1_str;
 
-    input_sync #(.PULSE_STRETCH(1)) u_sync_step (
+    input_sync #(.PULSE_STRETCH(1), .SUPPRESS_RESET_EDGE(1)) u_sync_step (
         .clk            (gclk),
         .rst            (rst),
         .tick_en        (1'b1),
@@ -213,7 +215,7 @@ module megabytebeat_macro (
         .sync_edge      (trst_sync_edge),
         .sync_stretched (trst_sync_str)
     );
-    input_sync #(.PULSE_STRETCH(1)) u_sync_grain_up (
+    input_sync #(.PULSE_STRETCH(1), .SUPPRESS_RESET_EDGE(1)) u_sync_grain_up (
         .clk            (gclk),
         .rst            (rst),
         .tick_en        (1'b1),
@@ -222,7 +224,7 @@ module megabytebeat_macro (
         .sync_edge      (grain_up_rising),
         .sync_stretched (grain_up_str)
     );
-    input_sync #(.PULSE_STRETCH(1)) u_sync_grain_down (
+    input_sync #(.PULSE_STRETCH(1), .SUPPRESS_RESET_EDGE(1)) u_sync_grain_down (
         .clk            (gclk),
         .rst            (rst),
         .tick_en        (1'b1),

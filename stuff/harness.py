@@ -181,6 +181,7 @@ class TransportHarness:
         self._grain_down_prev = False
         self._side_ff0 = 0
         self._side_ff1 = 0
+        self._sync_arm_cnt = 0
         self.seen_grains: set[int] = set()
 
     def reset_golden_state(self) -> None:
@@ -199,6 +200,7 @@ class TransportHarness:
         self._grain_up_ff0 = self._grain_up_ff1 = self._grain_up_prev = False
         self._grain_down_ff0 = self._grain_down_ff1 = self._grain_down_prev = False
         self._side_ff0 = self._side_ff1 = 0
+        self._sync_arm_cnt = 0
         self.seen_grains.clear()
 
     async def __aenter__(self) -> TransportHarness:
@@ -299,7 +301,8 @@ class TransportHarness:
 
             await RisingEdge(self.adapter.core_clk)
 
-            step_rising = self._step_ff1 and not self._step_prev
+            sync_armed = self.variant.name != "ishikai" or self._sync_arm_cnt == 3
+            step_rising = self._step_ff1 and not self._step_prev and sync_armed
             step_mode_now = self._mode_ff1
             t_rst_now = self._trst_ff1
 
@@ -313,8 +316,10 @@ class TransportHarness:
                 self._held_pcm = eval_tracks_24(self.t, *self._active_params)
 
             if self.variant.name == "ishikai":
-                grain_up_rising = self._grain_up_ff1 and not self._grain_up_prev
-                grain_down_rising = self._grain_down_ff1 and not self._grain_down_prev
+                grain_up_rising = self._grain_up_ff1 and not self._grain_up_prev and sync_armed
+                grain_down_rising = (
+                    self._grain_down_ff1 and not self._grain_down_prev and sync_armed
+                )
                 grain_both_high = self._grain_up_ff1 and self._grain_down_ff1
                 self.grain_base, self.grain_off, self.grain_sel = advance_grain(
                     self.grain_base,
@@ -353,6 +358,8 @@ class TransportHarness:
             self._grain_down_ff0 = grain_down
             self._side_ff1 = self._side_ff0
             self._side_ff0 = side & 0x3
+            if self._sync_arm_cnt < 3:
+                self._sync_arm_cnt += 1
             self.tick += 1
 
             await FallingEdge(self.dut.clk)
