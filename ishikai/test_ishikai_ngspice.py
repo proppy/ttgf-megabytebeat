@@ -686,10 +686,21 @@ def _heavy_cosim_futures(
     max_workers = max(1, min(len(needed), 3, os.cpu_count() or 1))
     futures: dict[str, Future[CosimRun]] = {}
 
-    def _run_baseline() -> CosimRun:
-        cosim_dir = tmp_path_factory.mktemp("cosim")
-        adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(cosim_dir, div10=False)
-        rows = _run_ngspice_deck(cosim_dir, ISHIKAI_DIR / "test_cosim.spice", "test_cosim.dat")
+    # Allocate all pytest temp dirs on the main thread (`TempPathFactory.getbasetemp()` is not thread-safe).
+    cosim_dir = tmp_path_factory.mktemp("cosim") if "cosim_run" in needed else None
+    div10_dir = (
+        tmp_path_factory.mktemp("cosim_div10")
+        if needed & {"cosim_run_loopback", "cosim_run_8b_synth"}
+        else None
+    )
+    loop_dst = tmp_path_factory.mktemp("cosim_loopback") if "cosim_run_loopback" in needed else None
+    synth_dst = (
+        tmp_path_factory.mktemp("cosim_8b_synth") if "cosim_run_8b_synth" in needed else None
+    )
+
+    def _run_baseline(work_dir: Path) -> CosimRun:
+        adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(work_dir, div10=False)
+        rows = _run_ngspice_deck(work_dir, ISHIKAI_DIR / "test_cosim.spice", "test_cosim.dat")
         return CosimRun(
             rows=rows,
             adc_ladder=adc_name,
@@ -717,14 +728,13 @@ def _heavy_cosim_futures(
         )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        if "cosim_run" in needed:
-            futures["cosim_run"] = pool.submit(_run_baseline)
+        if cosim_dir is not None:
+            futures["cosim_run"] = pool.submit(_run_baseline, cosim_dir)
 
-        if needed & {"cosim_run_loopback", "cosim_run_8b_synth"}:
-            div10_dir = tmp_path_factory.mktemp("cosim_div10")
+        if div10_dir is not None:
             adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(div10_dir, div10=True)
-            if "cosim_run_loopback" in needed:
-                loop_dir = _stage_deck_subdir(div10_dir, tmp_path_factory.mktemp("cosim_loopback"))
+            if loop_dst is not None:
+                loop_dir = _stage_deck_subdir(div10_dir, loop_dst)
                 loop_deck = loop_dir / "test_cosim_loopback.spice"
                 loop_deck.write_text(
                     _make_adc8_spice_deck(
@@ -745,8 +755,8 @@ def _heavy_cosim_futures(
                     dac_name,
                     spef_name,
                 )
-            if "cosim_run_8b_synth" in needed:
-                synth_dir = _stage_deck_subdir(div10_dir, tmp_path_factory.mktemp("cosim_8b_synth"))
+            if synth_dst is not None:
+                synth_dir = _stage_deck_subdir(div10_dir, synth_dst)
                 synth_deck = synth_dir / "test_cosim_8b_synth.spice"
                 synth_deck.write_text(
                     _make_adc8_spice_deck(
