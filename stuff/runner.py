@@ -263,7 +263,16 @@ def validate_sdf_config(
     sdf_file: str,
     sdf_timing: str,
 ) -> tuple[Path | None, str | None]:
-    """Validate `SDF_FILE` and `SDF_TIMING` before invoking the simulator."""
+    """Validate `SDF_FILE` and `SDF_TIMING` before invoking the simulator.
+
+    Note on Icarus Verilog 12.0 `-gspecify` limitations:
+    Icarus 12.0 annotates unconditional cell `IOPATH` delays rounded to integer 1 ns,
+    while ignoring `INTERCONNECT` delays, `TIMINGCHECK` (`$setup`/`$hold`/`$width`),
+    and edge-sensitive `ifnone` cell specify paths. Consequently, SDF GL runs serve as
+    a sanity check for functional gate-level activity under non-zero cell delays, while
+    LibreLane OpenSTA 9-corner static timing analysis (`final/metrics.json`) is the
+    authoritative signoff gate for interconnect delay, slew, cap, and setup/hold closure.
+    """
     if not sdf_file:
         return None, None
     if not gates:

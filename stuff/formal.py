@@ -74,7 +74,7 @@ TARGETS: dict[str, TargetSpec] = {
         ua_in_bits=(0, 1, 2, 3),
         ua_out_bits=(4, 5),
         expected_boundaries=6,
-        min_dffs=1,
+        min_dffs=100,
         pdk_lib_name="gf180mcu_fd_sc_mcu7t5v0__tt_025C_3v30.lib",
     ),
     "ishikai": TargetSpec(
@@ -83,7 +83,7 @@ TARGETS: dict[str, TargetSpec] = {
         ua_in_bits=(0, 1, 2, 3, 12, 13, 14, 15),
         ua_out_bits=(4, 5, 6, 7, 8, 9, 10, 11),
         expected_boundaries=16,
-        min_dffs=100,
+        min_dffs=350,
         pdk_lib_name="gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib",
     ),
 }
@@ -473,6 +473,7 @@ def synthesize_for_sec(
     pdk_lib: Path,
     out_nl: Path,
     defines: Sequence[str] = (),
+    params: Sequence[tuple[str, str]] = (),
 ) -> Path:
     """Synthesize Verilog/SystemVerilog RTL to GF180MCU gates via ``pyosys`` for SEC."""
     from pyosys import libyosys as ys
@@ -481,6 +482,8 @@ def synthesize_for_sec(
     def_flags = " ".join(f"-D{d}" for d in defines)
     for rtl in rtl_files:
         ys.run_pass(f"read_verilog -sv {def_flags} {rtl.resolve()}", design)
+    for pname, pval in params:
+        ys.run_pass(f"chparam -set {pname} {pval} {top_module}", design)
     ys.run_pass(f"hierarchy -check -top {top_module}", design)
     ys.run_pass("proc; opt; fsm; opt; memory; opt; techmap; opt", design)
     ys.run_pass(f"dfflibmap -liberty {pdk_lib.resolve()}", design)
@@ -498,6 +501,7 @@ def verify_rtl_sec(
     gate_netlist: Path | None = None,
     macro_libs: Sequence[Path] = (),
     defines: Sequence[str] = (),
+    params: Sequence[tuple[str, str]] = (),
     reset_ports: Sequence[tuple[str, bool]] = (),
     reset_cycles: int = 2,
     max_k: int = 20,
@@ -514,7 +518,12 @@ def verify_rtl_sec(
     with _temp_working_dir() as td:
         if gate_path is None:
             gate_path = synthesize_for_sec(
-                rtl_paths, top_module, pdk_path, td / f"{top_module}.nl.v", defines=defines
+                rtl_paths,
+                top_module,
+                pdk_path,
+                td / f"{top_module}.nl.v",
+                defines=defines,
+                params=params,
             )
 
         patched_lib, icg_v = _prepare_liberty_and_icg(pdk_path, gate_path.read_text(), td, "sec")
@@ -523,6 +532,8 @@ def verify_rtl_sec(
         flist_lines = [f"--top {top_module}"]
         for d in defines:
             flist_lines.append(f"-D{d}")
+        for pname, pval in params:
+            flist_lines.append(f"-G{pname}={pval}")
         for p in rtl_paths:
             flist_lines.append(f'"{p}"')
         flist_path = td / "rtl.f"
@@ -598,6 +609,16 @@ def _parse_reset(spec: str) -> tuple[str, bool]:
     if pol_l in ("low", "0", "false"):
         return (port.strip(), False)
     raise argparse.ArgumentTypeError(f"Invalid reset polarity {pol!r}; expected high or low")
+
+
+def _parse_param(spec: str) -> tuple[str, str]:
+    if "=" not in spec:
+        raise argparse.ArgumentTypeError(f"Parameter spec must be <name>=<value>, got {spec!r}")
+    name, val = spec.split("=", 1)
+    name, val = name.strip(), val.strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or not val:
+        raise argparse.ArgumentTypeError(f"Invalid parameter override: {spec!r}")
+    return (name, val)
 
 
 def _append_summary(summary_file: Path | None, lines: Sequence[str]) -> None:
@@ -676,6 +697,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_sec.add_argument(
         "--define", action="append", default=[], help="Verilog preprocessor define; repeatable"
+    )
+    p_sec.add_argument(
+        "--param",
+        type=_parse_param,
+        action="append",
+        default=[],
+        help="Top-level parameter override <name>=<value>; repeatable",
     )
     p_sec.add_argument(
         "--reset",
@@ -764,19 +792,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             pdk_lib,
             gate_netlist=args.gate_netlist,
             defines=args.define,
+            params=args.param,
             reset_ports=args.reset,
             reset_cycles=args.reset_cycles,
             max_k=args.max_k,
         )
+        param_desc = f"({', '.join(f'{k}={v}' for k, v in args.param)})" if args.param else ""
         badge = "PASS (`EQUIVALENT`)" if res.equivalent else f"FAIL (`{res.status}`)"
         print(
-            f"[SEC] {res.top_module}: {res.status} "
+            f"[SEC] {res.top_module}{param_desc}: {res.status} "
             f"({res.proven_outputs}/{res.total_outputs} outputs, k={res.bound}, {res.elapsed_s:.2f}s)"
         )
         _append_summary(
             args.summary_file,
             [
-                f"- **Kepler Formal RTL-to-Gate SEC (`{res.top_module}`)**: "
+                f"- **Kepler Formal RTL-to-Gate SEC (`{res.top_module}{param_desc}`)**: "
                 f"{badge} — {res.proven_outputs}/{res.total_outputs} outputs proved "
                 f"(PDR k={res.bound}, {res.elapsed_s:.2f}s)",
             ],

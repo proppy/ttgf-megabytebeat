@@ -92,7 +92,7 @@ def _make_clk_div_bypass_v(*, div10: bool) -> str:
     """Return behavioral `clk_div` matching XLS `ClkDiv250` ports (`_en_r`, `_tick_en_s`, `_tick_adc_s`).
 
     - `div10=False` (baseline `adc_mode=00` @ 32 kHz): 1:1 pass-through on both ticks so the
-      2.12 ms baseline transient runs with bit-identical `gclk` timing and zero ngspice slowdown.
+      2.185 ms baseline transient runs with bit-identical `gclk` timing and zero ngspice slowdown.
     - `div10=True` (8-bit ADC modes @ 320 kHz): exact `/10` second stage (`tick_adc = 320 kHz`,
       `tick_en = 32 kHz` rising-edge coincident with `tick_adc`).
     """
@@ -608,7 +608,7 @@ XADC2 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_
 XADC3 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 pad_adc_3 cmp_a_3 sc_adc_ramp_1ch_4b_ch3
 
 * 4x 8-bit ADC inputs held 0 V during reset (0..22us) to avoid aoi21_1 mid-rail crowbar,
-* then stepped cleanly to target CVs well before adc_mode_sync enables the 8-bit ramp (~82.5us)
+* then stepped cleanly to target CVs well before adc_mode_sync enables the 8-bit ramp (~86.25us)
 V_CV8_0 cv8_0 0 PWL(0 0.0  22u 0.0  23u {cv8_volts[0]:.4f})
 V_CV8_1 cv8_1 0 PWL(0 0.0  22u 0.0  23u {cv8_volts[1]:.4f})
 V_CV8_2 cv8_2 0 PWL(0 0.0  22u 0.0  23u {cv8_volts[2]:.4f})
@@ -782,7 +782,7 @@ def _heavy_cosim_futures(
 
 @pytest.fixture(scope="module")
 def cosim_run(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
-    """Memoized 2.12 ms `adc_mode=00` baseline ngspice d_cosim simulation."""
+    """Memoized 2.185 ms `adc_mode=00` baseline ngspice d_cosim simulation."""
     return _heavy_cosim_futures["cosim_run"].result()
 
 
@@ -824,7 +824,7 @@ def cosim_run_xpad_clk(_clkdiv_env: tuple[Path, Path]) -> CosimRun:
 
 @pytest.fixture(scope="module")
 def cosim_run_clkdiv(_clkdiv_env: tuple[Path, Path]) -> CosimRun:
-    """Memoized 68 us 8.000 MHz real XLS `ClkDiv250` + `u_icg`/`u_icg_adc` transient co-sim."""
+    """Memoized 69 us 8.000 MHz real XLS `ClkDiv250` + `u_icg`/`u_icg_adc` transient co-sim."""
     work_dir, clk_div_rtl = _clkdiv_env
     rows = _run_ngspice_deck(
         work_dir, ISHIKAI_DIR / "test_cosim_clkdiv.spice", "test_cosim_clkdiv.dat"
@@ -854,15 +854,15 @@ def test_reset_standby_power_gating(cosim_run: CosimRun):
 
 def test_closed_loop_adc_sweep_alignment(cosim_run: CosimRun):
     """Verify Sweep 1 & Sweep 2 settle identically to [5, 1, 2, 0] with 0 LSB skew."""
-    sw1 = cosim_run.decode_abcd(cosim_run.row_at(590.0))
-    sw2 = cosim_run.decode_abcd(cosim_run.row_at(1095.0))
+    sw1 = cosim_run.decode_abcd(cosim_run.row_at(652.5))
+    sw2 = cosim_run.decode_abcd(cosim_run.row_at(1157.5))
     assert sw1 == sw2 == [5, 1, 2, 0], f"Sweep1={sw1}, Sweep2={sw2} (expected [5, 1, 2, 0])"
 
 
 def test_dynamic_cv_step_and_zero_crosstalk(cosim_run: CosimRun):
     """Verify Ch0 stays pinned at 5 (zero crosstalk) while Ch1..3 slam to [9..10, 4, 15]."""
-    sw1 = cosim_run.decode_abcd(cosim_run.row_at(590.0))
-    sw3 = cosim_run.decode_abcd(cosim_run.row_at(2095.0))
+    sw1 = cosim_run.decode_abcd(cosim_run.row_at(652.5))
+    sw3 = cosim_run.decode_abcd(cosim_run.row_at(2157.5))
     assert sw3[0] == sw1[0] == 5, f"Ch0 crosstalk: expected 5, got {sw3[0]}"
     assert sw3[1] in (9, 10) and sw3[2] == 4 and sw3[3] == 15, f"Dynamic step tracking: {sw3}"
 
@@ -889,7 +889,7 @@ def test_end_to_end_bytebeat_analog_waveform(cosim_run: CosimRun):
     worst_info = ""
     for sample_t, t_tick in enumerate(tick_times_us[:-2]):
         t_measure = t_tick + 85.0
-        if t_measure > 2100.0:
+        if t_measure > 2162.5:
             break
         r_m = cosim_run.row_at(t_measure)
         a, b, c, d = cosim_run.decode_abcd(cosim_run.row_at(t_tick + 5.0))
@@ -909,7 +909,7 @@ def test_end_to_end_bytebeat_analog_waveform(cosim_run: CosimRun):
 
 
 def test_cv_step_wav_export_and_parity(cosim_run: CosimRun):
-    """Export the 2.12 ms CV-step `d_cosim` capture as 8-bit & 16-bit WAVs and compare against `eval_tracks_24`."""
+    """Export the 2.185 ms CV-step `d_cosim` capture as 8-bit & 16-bit WAVs and compare against `eval_tracks_24`."""
     tick_times_us = cosim_run.sample_tick_times_us()
     assert len(tick_times_us) >= 14, f"Expected >=14 sample_tick pulses, got {len(tick_times_us)}"
 
@@ -922,7 +922,7 @@ def test_cv_step_wav_export_and_parity(cosim_run: CosimRun):
 
     for sample_t, t_tick in enumerate(tick_times_us):
         t_measure = t_tick + 85.0
-        if t_measure > 2110.0:
+        if t_measure > 2172.5:
             break
         r_m = cosim_run.row_at(t_measure)
         a, b, c, d = cosim_run.decode_abcd(cosim_run.row_at(t_tick + 5.0))
@@ -946,7 +946,7 @@ def test_cv_step_wav_export_and_parity(cosim_run: CosimRun):
 
     num_samples = len(observed_params)
     assert num_samples >= 14, (
-        f"Expected >=14 settled WAV frames in 2.12 ms capture, got {num_samples}"
+        f"Expected >=14 settled WAV frames in 2.185 ms capture, got {num_samples}"
     )
     assert observed_params[0] == PARAM_SWEEP_INIT, (
         f"Expected initial reset params {PARAM_SWEEP_INIT}, got {observed_params[0]}"
@@ -1170,31 +1170,37 @@ def test_clkdiv250_xpad_clk_8mhz_pad_integrity(cosim_run_xpad_clk: CosimRun):
         f"XPAD_CLK clk_core failed rail-to-rail swing: [{min(core_vals):.3f} V, {max(core_vals):.3f} V]"
     )
 
-    # During reset (0..0.5us), ICG passes 8 MHz edges for synchronous FF reset; after release
-    # (0.55..1.0us), ClkDiv250 gates both gclk and gclk_adc off until count reaches 24 / 237.
+    # During reset (0..0.5us), ICG passes 8 MHz edges for synchronous FF reset; 2-FF `rst_n_s0/s1`
+    # sync-deassert adds exactly 2 clk cycles (~0.570 & ~0.695 us) of flush before gating both ICGs
+    # strictly OFF in (0.75, 1.00] us (until count reaches 24 / 237).
     rst_gclk = cosim_run_xpad_clk.rising_edge_times_us(3, min_t_us=0.05, max_t_us=0.50)
     rst_gclk_adc = cosim_run_xpad_clk.rising_edge_times_us(4, min_t_us=0.05, max_t_us=0.50)
     assert len(rst_gclk) >= 3 and len(rst_gclk_adc) >= 3, (
         f"Expected >= 3 reset flush clocks on gclk/gclk_adc, got {len(rst_gclk)}/{len(rst_gclk_adc)}"
     )
-    post_gclk = cosim_run_xpad_clk.rising_edge_times_us(3, min_t_us=0.60, max_t_us=1.00)
-    post_gclk_adc = cosim_run_xpad_clk.rising_edge_times_us(4, min_t_us=0.60, max_t_us=1.00)
+    sync_gclk = cosim_run_xpad_clk.rising_edge_times_us(3, min_t_us=0.50, max_t_us=0.75)
+    sync_gclk_adc = cosim_run_xpad_clk.rising_edge_times_us(4, min_t_us=0.50, max_t_us=0.75)
+    assert len(sync_gclk) == 2 and len(sync_gclk_adc) == 2, (
+        f"Expected 2 sync-deassert flush pulses in (0.50, 0.75] us, got {sync_gclk}/{sync_gclk_adc}"
+    )
+    post_gclk = cosim_run_xpad_clk.rising_edge_times_us(3, min_t_us=0.75, max_t_us=1.00)
+    post_gclk_adc = cosim_run_xpad_clk.rising_edge_times_us(4, min_t_us=0.75, max_t_us=1.00)
     assert post_gclk == [] and post_gclk_adc == [], (
-        f"Expected ICGs gated off immediately after reset release, got {post_gclk}/{post_gclk_adc}"
+        f"Expected ICGs gated off after 2-FF reset release, got {post_gclk}/{post_gclk_adc}"
     )
 
 
 def test_clkdiv250_8mhz_cadence_and_stagger(cosim_run_clkdiv: CosimRun):
     """Verify real XLS `ClkDiv250` + `u_icg`/`u_icg_adc` produces exact /25 & /250 staggered clocks."""
     # Columns: 0=clk_core, 1=rst_n_core, 2=ena_core, 3=gclk, 4=gclk_adc, 5=vdd_core, 6=vss_core
-    clk_edges = cosim_run_clkdiv.rising_edge_times_us(0, min_t_us=1.0, max_t_us=62.98)
+    clk_edges = cosim_run_clkdiv.rising_edge_times_us(0, min_t_us=1.0, max_t_us=63.48)
     assert len(clk_edges) >= 490, f"Expected >= 490 8 MHz clk_core edges, got {len(clk_edges)}"
 
-    gclk_edges = cosim_run_clkdiv.rising_edge_times_us(3, min_t_us=1.0, max_t_us=62.98)
-    gclk_adc_edges = cosim_run_clkdiv.rising_edge_times_us(4, min_t_us=1.0, max_t_us=62.98)
+    gclk_edges = cosim_run_clkdiv.rising_edge_times_us(3, min_t_us=1.0, max_t_us=63.48)
+    gclk_adc_edges = cosim_run_clkdiv.rising_edge_times_us(4, min_t_us=1.0, max_t_us=63.48)
 
     assert len(gclk_edges) == 2, (
-        f"Expected 2 active /250 gclk pulses in [1.0, 62.98] us, got {gclk_edges}"
+        f"Expected 2 active /250 gclk pulses in [1.0, 63.48] us, got {gclk_edges}"
     )
     gclk_period_us = gclk_edges[1] - gclk_edges[0]
     assert abs(gclk_period_us - 31.25) < 0.10, (
@@ -1202,7 +1208,7 @@ def test_clkdiv250_8mhz_cadence_and_stagger(cosim_run_clkdiv: CosimRun):
     )
 
     assert len(gclk_adc_edges) == 20, (
-        f"Expected 20 active /25 gclk_adc pulses in [1.0, 62.98] us, got {len(gclk_adc_edges)}"
+        f"Expected 20 active /25 gclk_adc pulses in [1.0, 63.48] us, got {len(gclk_adc_edges)}"
     )
     adc_periods = [
         gclk_adc_edges[i + 1] - gclk_adc_edges[i] for i in range(len(gclk_adc_edges) - 1)
@@ -1227,16 +1233,17 @@ def test_clkdiv250_8mhz_cadence_and_stagger(cosim_run_clkdiv: CosimRun):
 
 def test_clkdiv250_ena_disable_flush_and_quiet(cosim_run_clkdiv: CosimRun):
     """Verify `ena 1 -> 0` emits 1 flush pulse on both ICGs then stays quiet."""
-    # `V_ENA` drops at 63.00..63.05 us -> flush pulse occurs in (63.0, 63.6] us, then 0 edges.
-    flush_gclk = cosim_run_clkdiv.rising_edge_times_us(3, min_t_us=63.0, max_t_us=63.6)
-    flush_gclk_adc = cosim_run_clkdiv.rising_edge_times_us(4, min_t_us=63.0, max_t_us=63.6)
+    # `V_ENA` drops at 63.50..63.55 us -> 2-FF ena_s0/s1 + 1 flush pulse in (63.5, 64.1] us,
+    # then 0 edges through 69.0 us.
+    flush_gclk = cosim_run_clkdiv.rising_edge_times_us(3, min_t_us=63.5, max_t_us=64.1)
+    flush_gclk_adc = cosim_run_clkdiv.rising_edge_times_us(4, min_t_us=63.5, max_t_us=64.1)
     assert len(flush_gclk) == 1, f"Expected 1 flush gclk pulse on ena 1->0, got {flush_gclk}"
     assert len(flush_gclk_adc) == 1, (
         f"Expected 1 flush gclk_adc pulse on ena 1->0, got {flush_gclk_adc}"
     )
 
-    quiet_gclk = cosim_run_clkdiv.rising_edge_times_us(3, min_t_us=63.6, max_t_us=68.0)
-    quiet_gclk_adc = cosim_run_clkdiv.rising_edge_times_us(4, min_t_us=63.6, max_t_us=68.0)
+    quiet_gclk = cosim_run_clkdiv.rising_edge_times_us(3, min_t_us=64.1, max_t_us=69.0)
+    quiet_gclk_adc = cosim_run_clkdiv.rising_edge_times_us(4, min_t_us=64.1, max_t_us=69.0)
     assert quiet_gclk == [], f"Expected zero gclk pulses while ena=0, got {quiet_gclk}"
     assert quiet_gclk_adc == [], f"Expected zero gclk_adc pulses while ena=0, got {quiet_gclk_adc}"
 

@@ -1,6 +1,6 @@
 ---
 trigger: glob
-globs: "**/test_*.py, **/tb*.v, **/*_tb.v, conftest.py, stuff/runner.py, stuff/harness.py, stuff/analog_model.py, stuff/wav.py, stuff/*_cocotb*.py, .github/workflows/*.yaml, .github/actions/**/*.yml"
+globs: "**/test_*.py, **/tb*.v, **/*_tb.v, conftest.py, stuff/runner.py, stuff/harness.py, stuff/analog_model.py, stuff/wav.py, stuff/cosim.py, stuff/formal.py, stuff/*_cocotb*.py, .github/workflows/*.yaml, .github/actions/**/*.yml"
 description: "HDL testbench wiring, cocotb/SDF/AMS/WAV test organization, and CI workflow rules."
 ---
 

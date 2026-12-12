@@ -212,11 +212,11 @@ def build_r2r(
             "OUTPUT" if p.name == "out" else "INPUT",
             analog=(p.name in ("out", "sum_in")),
             tech=tech,
+            cap_pf=0.004 if p.name.startswith("in[") else None,
         )
     cell.info["width"] = width
     cell.info["height"] = height
     cell.info["area"] = width * height
-    cell.flatten()
     pins = [
         "VSS",
         "term",
@@ -224,6 +224,8 @@ def build_r2r(
         "out",
         *(["sum_in"] if sum_res else []),
     ]
+    cell.info["lef_pin_order"] = list(pins)
+    cell.flatten()
     return s, cell, pins
 
 
@@ -1033,7 +1035,14 @@ def build(
         sum_res=sum_res,
         name=name,
     )
-    gds, _, _, _ = analog.emit_macro(s, cell, pins, resolved_dir)
+    gds, _, _, spice = analog.emit_macro(s, cell, pins, resolved_dir)
+    lvs_spice = resolved_dir / f"{cell.name}.lvs.spice"
+    lvs_spice.write_text(
+        analog.export_substrate_global_lvs_spice(
+            spice.read_text(encoding="utf-8"), cell.name, bulk_pin="VSS"
+        ),
+        encoding="utf-8",
+    )
 
     png = analog.render_gds(gds, resolved_dir / f"{cell.name}.png", width=1800, height=1200)
     print(f"[dac] Rendered {png}")

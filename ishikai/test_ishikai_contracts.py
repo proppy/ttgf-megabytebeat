@@ -155,15 +155,30 @@ def test_sdc_dual_generated_clocks_stagger_parity() -> None:
     assert core_e3 - core_e1 == 2 * sub_div * main_div
     assert ((core_e1 - adc_e1) // 2) % sub_div == (sub_div // 2) + 1
 
-    # Reset/disable flush coincidence safety: coincident ICG pulses only occur while `rst` is HIGH.
-    assert re.search(r"wire\s+eff_rst_n\s*=\s*rst_n\s*&\s*ena\s*;", sv)
+    # M-01 (CDC-1 + D2-03): external `rst_n` and `ena` MUST be 2-FF synchronized on `clk`,
+    # `ena_q` synchronously reset on `!rst_n_s1`, and all internal reset/ICG enables driven
+    # strictly from `rst_n_s1`, `ena_s1`, and `ena_q` (never raw `rst_n` or `ena`).
+    assert re.search(r"\(\*\s*keep\s*\*\)\s*reg\s+rst_n_s0\s*,\s*rst_n_s1\s*;", sv)
+    assert re.search(r"\(\*\s*keep\s*\*\)\s*reg\s+ena_s0\s*,\s*ena_s1\s*;", sv)
+    assert re.search(
+        r"always\s*@\s*\(\s*posedge\s+clk\s*\)\s*begin\s*if\s*\(\s*!rst_n_s1\s*\)\s*ena_q\s*<=\s*1'b0\s*;",
+        sv,
+    )
+    assert re.search(r"\.reset\s*\(\s*!rst_n_s1\s*\)", sv)
+    assert re.search(r"\._en_r\s*\(\s*ena_s1\s*\)", sv)
+    assert re.search(r"wire\s+eff_rst_n\s*=\s*rst_n_s1\s*&\s*ena_s1\s*;", sv)
     assert re.search(r"wire\s+rst\s*=\s*!eff_rst_n\s*;", sv)
     assert re.search(
-        r"wire\s+clk_en\s*=\s*tick_en\s*\|\s*\(~rst_n\)\s*\|\s*\(ena_q\s*&\s*~ena\)\s*;", sv
+        r"wire\s+clk_en\s*=\s*tick_en\s*\|\s*\(~rst_n_s1\)\s*\|\s*\(ena_q\s*&\s*~ena_s1\)\s*;", sv
     )
     assert re.search(
-        r"wire\s+clk_adc_en\s*=\s*tick_adc\s*\|\s*\(~rst_n\)\s*\|\s*\(ena_q\s*&\s*~ena\)\s*;", sv
+        r"wire\s+clk_adc_en\s*=\s*tick_adc\s*\|\s*\(~rst_n_s1\)\s*\|\s*\(ena_q\s*&\s*~ena_s1\)\s*;",
+        sv,
     )
+    # Guard against accidental raw `rst_n`/`ena` fanout into clk_en/clk_adc_en/eff_rst_n.
+    assert not re.search(r"wire\s+eff_rst_n\s*=\s*rst_n\s*&", sv)
+    assert not re.search(r"wire\s+clk(?:_adc)?_en\s*=.*~rst_n\b", sv)
+    assert not re.search(r"wire\s+clk(?:_adc)?_en\s*=.*~ena\b", sv)
 
 
 def test_config_yaml_dont_touch_regex() -> None:
@@ -620,6 +635,19 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
             overlap = (abs(x1 - x2) < 0.5 * (s1 + s2)) and (abs(y1 - y2) < 0.5 * (s1 + s2))
             assert not overlap, f"VDD_BB ({x1},{y1}) overlaps VSS ({x2},{y2})"
 
+    # M-16 (F-05): West & East perimeter points must snap exactly onto horizontal Metal5 stripes
+    # (`48.01 + 60*k` for VDD_BB, `54.01 + 60*k` for VSS, k in {3, 7, 11}).
+    vdd_we_ys = sorted({y for x, y, _, _ in vdd_pts if core_y0 < y < core_y1})
+    vss_we_ys = sorted({y for x, y, _, _ in vss_pts if core_y0 < y < core_y1})
+    assert vdd_we_ys == [228.01, 468.01, 708.01], (
+        f"VDD_BB West/East Y not on M5 stripes: {vdd_we_ys}"
+    )
+    assert vss_we_ys == [234.01, 474.01, 714.01], f"VSS West/East Y not on M5 stripes: {vss_we_ys}"
+    for y in vdd_we_ys:
+        assert abs((y - 48.01) % 60.0) < 1e-6
+    for y in vss_we_ys:
+        assert abs((y - 54.01) % 60.0) < 1e-6
+
 
 def test_tinytapeout_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
     """Verify TTGF26c emits top/bottom-only Metal4 stripe entry points for all 18 VPWR/VGND pairs."""
@@ -675,17 +703,29 @@ def test_tinytapeout_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
             assert not overlap, f"VPWR ({x1},{y1}) overlaps VGND ({x2},{y2})"
 
 
-def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
-    """Verify `stage_bundle` stages `.loc` files and fails closed on static IR-drop or decap violations."""
+def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, dict]:
+    """Create minimal valid synthetic repo + LibreLane `final/` inputs for `stage_bundle` tests."""
     fake_repo = tmp_path / "repo"
     for rel_src, _ in stage_bundle.REQUIRED_SRC_FILES:
         p = fake_repo / rel_src
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("// stub\n", encoding="utf-8")
+    p4 = "VDD VSS step[3] step[2] step[1] step[0] adc_in cmp"
+    p8 = "VDD VSS step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0] adc_in cmp"
+    pdac = "term in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out"
     for rel_macro in stage_bundle.REQUIRED_MACRO_FILES:
         p = fake_repo / "gen" / rel_macro
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("stub\n", encoding="utf-8")
+        if rel_macro == "adc/sc_adc_ramp_1ch_4b.spice":
+            p.write_text(f".SUBCKT sc_adc_ramp_1ch_4b {p4}\n.ENDS\n", encoding="utf-8")
+        elif rel_macro == "adc/sc_adc_ramp_1ch_8b.spice":
+            p.write_text(f".SUBCKT sc_adc_ramp_1ch_8b {p8}\n.ENDS\n", encoding="utf-8")
+        elif rel_macro == "dac/r2r_ladder_8bit.lvs.spice":
+            p.write_text(f".GLOBAL VSS\n.SUBCKT r2r_ladder_8bit {pdac}\n.ENDS\n", encoding="utf-8")
+        elif rel_macro == "dac/r2r_ladder_8bit.spice":
+            p.write_text(f".SUBCKT r2r_ladder_8bit VSS {pdac}\n.ENDS\n", encoding="utf-8")
+        else:
+            p.write_text("stub\n", encoding="utf-8")
     for fname in (
         "megabytebeat_macro.sv",
         "megabytebeat_macro.sdc",
@@ -720,20 +760,60 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
     final_dir = tmp_path / "final"
     for rel in (
         "def/megabytebeat_macro.def",
-        "gds/megabytebeat_macro.gds",
-        "lef/megabytebeat_macro.lef",
         "nl/megabytebeat_macro.nl.v",
         "sdc/megabytebeat_macro.sdc",
-        "spice/megabytebeat_macro.spice",
         "metrics.csv",
-        *(
-            f"lib/{corner}/megabytebeat_macro__{corner}.lib"
-            for corner in stage_bundle.REQUIRED_LIB_CORNERS
-        ),
     ):
         p = final_dir / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
+
+    # Valid GDSII HEADER magic bytes (`0x00 0x06 0x00 0x02`).
+    gds_p = final_dir / "gds/megabytebeat_macro.gds"
+    gds_p.parent.mkdir(parents=True, exist_ok=True)
+    gds_p.write_bytes(b"\x00\x06\x00\x02\x02\x58\x00\x04\x04\x00")
+
+    lef_p = final_dir / "lef/megabytebeat_macro.lef"
+    lef_p.parent.mkdir(parents=True, exist_ok=True)
+    lef_p.write_text(
+        "VERSION 5.8 ;\nMACRO megabytebeat_macro\nEND megabytebeat_macro\nEND LIBRARY\n",
+        encoding="utf-8",
+    )
+
+    spice_p = final_dir / "spice/megabytebeat_macro.spice"
+    spice_p.parent.mkdir(parents=True, exist_ok=True)
+    spice_p.write_text(
+        "\n".join(
+            [
+                f".subckt sc_adc_ramp_1ch_4b {p4}",
+                ".ends",
+                f".subckt sc_adc_ramp_1ch_8b {p8}",
+                ".ends",
+                f".subckt r2r_ladder_8bit {pdac}",
+                ".ends",
+                ".subckt megabytebeat_macro VDD_BB VSS clk rst_n ena",
+                ".ends",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Deliberately omit trailing `;` on `area` in raw final/lib to prove `stage_bundle` normalizes it (M-03).
+    raw_lib = (
+        "library (megabytebeat_macro) {\n"
+        '  cell ("megabytebeat_macro") {\n'
+        "    area : 783336.938 \n"
+        '    pin("clk") { direction : input; timing() {} }\n'
+        '    pin("ena") { direction : input; timing() {} }\n'
+        '    pin("rst_n") { direction : input; timing() {} }\n'
+        "  }\n"
+        "}\n"
+    )
+    for corner in stage_bundle.REQUIRED_LIB_CORNERS:
+        lp = final_dir / f"lib/{corner}/megabytebeat_macro__{corner}.lib"
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text(raw_lib, encoding="utf-8")
 
     # Emit full 13-port header stub (including grain_up/grain_down) required by stage_bundle
     vh_path = final_dir / "vh/megabytebeat_macro.vh"
@@ -754,16 +834,29 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    good_metrics = {
+    good_metrics: dict[str, object] = {
         "flow__errors__count": 0,
         "route__drc_errors": 0,
         "design__xor_difference__count": 0,
         "magic__drc_error__count": 0,
         "klayout__drc_error__count": 0,
         "design__lvs_error__count": 0,
+        "design__lvs_device_difference__count": 0,
+        "design__lvs_net_difference__count": 0,
+        "design__lvs_property_fail__count": 0,
+        "design__lvs_unmatched_device__count": 0,
+        "design__lvs_unmatched_net__count": 0,
+        "design__lvs_unmatched_pin__count": 0,
+        "design__disconnected_pin__count": 0,
+        "design__critical_disconnected_pin__count": 0,
+        "design__power_grid_violation__count": 0,
+        "design__power_grid_violation__count__net:VDD_BB": 0,
+        "design__power_grid_violation__count__net:VSS": 0,
         "route__antenna_violation__count": 0,
         "timing__setup__wns": 0.0,
         "timing__hold__wns": 0.0,
+        "timing__setup_vio__count": 0,
+        "timing__hold_vio__count": 0,
         "design__max_slew_violation__count": 0,
         "design__max_cap_violation__count": 0,
         "ir__drop__worst": 0.042,
@@ -773,13 +866,31 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
         "design_powergrid__drop__worst__net:VSS": 0.038,
         "design_powergrid__drop__average__net:VSS__corner:nom_ss_125C_4v50": 0.010,
     }
+    for corner in stage_bundle.REQUIRED_LIB_CORNERS:
+        good_metrics[f"timing__setup__wns__corner:{corner}"] = 0.0
+        good_metrics[f"timing__hold__wns__corner:{corner}"] = 0.0
+        good_metrics[f"timing__setup_vio__count__corner:{corner}"] = 0
+        good_metrics[f"timing__hold_vio__count__corner:{corner}"] = 0
+        good_metrics[f"design__max_slew_violation__count__corner:{corner}"] = 0
+        good_metrics[f"design__max_cap_violation__count__corner:{corner}"] = 0
     (final_dir / "metrics.json").write_text(json.dumps(good_metrics), encoding="utf-8")
+    return fake_repo, final_dir, cfg_path, good_metrics
+
+
+def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
+    """Verify `stage_bundle` stages `.loc`/`.lvs.spice`, normalizes `.lib` `;`, and fails closed."""
+    fake_repo, final_dir, cfg_path, good_metrics = _build_synthetic_bundle_inputs(tmp_path)
 
     bundle_out = tmp_path / "bundle"
     staged = stage_bundle.stage_bundle(fake_repo, final_dir, bundle_out, config_path=cfg_path)
     assert (bundle_out / "vsrc_vdd_bb.loc").is_file()
     assert (bundle_out / "vsrc_vss.loc").is_file()
+    assert (bundle_out / "macros/dac/r2r_ladder_8bit.lvs.spice").is_file()
     assert staged["ishikai__onchip_decap_pf"] >= 150.0
+    # Verify M-03: missing `;` on `area` was normalized in all 9 staged `.lib` files.
+    for corner in stage_bundle.REQUIRED_LIB_CORNERS:
+        lp = bundle_out / f"final/lib/{corner}/megabytebeat_macro__{corner}.lib"
+        assert "area : 783336.938;" in lp.read_text(encoding="utf-8")
     summary = stage_bundle.format_summary(staged)
     assert "Static IR Drop (calibrated VSRC)" in summary
     assert "42.00" in summary and "38.00" in summary
@@ -813,20 +924,169 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
 
     # Fail closed on insufficient on-chip fillcap decap (< 150 pF)
     (final_dir / "metrics.json").write_text(json.dumps(good_metrics), encoding="utf-8")
-    pnl_path.write_text("  gf180mcu_fd_sc_mcu7t5v0__fillcap_4 FILL_0 ();\n", encoding="utf-8")
+    (final_dir / "pnl/megabytebeat_macro.pnl.v").write_text(
+        "  gf180mcu_fd_sc_mcu7t5v0__fillcap_4 FILL_0 ();\n", encoding="utf-8"
+    )
     with pytest.raises(RuntimeError, match="onchip_decap_pf"):
         stage_bundle.stage_bundle(
             fake_repo, final_dir, tmp_path / "bundle_low_decap", config_path=cfg_path
         )
 
 
+def test_stage_bundle_rejects_all_13_defective_mutations(tmp_path: Path) -> None:
+    """Verify M-02/M-03/M-05: `validate_bundle()` catches all 13 audit bypass mutations + SPICE/LIB."""
+    fake_repo, final_dir, cfg_path, good_metrics = _build_synthetic_bundle_inputs(tmp_path / "base")
+    base_bundle = tmp_path / "clean_bundle"
+    stage_bundle.stage_bundle(fake_repo, final_dir, base_bundle, config_path=cfg_path)
+
+    def _clone(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(base_bundle, dst)
+        return dst
+
+    # B1: 0-byte .lib
+    b1 = _clone("b1")
+    (b1 / "final/lib/nom_tt_025C_5v00/megabytebeat_macro__nom_tt_025C_5v00.lib").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="empty"):
+        stage_bundle.validate_bundle(b1)
+
+    # B2: 0-byte .gds / bad GDS magic and bad .lef header
+    b2 = _clone("b2")
+    (b2 / "final/gds/megabytebeat_macro.gds").write_bytes(b"not_gds")
+    with pytest.raises(RuntimeError, match="GDSII header"):
+        stage_bundle.validate_bundle(b2)
+    b2b = _clone("b2b")
+    (b2b / "final/lef/megabytebeat_macro.lef").write_text("VERSION 5.8 ;\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="MACRO megabytebeat_macro"):
+        stage_bundle.validate_bundle(b2b)
+
+    # B3: Deleted .pex.spice
+    b3 = _clone("b3")
+    (b3 / "macros/adc/sc_adc_ramp_1ch_8b.pex.spice").unlink()
+    with pytest.raises(RuntimeError, match="sc_adc_ramp_1ch_8b.pex.spice"):
+        stage_bundle.validate_bundle(b3)
+
+    # B4: NaN / Inf in ir__drop__worst and per-net drops
+    b4 = _clone("b4")
+    m4 = dict(good_metrics, ir__drop__worst=float("nan"))
+    (b4 / "final/metrics.json").write_text(json.dumps(m4, allow_nan=True), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ir__drop__worst"):
+        stage_bundle.validate_bundle(b4)
+
+    # B5: NaN in timing__setup__wns / timing__hold__wns
+    b5 = _clone("b5")
+    m5 = dict(good_metrics, timing__setup__wns=float("nan"))
+    (b5 / "final/metrics.json").write_text(json.dumps(m5, allow_nan=True), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="timing__setup__wns"):
+        stage_bundle.validate_bundle(b5)
+
+    # B6: Negative per-corner WNS and non-zero vio counts
+    b6 = _clone("b6")
+    m6 = dict(good_metrics)
+    m6["timing__setup__wns__corner:max_ss_125C_4v50"] = -5.5
+    m6["timing__hold_vio__count"] = 12
+    (b6 / "final/metrics.json").write_text(json.dumps(m6), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="timing__setup__wns__corner:max_ss_125C_4v50"):
+        stage_bundle.validate_bundle(b6)
+
+    # B7: Non-zero LVS sub-counters, disconnected pins, power-grid violations
+    b7 = _clone("b7")
+    m7 = dict(
+        good_metrics,
+        design__lvs_property_fail__count=5,
+        design__disconnected_pin__count=4,
+        design__power_grid_violation__count=3,
+    )
+    (b7 / "final/metrics.json").write_text(json.dumps(m7), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="design__lvs_property_fail__count"):
+        stage_bundle.validate_bundle(b7)
+
+    # B8: Port names only in a `//` comment inside `.vh`
+    b8 = _clone("b8")
+    (b8 / "final/vh/megabytebeat_macro.vh").write_text(
+        "// clk rst_n ena step_in step_mode t_reset grain_up grain_down side adc_mode ua vdd_bb_hi_s vss_lo_s\n"
+        "module megabytebeat_macro (); endmodule\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="missing expected ports"):
+        stage_bundle.validate_bundle(b8)
+
+    # B9: Commented-out `fillcap_*` in `.pnl.v`
+    b9 = _clone("b9")
+    pnl_orig = (b9 / "final/pnl/megabytebeat_macro.pnl.v").read_text(encoding="utf-8")
+    (b9 / "final/pnl/megabytebeat_macro.pnl.v").write_text(
+        "\n".join(f"// {ln}" for ln in pnl_orig.splitlines()) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="onchip_decap_pf=0.00"):
+        stage_bundle.validate_bundle(b9)
+
+    # B10: Boolean `False` for `magic__drc_error__count`
+    b10 = _clone("b10")
+    m10 = dict(good_metrics, magic__drc_error__count=False)
+    (b10 / "final/metrics.json").write_text(json.dumps(m10), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="magic__drc_error__count=False"):
+        stage_bundle.validate_bundle(b10)
+
+    # B11: NaN in corner max_slew
+    b11 = _clone("b11")
+    m11 = dict(good_metrics)
+    m11["design__max_slew_violation__count__corner:max_ss_125C_4v50"] = float("nan")
+    (b11 / "final/metrics.json").write_text(json.dumps(m11, allow_nan=True), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="max_slew_violation__count__corner:max_ss_125C_4v50"):
+        stage_bundle.validate_bundle(b11)
+
+    # B13: Missing 8 of 9 STA corners in metrics.json
+    b13 = _clone("b13")
+    m13 = {
+        k: v
+        for k, v in good_metrics.items()
+        if "__corner:" not in k or "nom_tt_025C_5v00" in k or "drop__" in k
+    }
+    (b13 / "final/metrics.json").write_text(json.dumps(m13), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corner:max_ss_125C_4v50"):
+        stage_bundle.validate_bundle(b13)
+
+    # B14: Deleted `.x` DSLX sources
+    b14 = _clone("b14")
+    (b14 / "src/ishikai_megabytebeat.x").unlink()
+    with pytest.raises(RuntimeError, match="ishikai_megabytebeat.x"):
+        stage_bundle.validate_bundle(b14)
+
+    # M-03: Missing `;` on `area` directly in staged `.lib`
+    b_lib = _clone("b_lib_semi")
+    lp = b_lib / "final/lib/nom_tt_025C_5v00/megabytebeat_macro__nom_tt_025C_5v00.lib"
+    lp.write_text(
+        lp.read_text(encoding="utf-8").replace("area : 783336.938;", "area : 783336.938 "),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="missing trailing ';'"):
+        stage_bundle.validate_bundle(b_lib)
+
+    # M-02: Scrambled subckt port order in final/spice
+    b_sp = _clone("b_spice_order")
+    sp = b_sp / "final/spice/megabytebeat_macro.spice"
+    sp.write_text(
+        sp.read_text(encoding="utf-8").replace(
+            ".subckt sc_adc_ramp_1ch_4b VDD VSS step[3] step[2] step[1] step[0] adc_in cmp",
+            ".subckt sc_adc_ramp_1ch_4b step[0] step[1] step[2] step[3] cmp adc_in VDD VSS",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="SPICE port parity failed"):
+        stage_bundle.validate_bundle(b_sp)
+
+
 def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
-    """Verify `fillcap_{4..64}` unit-weight capacitance calculation and calibrated PDN profiles."""
+    """Verify `fillcap_{4..64}` comment-stripped decap accounting, updated defaults & Magic DRC gate."""
     pnl = tmp_path / "sample.pnl.v"
     pnl.write_text(
         "\n".join(
             [
+                "// gf180mcu_fd_sc_mcu7t5v0__fillcap_64 commented_out ();",
+                "/* gf180mcu_fd_sc_mcu7t5v0__fillcap_64 block_comment (); */",
+                "// /* not a block comment start",
                 "gf180mcu_fd_sc_mcu7t5v0__fillcap_4 f4 ();",
+                "// trailing */",
                 "gf180mcu_fd_sc_mcu7t5v0__fillcap_8 f8 ();",
                 "gf180mcu_fd_sc_mcu7t5v0__fillcap_16 f16 ();",
                 "gf180mcu_fd_sc_mcu7t5v0__fillcap_32 f32 ();",
@@ -850,3 +1110,8 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
     tt = chip.calibrated_pdn_profile("tinytapeout")
     assert ish["vdd_v"] == 5.0 and ish["r_per_rail_ohm"] < tt["r_per_rail_ohm"]
     assert tt["vdd_v"] == 3.3 and tt["min_decap_pf"] < ish["min_decap_pf"]
+    # M-07 (F-04): realistic post-PnR default_decap_pf & ERROR_ON_MAGIC_DRC enabled
+    assert ish["default_decap_pf"] == 195.0
+    assert tt["default_decap_pf"] == 23.0
+    ish_cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert ish_cfg["ERROR_ON_MAGIC_DRC"] is True

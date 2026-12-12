@@ -2,7 +2,7 @@
 * Physically verifies `R_CLK_PROT` (1k) + transistor-level `XPAD_CLK` (`gf180mcu_fd_io__in_s`)
 * driving `ishikai/megabytebeat_macro.sv` (compiled with real XLS `gen/ishikai/clk_div.v`) at
 * 8.000 MHz (T = 125 ns): rail-to-rail swing, zero Schmitt chatter, propagation delay, reset
-* flush pass-through (`0..0.5us`), and immediate post-reset ICG gating (`0.55..1.0us`).
+* flush pass-through (`0..0.5us`), and post-sync ICG gating (`0.75..1.0us` after 2-FF `rst_n` sync).
 .temp 27
 .option klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
 

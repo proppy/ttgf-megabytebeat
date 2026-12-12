@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
@@ -188,6 +188,8 @@ def add_m2_pin(
     antenna_diff_area: float | None = None,
     cap_pf: float | None = None,
     max_cap_pf: float | None = None,
+    max_tran_ns: float | None = None,
+    timing_arcs: list[dict] | None = None,
 ) -> None:
     """Drop a 0.56 x 0.80 um Metal2 pin pad (and optional Via1) on `port` with LEF/LIB/LVS metadata."""
     cx, cy = round(port.dx, 3), round(port.dy, 3)
@@ -208,6 +210,10 @@ def add_m2_pin(
         port.info["cap_pf"] = float(cap_pf)
     if max_cap_pf is not None:
         port.info["max_cap_pf"] = float(max_cap_pf)
+    if max_tran_ns is not None:
+        port.info["max_tran_ns"] = float(max_tran_ns)
+    if timing_arcs is not None:
+        port.info["timing_arcs"] = list(timing_arcs)
     add_label(c, port.name, cx, cy, tech.LAYER.metal2_label)
     if draw_via1:
         # GF180MCU KLayout LVS binds metal2_label to disconnected metal2_ncap; also label M1 under Via1.
@@ -218,7 +224,7 @@ def _format_antenna_area(val: float) -> str:
     return "0" if val == 0.0 else f"{val:.6f}"
 
 
-def export_lef(c: kf.DKCell, tech=gf180) -> str:
+def export_lef(c: kf.DKCell, tech=gf180, *, pin_order: Sequence[str] | None = None) -> str:
     """Return OpenROAD CLASS BLOCK LEF abstract with signal/PG pins and M1-M3 obstructions."""
     layer = tech.LAYER
     cell_name = c.name
@@ -263,10 +269,11 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
         f"  SIZE {total_w:.3f} BY {total_h:.3f} ;",
         "  SYMMETRY X Y ;",
     ]
-    for p in c.ports:
+
+    def _format_signal_pin(p: kf.DPort) -> list[str]:
         x0, y0, x1, y1 = p.info["rect"]
         direction = str(p.info["direction"]).upper()
-        lines += [
+        out = [
             f"  PIN {p.name}",
             f"    DIRECTION {direction} ;",
             "    USE SIGNAL ;",
@@ -275,18 +282,20 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
         # for active stdcell gates/drains) to clear Odb.CheckMacroAntennaProperties.
         if direction in ("INPUT", "INOUT"):
             gate_area = float(p.info.get("antenna_gate_area", 0.0))
-            lines.append(f"    ANTENNAGATEAREA {_format_antenna_area(gate_area)} ;")
+            out.append(f"    ANTENNAGATEAREA {_format_antenna_area(gate_area)} ;")
         if direction in ("OUTPUT", "INOUT"):
             diff_area = float(p.info.get("antenna_diff_area", 0.0))
-            lines.append(f"    ANTENNADIFFAREA {_format_antenna_area(diff_area)} ;")
-        lines += [
+            out.append(f"    ANTENNADIFFAREA {_format_antenna_area(diff_area)} ;")
+        out += [
             "    PORT",
             f"      LAYER {p.info.get('layer', 'Metal2')} ;",
             f"        RECT {x0:.3f} {y0:.3f} {x1:.3f} {y1:.3f} ;",
             "    END",
             f"  END {p.name}",
         ]
-    for pg in pg_pins:
+        return out
+
+    def _format_pg_pin(pg: dict) -> list[str]:
         pg_name = pg["name"]
         pg_use = str(pg["use"]).upper()
         pg_lyr = pg.get("layer", "Metal3")
@@ -295,7 +304,7 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
             pg_shape = str(pg_shape).upper()
             if pg_shape not in {"ABUTMENT", "RING", "FEEDTHRU"}:
                 raise ValueError(f"Unsupported LEF 5.8 PIN SHAPE {pg_shape!r} on {pg_name}")
-        lines += [
+        return [
             f"  PIN {pg_name}",
             "    DIRECTION INOUT ;",
             f"    USE {pg_use} ;",
@@ -309,6 +318,36 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
             "    END",
             f"  END {pg_name}",
         ]
+
+    # Emit PIN blocks in canonical SPICE subcircuit pin order when provided (so Magic ext2spice
+    # blackbox subcircuit calls match macros/*/*.spice 1:1 without positional port scrambling).
+    resolved_order = (
+        list(pin_order) if pin_order is not None else list(c.info.get("lef_pin_order") or [])
+    )
+    if resolved_order:
+        sig_by_name = {p.name: p for p in c.ports}
+        pg_by_name = {pg["name"]: pg for pg in pg_pins}
+        emitted: set[str] = set()
+        for name in resolved_order:
+            if name in pg_by_name and name not in emitted:
+                lines += _format_pg_pin(pg_by_name[name])
+                emitted.add(name)
+            elif name in sig_by_name and name not in emitted:
+                lines += _format_signal_pin(sig_by_name[name])
+                emitted.add(name)
+        for p in c.ports:
+            if p.name not in emitted:
+                lines += _format_signal_pin(p)
+                emitted.add(p.name)
+        for pg in pg_pins:
+            if pg["name"] not in emitted:
+                lines += _format_pg_pin(pg)
+                emitted.add(pg["name"])
+    else:
+        for p in c.ports:
+            lines += _format_signal_pin(p)
+        for pg in pg_pins:
+            lines += _format_pg_pin(pg)
     lines.append("  OBS")
     obs_layers: list[tuple[str, kdb.Region]] = [
         ("Metal1", _layer_reg(layer.metal1)),
@@ -333,7 +372,7 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
 
 
 def export_lib(c: kf.DKCell) -> str:
-    """Return a minimal OpenSTA/Yosys Liberty stub derived automatically from `c.ports`."""
+    """Return an OpenSTA/Yosys Liberty view derived automatically from `c.ports`."""
     cell_name = c.name
     area = float(c.info["area"])
     entries: list[tuple[str, str, dict]] = []  # (kind, name, meta)
@@ -345,6 +384,8 @@ def export_lib(c: kf.DKCell) -> str:
         default_cap = 0.0 if direction == "output" else 0.003
         cap = float(p.info.get("cap_pf", default_cap))
         max_cap = p.info.get("max_cap_pf")
+        max_tran = p.info.get("max_tran_ns")
+        timing_arcs = list(p.info.get("timing_arcs") or [])
         if m:
             bname, idx = m.group(1), int(m.group(2))
             if bname not in buses:
@@ -354,6 +395,8 @@ def export_lib(c: kf.DKCell) -> str:
                     "analog": is_analog,
                     "cap": cap,
                     "max_cap": max_cap,
+                    "max_tran": max_tran,
+                    "timing_arcs": timing_arcs,
                 }
                 entries.append(("bus", bname, buses[bname]))
             buses[bname]["indices"].append(idx)
@@ -367,6 +410,8 @@ def export_lib(c: kf.DKCell) -> str:
                         "analog": is_analog,
                         "cap": cap,
                         "max_cap": max_cap,
+                        "max_tran": max_tran,
+                        "timing_arcs": timing_arcs,
                     },
                 )
             )
@@ -423,6 +468,28 @@ def export_lib(c: kf.DKCell) -> str:
         lines.append(f"      capacitance : {meta['cap']};")
         if meta["max_cap"] is not None:
             lines.append(f"      max_capacitance : {float(meta['max_cap'])};")
+        if meta["max_tran"] is not None:
+            lines.append(f"      max_transition : {float(meta['max_tran'])};")
+        for arc in meta["timing_arcs"]:
+            lines += [
+                "      timing() {",
+                f'        related_pin : "{arc["related_pin"]}";',
+                f"        timing_sense : {arc.get('timing_sense', 'non_unate')};",
+                f"        timing_type : {arc.get('timing_type', 'combinational')};",
+                "        cell_rise(scalar) {",
+                f'          values("{float(arc["cell_rise"]):.3f}");',
+                "        }",
+                "        cell_fall(scalar) {",
+                f'          values("{float(arc["cell_fall"]):.3f}");',
+                "        }",
+                "        rise_transition(scalar) {",
+                f'          values("{float(arc["rise_transition"]):.3f}");',
+                "        }",
+                "        fall_transition(scalar) {",
+                f'          values("{float(arc["fall_transition"]):.3f}");',
+                "        }",
+                "      }",
+            ]
         lines.append("    }")
     lines += ["  }", "}", ""]
     return "\n".join(lines)
@@ -471,6 +538,33 @@ def export_spice(nl, cell_name: str, pins: list[str], tech=gf180) -> str:
     return "\n".join(lines)
 
 
+def export_substrate_global_lvs_spice(
+    spice_text: str, cell_name: str, *, bulk_pin: str = "VSS"
+) -> str:
+    """Emit a chip_top-linkable LVS SPICE view with implicit p-substrate `.GLOBAL <bulk_pin>`.
+
+    Removes `bulk_pin` from the `.SUBCKT <cell_name>` port list so hierarchical/blackbox
+    callers matching the physical LEF pin list link 1:1 without port-count mismatch while
+    preserving all internal substrate bulk connections to `<bulk_pin>`.
+    """
+    out_lines: list[str] = [
+        f"* Chip-top linkable LVS netlist for {cell_name} (implicit p-substrate {bulk_pin})",
+        f".GLOBAL {bulk_pin}",
+    ]
+    replaced = False
+    for line in spice_text.splitlines():
+        m = re.match(rf"^(\.SUBCKT\s+{re.escape(cell_name)}\s+)(.+)$", line, flags=re.IGNORECASE)
+        if m and not replaced:
+            pins = [tok for tok in m.group(2).split() if tok.upper() != bulk_pin.upper()]
+            out_lines.append(f".SUBCKT {cell_name} {' '.join(pins)}")
+            replaced = True
+        else:
+            out_lines.append(line)
+    if not replaced:
+        raise ValueError(f"Could not locate .SUBCKT {cell_name} header in SPICE netlist")
+    return "\n".join(out_lines) + "\n"
+
+
 def emit_macro(
     s: kf.DSchematic | None,
     cell: kf.DKCell,
@@ -487,7 +581,7 @@ def emit_macro(
     lib = out_dir / f"{cell.name}.lib"
     spice = out_dir / f"{cell.name}.spice"
     cell.write(gds, set_meta_data=False)
-    lef.write_text(export_lef(cell, tech=tech))
+    lef.write_text(export_lef(cell, tech=tech, pin_order=pins))
     lib.write_text(export_lib(cell))
     if spice_text is not None:
         spice.write_text(spice_text)
@@ -589,6 +683,63 @@ _SPICE_KV_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)=([^\s]+)")
 _FOLDABLE_FET_KEYS = frozenset({"w", "l", "ad", "as", "pd", "ps", "m"})
 
 
+@dataclass
+class _FetGroup:
+    """Accumulated parallel MOSFET finger group folded into a single `m=N` device."""
+
+    indent: str
+    kind: str
+    name: str
+    d: str
+    g: str
+    s: str
+    b: str
+    model: str
+    w_str: str
+    l_str: str
+    mtot: float = 0.0
+    ad_sum: float = 0.0
+    as_sum: float = 0.0
+    pd_sum: float = 0.0
+    ps_sum: float = 0.0
+    has_diff: bool = False
+
+    def add(
+        self,
+        m_val: float,
+        ad: float,
+        as_: float,
+        pd: float,
+        ps: float,
+        *,
+        has_diff: bool,
+    ) -> None:
+        self.mtot += m_val
+        self.ad_sum += ad * m_val
+        self.as_sum += as_ * m_val
+        self.pd_sum += pd * m_val
+        self.ps_sum += ps * m_val
+        if has_diff:
+            self.has_diff = True
+
+    def format(self) -> str:
+        parts = [
+            f"{self.indent}{self.kind}{self.name} {self.d} {self.g} {self.s} {self.b} {self.model}"
+        ]
+        if self.has_diff:
+            parts.append(
+                f"ad={self.ad_sum / self.mtot:.6g} pd={self.pd_sum / self.mtot:.6g} "
+                f"as={self.as_sum / self.mtot:.6g} ps={self.ps_sum / self.mtot:.6g}"
+            )
+        parts.append(f"w={self.w_str} l={self.l_str}")
+        if self.mtot != 1.0:
+            parts.append(f"m={self.mtot:g}")
+        return " ".join(parts)
+
+
+_FetGroupKey = tuple[str, str, str, str, str, str, int, int]
+
+
 def fold_parallel_fets(spice_text: str) -> str:
     """Losslessly fold identical parallel BSIM3v3 MOSFET fingers inside `.subckt` blocks into `m=N`.
 
@@ -604,17 +755,17 @@ def fold_parallel_fets(spice_text: str) -> str:
     buf: list[str] = []
 
     def _flush(block: list[str]) -> list[str]:
-        groups: dict[tuple, list] = {}
-        order: list[tuple[str, object]] = []
+        groups: dict[_FetGroupKey, _FetGroup] = {}
+        order: list[str | _FetGroup] = []
         for line in block:
             m = _FOLDABLE_FET_RE.match(line)
             if not m:
-                order.append(("raw", line))
+                order.append(line)
                 continue
             indent, kind, name, d, g, s, b, model, tail = m.groups()
             kvs = {k.lower(): v for k, v in _SPICE_KV_RE.findall(tail)}
             if not ({"w", "l"} <= set(kvs)) or not (set(kvs) <= _FOLDABLE_FET_KEYS):
-                order.append(("raw", line))
+                order.append(line)
                 continue
             swapped = d.lower() > s.lower()
             d_can, s_can = (s, d) if swapped else (d, s)
@@ -628,7 +779,7 @@ def fold_parallel_fets(spice_text: str) -> str:
             if swapped:
                 ad, as_ = as_, ad
                 pd, ps = ps, pd
-            key = (
+            key: _FetGroupKey = (
                 kind.upper(),
                 model.lower(),
                 d_can.lower(),
@@ -638,69 +789,32 @@ def fold_parallel_fets(spice_text: str) -> str:
                 round(w_m * 1e9),
                 round(l_m * 1e9),
             )
-            if key not in groups:
-                groups[key] = [
-                    indent,
-                    kind,
-                    name,
-                    d_can,
-                    g,
-                    s_can,
-                    b,
-                    model,
-                    kvs["w"],
-                    kvs["l"],
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    False,
-                ]
-                order.append(("grp", key))
-            rec = groups[key]
-            rec[10] += m_val
-            rec[11] += ad * m_val
-            rec[12] += as_ * m_val
-            rec[13] += pd * m_val
-            rec[14] += ps * m_val
-            if any(k in kvs for k in ("ad", "as", "pd", "ps")):
-                rec[15] = True
+            grp = groups.get(key)
+            if grp is None:
+                grp = _FetGroup(
+                    indent=indent,
+                    kind=kind,
+                    name=name,
+                    d=d_can,
+                    g=g,
+                    s=s_can,
+                    b=b,
+                    model=model,
+                    w_str=kvs["w"],
+                    l_str=kvs["l"],
+                )
+                groups[key] = grp
+                order.append(grp)
+            grp.add(
+                m_val,
+                ad,
+                as_,
+                pd,
+                ps,
+                has_diff=any(k in kvs for k in ("ad", "as", "pd", "ps")),
+            )
 
-        res: list[str] = []
-        for tag, payload in order:
-            if tag == "raw":
-                res.append(payload)  # type: ignore[arg-type]
-            else:
-                (
-                    indent,
-                    kind,
-                    name,
-                    d,
-                    g,
-                    s,
-                    b,
-                    model,
-                    w_s,
-                    l_s,
-                    mtot,
-                    ad_s,
-                    as_s,
-                    pd_s,
-                    ps_s,
-                    has_diff,
-                ) = groups[payload]  # type: ignore[index]
-                parts = [f"{indent}{kind}{name} {d} {g} {s} {b} {model}"]
-                if has_diff:
-                    parts.append(
-                        f"ad={ad_s / mtot:.6g} pd={pd_s / mtot:.6g} "
-                        f"as={as_s / mtot:.6g} ps={ps_s / mtot:.6g}"
-                    )
-                parts.append(f"w={w_s} l={l_s}")
-                if mtot != 1.0:
-                    parts.append(f"m={mtot:g}")
-                res.append(" ".join(parts))
-        return res
+        return [item if isinstance(item, str) else item.format() for item in order]
 
     for line in lines:
         if re.match(r"^\s*\.subckt\b", line, re.I):
@@ -1202,19 +1316,22 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
             return list(block)
 
         # Multi-port Kron reduction on power/ground rail ports feeding active driver rows
-        # and the comparator stage (preserves exact self + mutual DC rail IR drop across
+        # and the comparator stages (preserves exact self + mutual DC rail IR drop across
         # bits and comparator crowbar while keeping parallel-FET m=N folding intact).
+        power_rail_ports = port_set_l & {"vdd", "vss", "vpwr", "vgnd", "vdd_bb", "vsubs"}
         rail_kron_edges: dict[str, list[tuple[str, str, float]]] = {}
         rail_node_map: dict[str, dict[str, str]] = {}
         rail_fet_port: dict[tuple[str, str], str] = {}
-        cmp_fet_indices: set[int] = set()
+        cmp_fet_group: dict[int, str] = {}
         if driver_nets:
             # Identify the comparator FET subgraph by BFS from any FET gated by a kept net
             # (e.g. summing node `vsum`), traversing internal signal nets (excluding power/ports
-            # except non-rail output pins and excluding driver nets).
+            # and excluding driver nets).
             fet_records: list[tuple[int, str, str, str, str, str, str, str]] = []
             net_to_fets: dict[str, list[int]] = defaultdict(list)
             seed_fets: deque[int] = deque()
+            cmp_fet_indices: set[int] = set()
+            vsum_gated_fets: set[int] = set()
             for idx_p, (tag, payload) in enumerate(parsed):
                 if tag != "fet":
                     continue
@@ -1230,6 +1347,7 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
                 if bg in kept_nets:
                     seed_fets.append(idx_p)
                     cmp_fet_indices.add(idx_p)
+                    vsum_gated_fets.add(idx_p)
 
             fet_by_idx = {rec[0]: rec for rec in fet_records}
             while seed_fets:
@@ -1242,17 +1360,38 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
                                 cmp_fet_indices.add(nxt)
                                 seed_fets.append(nxt)
 
+            # Separate the input comparator stage (`u_cmp` aoi21_1: FETs gated by `vsum` plus
+            # series/parallel siblings sharing its internal/output drain-source nets) from
+            # downstream post-buffer stages (`u_inv_cmp`/`u_post`/`u_tiel_cmp`) so post-stage
+            # switching/crowbar does not bias the comparator input threshold rail.
+            cmp_in_ch_nets: set[str] = set()
+            for f_idx in vsum_gated_fets:
+                _, _, _, _, _, bd, _bg, bs = fet_by_idx[f_idx]
+                for b_ch in (bd, bs):
+                    if b_ch not in port_set_l and b_ch not in driver_nets:
+                        cmp_in_ch_nets.add(b_ch)
+            for f_idx in cmp_fet_indices:
+                _, _, _, _, _, bd, _bg, bs = fet_by_idx[f_idx]
+                if f_idx in vsum_gated_fets or bd in cmp_in_ch_nets or bs in cmp_in_ch_nets:
+                    cmp_fet_group[f_idx] = "__cmp__"
+                else:
+                    cmp_fet_group[f_idx] = "__cmp_post__"
+
             rail_groups: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-            for idx_p, d_nd, _g_nd, s_nd, _b_nd, bd, _bg, bs in fet_records:
-                if bd in driver_nets and bs in collapsed_nets and bs in port_set_l:
+            for idx_p, d_nd, _g_nd, s_nd, b_nd, bd, _bg, bs in fet_records:
+                bb = _base_pex_net(b_nd).lower()
+                if bd in driver_nets and bs in collapsed_nets and bs in power_rail_ports:
                     rail_groups[bs][bd].add(s_nd)
-                elif bs in driver_nets and bd in collapsed_nets and bd in port_set_l:
+                elif bs in driver_nets and bd in collapsed_nets and bd in power_rail_ports:
                     rail_groups[bd][bs].add(d_nd)
-                elif idx_p in cmp_fet_indices:
-                    if bs in collapsed_nets and bs in port_set_l:
-                        rail_groups[bs]["__cmp__"].add(s_nd)
-                    if bd in collapsed_nets and bd in port_set_l:
-                        rail_groups[bd]["__cmp__"].add(d_nd)
+                elif idx_p in cmp_fet_group:
+                    cgrp = cmp_fet_group[idx_p]
+                    if bs in collapsed_nets and bs in power_rail_ports:
+                        rail_groups[bs][cgrp].add(s_nd)
+                    if bd in collapsed_nets and bd in power_rail_ports:
+                        rail_groups[bd][cgrp].add(d_nd)
+                    if cgrp == "__cmp__" and bb in collapsed_nets and bb in power_rail_ports:
+                        rail_groups[bb]["__cmp_bulk__"].add(b_nd)
 
             for rail_l, grp_map in sorted(rail_groups.items()):
                 edges = par_r.get(rail_l, [])
@@ -1262,11 +1401,15 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
                 port_groups: list[tuple[str, set[str]]] = [(rail_name, {rail_name})]
                 local_map: dict[str, str] = {rail_name: rail_name}
                 for grp_key in sorted(grp_map):
-                    safe_grp = re.sub(
-                        r"[^A-Za-z0-9_]",
-                        "_",
-                        "cmp" if grp_key == "__cmp__" else base_canon.get(grp_key, grp_key),
-                    )
+                    if grp_key == "__cmp__":
+                        raw_grp = "cmp"
+                    elif grp_key == "__cmp_post__":
+                        raw_grp = "cmp_post"
+                    elif grp_key == "__cmp_bulk__":
+                        raw_grp = "cmp_bulk"
+                    else:
+                        raw_grp = base_canon.get(grp_key, grp_key)
+                    safe_grp = re.sub(r"[^A-Za-z0-9_]", "_", raw_grp)
                     pname = f"{rail_name}__{safe_grp}"
                     port_groups.append((pname, grp_map[grp_key]))
                     rail_fet_port[(rail_l, grp_key)] = pname
@@ -1298,7 +1441,7 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
         res_lines: list[str] = []
         merged_caps: dict[tuple[str, str], tuple[str, str, float]] = {}
 
-        for tag, payload in parsed:
+        for idx_p, (tag, payload) in enumerate(parsed):
             if tag == "raw":
                 res_lines.append(payload)  # type: ignore[arg-type]
             elif tag == "fet":
@@ -1308,7 +1451,9 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
                 g_new = _remap(toks[2])
                 s_new = _remap(toks[3])
                 b_new = _remap(toks[4])
-                # Tie driver-row FET bulk to its local Kron rail port so V_sb matches layout & m=N folds cleanly.
+                # Tie driver-row & comparator FET bulks to their local Kron rail ports so V_sb
+                # matches layout & parallel fingers fold cleanly (u_cmp preserves its own bulk
+                # Kron port to retain p-substrate/n-well body-bias resistance).
                 bd = _base_pex_net(toks[1]).lower()
                 bs = _base_pex_net(toks[3]).lower()
                 bb = _base_pex_net(toks[4]).lower()
@@ -1317,6 +1462,12 @@ def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
                         b_new = rail_fet_port[(bb, bd)]
                     elif bs in driver_nets and (bb, bs) in rail_fet_port:
                         b_new = rail_fet_port[(bb, bs)]
+                    elif idx_p in cmp_fet_group:
+                        cgrp = cmp_fet_group[idx_p]
+                        if cgrp == "__cmp__" and (bb, "__cmp_bulk__") in rail_fet_port:
+                            b_new = rail_fet_port[(bb, "__cmp_bulk__")]
+                        elif (bb, cgrp) in rail_fet_port:
+                            b_new = rail_fet_port[(bb, cgrp)]
                 new_toks = [toks[0], d_new, g_new, s_new, b_new, *toks[5:]]
                 res_lines.append(indent + " ".join(new_toks))
             elif tag == "poly":
@@ -1787,8 +1938,18 @@ def run_netgen_lvs(
         or "There were property errors." in report
         or "Property errors were found." in log
     )
+    has_pin_mismatch = (
+        "**Mismatch**" in report
+        or "Pin matching failed" in report
+        or "Netlists match with pin mismatches" in report
+        or "Pin matching failed" in log
+        or "Netlists match with pin mismatches" in log
+    )
     matched_uniquely = (
-        res.returncode == 0 and "Circuits match uniquely." in report and not has_property_errors
+        res.returncode == 0
+        and "Circuits match uniquely." in report
+        and not has_property_errors
+        and not has_pin_mismatch
     )
     return NetgenLvsResult(
         matched_uniquely=matched_uniquely,

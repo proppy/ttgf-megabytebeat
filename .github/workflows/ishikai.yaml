@@ -105,10 +105,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice & netgen-lvs
+      - name: Install ngspice, netgen-lvs & iverilog
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice netgen-lvs
+          sudo apt-get install -y ngspice netgen-lvs iverilog
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -129,7 +129,7 @@ jobs:
       - name: Run ISHI-KAI SDC, SPEF, placement & co-sim contract tests
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
-        run: uv run pytest -v ishikai/test_ishikai_contracts.py
+        run: uv run pytest -v ishikai/test_ishikai_contracts.py ishikai/test_chip_top_smoke.py
 
       - name: Build & verify ADC/DAC macros & generate ISHI-KAI config
         env:
@@ -203,6 +203,13 @@ jobs:
             --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
             --reset rst:high \
             --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=0 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
 
       - name: Stage and validate drop-in bundle
         run: |
@@ -213,11 +220,30 @@ jobs:
             --out-dir ishikai/bundle \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
+      - name: Run mock chip_top drop-in bundle integration smoke test
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          ISHIKAI_BUNDLE_DIR: ishikai/bundle
+        run: |
+          uv run pytest -v ishikai/test_chip_top_smoke.py
+
       - name: Upload ISHI-KAI macro bundle artifact
         uses: actions/upload-artifact@v7
         with:
           name: ishikai-megabytebeat-macro
           path: ishikai/bundle
+
+      - name: Upload LibreLane signoff reports (STA, IR-drop CSVs, Netgen LVS)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-signoff-reports
+          if-no-files-found: warn
+          path: |
+            gen/runs/*/reports/**
+            gen/runs/*/*-openroad-stapostpnr/**/*.rpt
+            gen/runs/*/*-openroad-irdropreport/net-*.csv
+            gen/runs/*/*-netgen-lvs/reports/*
 
       - name: Upload post-PnR artifacts for parallel GL, AMS & Eurorack co-sim jobs
         uses: actions/upload-artifact@v7
@@ -232,6 +258,7 @@ jobs:
             gen/adc/sc_adc_ramp_1ch_8b.spice
             gen/adc/sc_adc_ramp_1ch_8b.pex.spice
             gen/dac/r2r_ladder_8bit.spice
+            gen/dac/r2r_ladder_8bit.lvs.spice
             gen/dac/r2r_ladder_8bit.pex.spice
             ishikai/final/nl/megabytebeat_macro.nl.v
             ishikai/final/pnl/megabytebeat_macro.pnl.v
@@ -300,7 +327,7 @@ jobs:
           GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
         run: |
           uv run pytest ishikai/test_ishikai_cocotb.py \
-            -k "reset or mixed_signal or transport or ties_and_div250 or sides_and_dmm" \
+            -k "reset or mixed_signal or transport or ties_and_div250 or sides_and_dmm or grain_size or adc8b or adc_hysteresis" \
             --junitxml=gen/results_ishikai_gl_icarus.xml \
             -v
           SDF_FILE="$PWD/ishikai/final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf" \

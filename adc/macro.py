@@ -84,11 +84,17 @@ ADC_8B_TARGET_CELLS: tuple[str, ...] = (
     BUF_2_CELL,
 )
 
-# Exact Liberty input/output capacitances (pF) from gf180mcu_fd_sc_mcu7t5v0__ss_125C_4v50.lib
+# Conservative Liberty capacitances (pF) and output transition limits (ns) grounded in
+# GF180MCU PDK worst corners (`ff_n40C_5v50` max_capacitance & max_transition) + BSIM3v3 PEX.
 _CAP_CLKINV_12_IN = 0.048
 _CAP_CLKINV_4_IN = 0.016
-_MAX_CAP_INV_1_OUT = 0.239
-_MAX_CAP_BUF_2_OUT = 0.495
+_CAP_ADC_IN_4B = 0.003
+_CAP_ADC_IN_8B = 0.005
+_MAX_CAP_INV_1_OUT = 0.226
+_MAX_CAP_BUF_2_OUT = 0.469
+_MAX_TRAN_CMP_NS = 2.6
+_CMP_ARC_4B = (15.0, 1.5)  # (cell_rise/fall ns, rise/fall_transition ns)
+_CMP_ARC_8B = (4.0, 0.5)
 
 _DC_SIM = None  # retain libngspice ctypes callback closures until next ngSpice_Init
 
@@ -832,6 +838,19 @@ def build_adc(
         cmp_max_cap = _MAX_CAP_INV_1_OUT
         cmp_m1_label_xy = (post_zn_x, post_zn_y)
 
+    cmp_delay_ns, cmp_tran_ns = _CMP_ARC_8B if bits == BITS_8 else _CMP_ARC_4B
+    cmp_timing_arcs = [
+        {
+            "related_pin": f"step[{b}]",
+            "timing_sense": "negative_unate",
+            "timing_type": "combinational",
+            "cell_rise": cmp_delay_ns,
+            "cell_fall": cmp_delay_ns,
+            "rise_transition": cmp_tran_ns,
+            "fall_transition": cmp_tran_ns,
+        }
+        for b in range(bits - 1, -1, -1)
+    ]
     p_cmp = cell.create_port(
         name="cmp",
         center=(cmp_x, cmp_y),
@@ -849,6 +868,8 @@ def build_adc(
         draw_via1=False,
         antenna_diff_area=cmp_diff_area,
         max_cap_pf=cmp_max_cap,
+        max_tran_ns=_MAX_TRAN_CMP_NS,
+        timing_arcs=cmp_timing_arcs,
     )
     analog.add_label(cell, "cmp", cmp_m1_label_xy[0], cmp_m1_label_xy[1], tech.LAYER.metal1_label)
 
@@ -870,6 +891,7 @@ def build_adc(
         tech=tech,
         draw_via1=True,
         antenna_gate_area=0.0,
+        cap_pf=_CAP_ADC_IN_8B if bits == BITS_8 else _CAP_ADC_IN_4B,
     )
 
     analog.box(cell, 0.0, 0.0, width, height, tech.LAYER.pr_bndry)
@@ -881,6 +903,7 @@ def build_adc(
         {"name": "VDD", "use": "POWER", "layer": "Metal3", "rects": vdd_rects},
         {"name": "VSS", "use": "GROUND", "layer": "Metal3", "rects": vss_rects},
     ]
+    cell.info["lef_pin_order"] = list(pins)
     cell.flatten()
 
     spice_text = _build_adc_schematic_spice(

@@ -722,3 +722,128 @@ def test_reduce_pex_rc_conserves_capacitance_preserves_ladder_and_folds_fets():
     assert math.isclose(by_pair[("p0", "p1")], 1100.0 / 30.0, rel_tol=1e-12)
     assert math.isclose(by_pair[("p0", "p2")], 55.0, rel_tol=1e-12)
     assert math.isclose(by_pair[("p1", "p2")], 110.0, rel_tol=1e-12)
+
+
+def test_reduce_pex_rc_comparator_kron_excludes_signal_pin_and_reties_bulks():
+    """Verify M-15 (`A-03`): no `R_KRON_cmp*` on signal pin `cmp`, split u_cmp/u_post, bulk re-tie."""
+    pex = "\n".join(
+        [
+            ".subckt adc_cmp_kron VDD VSS step[0] adc_in cmp",
+            # Driver row driving `drv`
+            "X0 drv.t1 step[0].t1 VSS.t1 VSS.t11 nfet_06v0 w=0.48u l=0.6u",
+            "X1 drv.t2 step[0].t2 VDD.t1 VDD.t11 pfet_06v0 w=1.22u l=0.5u",
+            # Input comparator stage (`u_cmp`, gated by `vsum`) -> `cmp_raw`
+            "X2 cmp_raw.t0 vsum.t1 VSS.t2 VSS.t20 nfet_06v0 w=0.82u l=0.6u",
+            "X3 cmp_raw.t1 vsum.t1 VDD.t2 VDD.t20 pfet_06v0 w=1.22u l=0.5u",
+            # Downstream post-inverter stage (`u_post`, gated by `cmp_raw`) -> signal pin `cmp`
+            "X4 cmp.t0 cmp_raw.t2 VSS.t3 VSS.t30 nfet_06v0 w=0.82u l=0.6u",
+            "X5 cmp.t1 cmp_raw.t2 VDD.t3 VDD.t30 pfet_06v0 w=1.22u l=0.5u",
+            # Poly ladder resistors (`drv` -> `vsum` -> `adc_in`)
+            "X10 drv.t0 vsum.t0 VSS.t0 ppolyf_u_1k_6p0 r_width=1u r_length=6u",
+            "X11 vsum.t2 adc_in.t0 VSS.t0 ppolyf_u_1k_6p0 r_width=1u r_length=6u",
+            # Driver M1 bar + signal pin `cmp` parasitic R (must NOT produce R_KRON_cmp!)
+            "R_DRV drv.t1 drv.t0 15.0",
+            "R_DRV2 drv.t2 drv.t1 1.0",
+            "R_CMP_SIG cmp cmp.t0 7.0",
+            "R_CMP_SIG2 cmp.t0 cmp.t1 1.0",
+            # Power/ground rail & substrate meshes
+            "R_VDD_D VDD VDD.t1 2.0",
+            "R_VDD_C VDD VDD.t2 5.0",
+            "R_VDD_CB VDD VDD.t20 40.0",
+            "R_VDD_P VDD VDD.t3 3.0",
+            "R_VSS_D VSS VSS.t1 2.0",
+            "R_VSS_C VSS VSS.t2 4.0",
+            "R_VSS_CB VSS VSS.t20 2000.0",
+            "R_VSS_P VSS VSS.t3 3.0",
+            ".ends",
+            "",
+        ]
+    )
+    red = analog.reduce_pex_rc(pex)
+    red_lines = red.splitlines()
+
+    # 1. Signal pin `cmp` must NEVER be Kron-reduced.
+    assert not any(ln.startswith("R_KRON_cmp") for ln in red_lines), red
+    assert not any("cmp__cmp" in ln for ln in red_lines), red
+
+    # 2. Input comparator (`__cmp`) and post stage (`__cmp_post`) and comparator bulk (`__cmp_bulk`)
+    #    must receive distinct Kron rail ports on VDD/VSS.
+    assert any(
+        "VDD__cmp " in ln or ln.endswith("VDD__cmp") or " VDD__cmp " in ln for ln in red_lines
+    )
+    assert any("VDD__cmp_post" in ln for ln in red_lines)
+    assert any("VSS__cmp_bulk" in ln for ln in red_lines)
+
+    # 3. Comparator FETs must NOT have ideal `VDD`/`VSS` bulks (must use local Kron rail ports).
+    for ln in red_lines:
+        if "nfet_06v0" in ln or "pfet_06v0" in ln:
+            toks = ln.split()
+            d_nd, _g_nd, s_nd, b_nd = toks[1:5]
+            if "__cmp" in s_nd or "__cmp" in d_nd:
+                assert b_nd not in ("VDD", "VSS"), f"Comparator FET bulk left on ideal rail: {ln}"
+
+
+def test_run_netgen_lvs_rejects_pin_swap_mismatch_unit_and_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify M-06 (`V5-C3`): `run_netgen_lvs` rejects `**Mismatch**` pin swaps even on rc=0."""
+    cell = "r2r_pin_swap"
+    pins = ["VDD", "VSS", "term", "in[0]", "out"]
+    m_path = tmp_path / "m.spice"
+    k_path = tmp_path / "k.spice"
+    body = "\n".join(
+        [
+            f".subckt {cell} {' '.join(pins)}",
+            "X0 term n1 VSS ppolyf_u_1k_6p0 r_width=1u r_length=19.8u",
+            "X1 n1 out VSS ppolyf_u_1k_6p0 r_width=1u r_length=19.8u",
+            "X2 in[0] out VSS ppolyf_u_1k_6p0 r_width=1u r_length=20u",
+            ".ends",
+            "",
+        ]
+    )
+    m_path.write_text(body)
+    # Swap `term` <-> `in[0]` inside body while keeping identical `.subckt` header.
+    k_body = (
+        "\n".join(
+            line
+            if line.startswith(".subckt")
+            else line.replace("term", "__TMP__")
+            .replace("in[0]", "term")
+            .replace("__TMP__", "in[0]")
+            for line in body.splitlines()
+        )
+        + "\n"
+    )
+    k_path.write_text(k_body)
+
+    # 1. Deterministic unit test (always runs even without netgen/PDK): Netgen prints
+    #    `Circuits match uniquely.` + rc=0 while flagging `**Mismatch**` in Subcircuit pins.
+    fake_pdk = tmp_path / "pdk"
+    setup_tcl = fake_pdk / "gf180mcuD/libs.tech/netgen/gf180mcuD_setup.tcl"
+    setup_tcl.parent.mkdir(parents=True)
+    setup_tcl.write_text("# mock\n")
+
+    def _fake_netgen(cmd, cwd, capture_output, text):
+        Path(cmd[-1]).write_text(
+            "Subcircuit pins:\n"
+            "  term | in[0] **Mismatch**\n"
+            "  in[0] | term **Mismatch**\n"
+            "Circuits match uniquely.\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shutil, "which", lambda n: "/usr/bin/netgen" if n == "netgen" else None)
+        mp.setattr(subprocess, "run", _fake_netgen)
+        res_mock = analog.run_netgen_lvs(
+            m_path, k_path, cell, tmp_path / "mock_run", pdk_root=fake_pdk
+        )
+        assert not res_mock.matched_uniquely
+        assert not res_mock.ok
+
+    # 2. Live `netgen-lvs` regression test when installed + GF180MCU PDK mounted.
+    if (shutil.which("netgen") or shutil.which("netgen-lvs")) and gf180.NETGEN_SETUP.is_file():
+        res_live = analog.run_netgen_lvs(m_path, k_path, cell, tmp_path / "live_run")
+        assert "**Mismatch**" in res_live.report or "Pin matching failed" in res_live.report
+        assert not res_live.matched_uniquely
+        assert not res_live.ok

@@ -52,13 +52,41 @@ module megabytebeat_macro (
     output wire        vss_lo_s
 );
 
-    // 1-cycle flush register so `ena 1 -> 0` delivers 1 final `gclk`/`gclk_adc` pulse for sync reset
-    reg ena_q;
+    // 2-FF clk-domain reset synchronizer (async-assert, sync-deassert) so external `rst_n`
+    // terminates strictly at clk-domain FFs and releases synchronously on `posedge clk` without
+    // racing `u_icg`/`u_icg_adc` or the 405 sync-reset FFs on `gclk`/`gclk_adc`.
+    (* keep *) reg rst_n_s0, rst_n_s1;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
+        if (!rst_n) begin
+            rst_n_s0 <= 1'b0;
+            rst_n_s1 <= 1'b0;
+        end else begin
+            rst_n_s0 <= 1'b1;
+            rst_n_s1 <= rst_n_s0;
+        end
+    end
+
+    // 2-FF clk-domain synchronizer for external `ena` pad (eliminates unsynchronized fanout into
+    // ICG enables and `gclk`/`gclk_adc` sync-reset logic; 0 dynamic switching while `ena == 0`).
+    (* keep *) reg ena_s0, ena_s1;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ena_s0 <= 1'b0;
+            ena_s1 <= 1'b0;
+        end else begin
+            ena_s0 <= ena;
+            ena_s1 <= ena_s0;
+        end
+    end
+
+    // 1-cycle flush register so `ena_s1 1 -> 0` delivers 1 final `gclk`/`gclk_adc` pulse for sync reset
+    // (synchronously reset on `!rst_n_s1` to match all other internal FFs).
+    reg ena_q;
+    always @(posedge clk) begin
+        if (!rst_n_s1)
             ena_q <= 1'b0;
         else
-            ena_q <= ena;
+            ena_q <= ena_s1;
     end
 
     // Cascaded /25 + /10 clock divider (XLS ClkDiv250):
@@ -71,8 +99,8 @@ module megabytebeat_macro (
     wire div_tick_adc_vld;
     clk_div u_clk_div (
         .clk            (clk),
-        .reset          (!rst_n),
-        ._en_r          (ena),
+        .reset          (!rst_n_s1),
+        ._en_r          (ena_s1),
         ._en_r_vld      (1'b1),
         ._en_r_rdy      (div_en_rdy),
         ._tick_en_s     (tick_en),
@@ -83,8 +111,8 @@ module megabytebeat_macro (
         ._tick_adc_s_rdy(1'b1)
     );
 
-    wire clk_en     = tick_en  | (~rst_n) | (ena_q & ~ena);
-    wire clk_adc_en = tick_adc | (~rst_n) | (ena_q & ~ena);
+    wire clk_en     = tick_en  | (~rst_n_s1) | (ena_q & ~ena_s1);
+    wire clk_adc_en = tick_adc | (~rst_n_s1) | (ena_q & ~ena_s1);
     wire gclk;
     wire gclk_adc;
 
@@ -132,7 +160,7 @@ module megabytebeat_macro (
     assign vss_lo_s    = 1'b0;
 `endif
 
-    wire eff_rst_n = rst_n & ena;
+    wire eff_rst_n = rst_n_s1 & ena_s1;
     wire rst       = !eff_rst_n;
     wire analog_en = eff_rst_n;
 

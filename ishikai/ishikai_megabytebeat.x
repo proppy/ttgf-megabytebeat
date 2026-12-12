@@ -117,8 +117,9 @@ struct IshikaiCtrl {
     lb_quad: u8[4],
 }
 
-// Stateless 0-FF ISHI-KAI front-end: resolves `AdcMode` to `SynthParams` (sharing one 24-track
-// synth datapath across 4-bit and 8-bit ADC banks), decodes `grain_cmd_r`, and forwards loopback
+// ISHI-KAI front-end (no user state; synthesizes 2 XLS diamond-channel `already_done_reg` FFs
+// synchronously reset to 0): resolves `AdcMode` to `SynthParams` (sharing one 24-track synth
+// datapath across 4-bit and 8-bit ADC banks), decodes `grain_cmd_r`, and forwards loopback
 // inputs to `IshikaiOutput`.
 proc IshikaiParamStage {
     adc_tick_r: chan<adc_ramp::Adc4bTick> in,

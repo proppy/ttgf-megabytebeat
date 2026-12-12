@@ -168,6 +168,25 @@ jobs:
             --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_3v30.lib \
             --reset rst:high \
             --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=0 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_3v30.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload LibreLane signoff reports (STA, IR-drop CSVs, Netgen LVS)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tt-signoff-reports
+          if-no-files-found: warn
+          path: |
+            gen/runs/*/reports/**
+            gen/runs/*/*-openroad-stapostpnr/**/*.rpt
+            gen/runs/*/*-openroad-irdropreport/net-*.csv
+            gen/runs/*/*-netgen-lvs/reports/*
 
       - name: Upload ADC/DAC SPICE, XLS RTL, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS, SDF & d_cosim
         uses: actions/upload-artifact@v7

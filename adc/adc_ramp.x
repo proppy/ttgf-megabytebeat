@@ -44,38 +44,6 @@ pub fn adc_ramp_1ch<BITS: u32>(step: uN[BITS], adc_in: uN[BITS]) -> u1 {
     }
 }
 
-// Per-channel digital 1-LSB hysteresis / deadband filter:
-//   - First sweep after reset (`!settled`): accepts `raw` unconditionally (no stale init bias).
-//   - Rail boundary codes (`raw == 0` or `raw == MAX`): accepted immediately so full-scale
-//     endpoints remain reachable in 1 sweep while `0 <-> 1` and `(MAX-1) <-> MAX` dither stays
-//     pinned cleanly at the rail.
-//   - Large steps (`|raw - committed| >= 2`): accepted immediately (zero latency penalty).
-//   - 1-LSB step (`|raw - committed| == 1`, non-rail): requires 2 consecutive sweeps in the same
-//     direction (`pend_valid && (is_up == pend_up)`) before committing, suppressing 1-LSB boundary
-//     dithering (`k <-> k+1`) and single-sweep glitches while preserving full `BITS`-bit resolution.
-pub fn hysteresis_update<BITS: u32>(
-    committed: uN[BITS],
-    raw: uN[BITS],
-    settled: bool,
-    pend_valid: bool,
-    pend_up: bool,
-) -> (uN[BITS], bool, bool) {
-    let max_val = !uN[BITS]:0;
-    let is_up = raw > committed;
-    let diff = if is_up { raw - committed } else { committed - raw };
-    let is_rail = (raw == uN[BITS]:0) || (raw == max_val);
-
-    if !settled || (diff >= uN[BITS]:2) || is_rail {
-        (raw, false, false)
-    } else if diff == uN[BITS]:0 {
-        (committed, false, false)
-    } else if pend_valid && (pend_up == is_up) {
-        (raw, false, false)
-    } else {
-        (committed, true, is_up)
-    }
-}
-
 pub struct AdcState<BITS: u32, HYSTERESIS: bool> {
     count: uN[BITS],
     // 1-tick registered comparator snapshot from `eval_step = count - 1` (single capture FF/ch).
@@ -157,7 +125,7 @@ impl AdcState {
                 if is_last {
                     let (pv, pu, comm) =
                         for (i, (pv, pu, comm)): (u32, (u4, u4, uN[BITS][4])) in u32:0..u32:4 {
-                            let (c_i, pv_i, pu_i) = hysteresis_update<BITS>(
+                            let (c_i, pv_i, pu_i) = AdcState<BITS, HYSTERESIS>::hysteresis_update(
                                 self.committed[i],
                                 next_vals[i],
                                 self.settled,
@@ -207,6 +175,54 @@ impl AdcState {
             acc | bit
         }(u4:0);
         self.step_with_cmp(en, next_cmp_q)
+    }
+
+    // Per-channel 1-LSB digital hysteresis FSM (`settled`, `pend_valid`, `pend_up`):
+    //
+    //                    +---[ !settled | |Δ|>=2 | raw in {0, MAX} ]---> COMMIT(raw) -> SETTLED
+    //                    |
+    //                    |         Δ == 0
+    //                    |       +--------+
+    //                    |       v        |
+    //   [COLD] --(!settled)--> SETTLED <--+
+    //                            |  ^
+    //           Δ == +1 (non-rail)  |  Δ == 0
+    //                +-----------+  +-----------+
+    //                v                          |
+    //           PEND_UP <-----(Δ == +1)-----> COMMIT(raw) -> SETTLED
+    //             |  ^                          ^
+    //     Δ == -1 |  | Δ == +1          Δ == -1 |
+    //             v  |                          |
+    //           PEND_DN <-----(Δ == -1)---------+
+    //                            ^
+    //                            |  Δ == -1 (non-rail)
+    //                         SETTLED
+    //
+    //   - Cold start (`!settled`), large steps (`|Δ| >= 2`), and rails (`0` or `MAX`) commit
+    //     immediately in 1 sweep and clear pending state.
+    //   - Non-rail 1-LSB moves (`|Δ| == 1`) arm `PEND_UP`/`PEND_DN` and require 2 consecutive
+    //     same-direction sweeps to commit, suppressing `k <-> k+1` dither and 1-sweep glitches.
+    pub fn hysteresis_update(
+        committed: uN[BITS],
+        raw: uN[BITS],
+        settled: bool,
+        pend_valid: bool,
+        pend_up: bool,
+    ) -> (uN[BITS], bool, bool) {
+        let max_val = !uN[BITS]:0;
+        let is_up = raw > committed;
+        let diff = if is_up { raw - committed } else { committed - raw };
+        let is_rail = (raw == uN[BITS]:0) || (raw == max_val);
+
+        if !settled || (diff >= uN[BITS]:2) || is_rail {
+            (raw, false, false)
+        } else if diff == uN[BITS]:0 {
+            (committed, false, false)
+        } else if pend_valid && (pend_up == is_up) {
+            (raw, false, false)
+        } else {
+            (committed, true, is_up)
+        }
     }
 }
 
@@ -659,81 +675,81 @@ impl AdcRamp4bHystProcTest {
 #[test]
 fn hysteresis_update_4b_test() {
     // Cold start (`!settled`): accepts every boundary & adjacent code immediately.
-    assert_eq(hysteresis_update<u32:4>(u4:2, u4:1, false, false, false), (u4:1, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:10, u4:0, false, false, false), (u4:0, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:0, u4:1, false, false, false), (u4:1, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:15, u4:14, false, false, false), (u4:14, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:14, u4:15, false, false, false), (u4:15, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:2, u4:1, false, false, false), (u4:1, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:10, u4:0, false, false, false), (u4:0, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:0, u4:1, false, false, false), (u4:1, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:15, u4:14, false, false, false), (u4:14, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:14, u4:15, false, false, false), (u4:15, false, false));
 
     // Alternating 1-LSB dither at mid-scale (`7 <-> 8`): zero output transitions.
-    let (c, pv, pu) = hysteresis_update<u32:4>(u4:7, u4:8, true, false, false);
+    let (c, pv, pu) = AdcState4bHyst::hysteresis_update(u4:7, u4:8, true, false, false);
     assert_eq((c, pv, pu), (u4:7, true, true));
-    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:7, true, pv, pu);
+    let (c, pv, pu) = AdcState4bHyst::hysteresis_update(c, u4:7, true, pv, pu);
     assert_eq((c, pv, pu), (u4:7, false, false));
     // Direction reversal (`7 -> 8 -> 6 -> 8`): re-arms without committing.
-    let (c, pv, pu) = hysteresis_update<u32:4>(u4:7, u4:8, true, false, false);
-    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:6, true, pv, pu);
+    let (c, pv, pu) = AdcState4bHyst::hysteresis_update(u4:7, u4:8, true, false, false);
+    let (c, pv, pu) = AdcState4bHyst::hysteresis_update(c, u4:6, true, pv, pu);
     assert_eq((c, pv, pu), (u4:7, true, false));
-    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:8, true, pv, pu);
+    let (c, pv, pu) = AdcState4bHyst::hysteresis_update(c, u4:8, true, pv, pu);
     assert_eq((c, pv, pu), (u4:7, true, true));
     // Second consecutive sweep in the same direction (`8, 8`) commits `8`.
-    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:8, true, pv, pu);
+    let (c, pv, pu) = AdcState4bHyst::hysteresis_update(c, u4:8, true, pv, pu);
     assert_eq((c, pv, pu), (u4:8, false, false));
 
     // Rail boundary codes `0`, `1`, `14`, `15`:
     //   - `1 -> 0` and `14 -> 15` commit immediately on 1st sweep.
     //   - `0 -> 1` and `15 -> 14` hold on 1st sweep (suppressing rail dither) and commit on 2nd.
-    assert_eq(hysteresis_update<u32:4>(u4:1, u4:0, true, false, false), (u4:0, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:14, u4:15, true, false, false), (u4:15, false, false));
-    let (c0, pv0, pu0) = hysteresis_update<u32:4>(u4:0, u4:1, true, false, false);
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:1, u4:0, true, false, false), (u4:0, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:14, u4:15, true, false, false), (u4:15, false, false));
+    let (c0, pv0, pu0) = AdcState4bHyst::hysteresis_update(u4:0, u4:1, true, false, false);
     assert_eq((c0, pv0, pu0), (u4:0, true, true));
-    assert_eq(hysteresis_update<u32:4>(c0, u4:0, true, pv0, pu0), (u4:0, false, false));
-    assert_eq(hysteresis_update<u32:4>(c0, u4:1, true, pv0, pu0), (u4:1, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(c0, u4:0, true, pv0, pu0), (u4:0, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(c0, u4:1, true, pv0, pu0), (u4:1, false, false));
 
-    let (c15, pv15, pu15) = hysteresis_update<u32:4>(u4:15, u4:14, true, false, false);
+    let (c15, pv15, pu15) = AdcState4bHyst::hysteresis_update(u4:15, u4:14, true, false, false);
     assert_eq((c15, pv15, pu15), (u4:15, true, false));
-    assert_eq(hysteresis_update<u32:4>(c15, u4:15, true, pv15, pu15), (u4:15, false, false));
-    assert_eq(hysteresis_update<u32:4>(c15, u4:14, true, pv15, pu15), (u4:14, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(c15, u4:15, true, pv15, pu15), (u4:15, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(c15, u4:14, true, pv15, pu15), (u4:14, false, false));
 
     // Large steps (`>= 2 LSB`) commit immediately with zero extra latency.
-    assert_eq(hysteresis_update<u32:4>(u4:0, u4:2, true, false, false), (u4:2, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:15, u4:13, true, false, false), (u4:13, false, false));
-    assert_eq(hysteresis_update<u32:4>(u4:7, u4:9, true, true, false), (u4:9, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:0, u4:2, true, false, false), (u4:2, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:15, u4:13, true, false, false), (u4:13, false, false));
+    assert_eq(AdcState4bHyst::hysteresis_update(u4:7, u4:9, true, true, false), (u4:9, false, false));
 }
 
 #[test]
 fn hysteresis_update_8b_test() {
     // Cold start (`!settled`): commits `0 -> 1` and `255 -> 254` immediately.
-    assert_eq(hysteresis_update<u32:8>(u8:0, u8:1, false, false, false), (u8:1, false, false));
-    assert_eq(hysteresis_update<u32:8>(u8:255, u8:254, false, false, false), (u8:254, false, false));
+    assert_eq(AdcState8b::hysteresis_update(u8:0, u8:1, false, false, false), (u8:1, false, false));
+    assert_eq(AdcState8b::hysteresis_update(u8:255, u8:254, false, false, false), (u8:254, false, false));
 
     // Mid-scale `127 <-> 128` dither suppression + 2-sweep tracking (`127 -> 128`, `128 -> 127`, `128 -> 129`).
-    let (c, pv, pu) = hysteresis_update<u32:8>(u8:127, u8:128, true, false, false);
+    let (c, pv, pu) = AdcState8b::hysteresis_update(u8:127, u8:128, true, false, false);
     assert_eq((c, pv, pu), (u8:127, true, true));
-    assert_eq(hysteresis_update<u32:8>(c, u8:127, true, pv, pu), (u8:127, false, false));
-    assert_eq(hysteresis_update<u32:8>(c, u8:128, true, pv, pu), (u8:128, false, false));
+    assert_eq(AdcState8b::hysteresis_update(c, u8:127, true, pv, pu), (u8:127, false, false));
+    assert_eq(AdcState8b::hysteresis_update(c, u8:128, true, pv, pu), (u8:128, false, false));
 
-    let (c, pv, pu) = hysteresis_update<u32:8>(u8:128, u8:127, true, false, false);
+    let (c, pv, pu) = AdcState8b::hysteresis_update(u8:128, u8:127, true, false, false);
     assert_eq((c, pv, pu), (u8:128, true, false));
-    assert_eq(hysteresis_update<u32:8>(c, u8:127, true, pv, pu), (u8:127, false, false));
+    assert_eq(AdcState8b::hysteresis_update(c, u8:127, true, pv, pu), (u8:127, false, false));
 
-    let (c, pv, pu) = hysteresis_update<u32:8>(u8:128, u8:129, true, false, false);
+    let (c, pv, pu) = AdcState8b::hysteresis_update(u8:128, u8:129, true, false, false);
     assert_eq((c, pv, pu), (u8:128, true, true));
-    assert_eq(hysteresis_update<u32:8>(c, u8:129, true, pv, pu), (u8:129, false, false));
+    assert_eq(AdcState8b::hysteresis_update(c, u8:129, true, pv, pu), (u8:129, false, false));
 
     // Rail boundary codes `0`, `1`, `254`, `255`:
-    assert_eq(hysteresis_update<u32:8>(u8:1, u8:0, true, false, false), (u8:0, false, false));
-    assert_eq(hysteresis_update<u32:8>(u8:254, u8:255, true, false, false), (u8:255, false, false));
-    let (c0, pv0, pu0) = hysteresis_update<u32:8>(u8:0, u8:1, true, false, false);
+    assert_eq(AdcState8b::hysteresis_update(u8:1, u8:0, true, false, false), (u8:0, false, false));
+    assert_eq(AdcState8b::hysteresis_update(u8:254, u8:255, true, false, false), (u8:255, false, false));
+    let (c0, pv0, pu0) = AdcState8b::hysteresis_update(u8:0, u8:1, true, false, false);
     assert_eq((c0, pv0, pu0), (u8:0, true, true));
-    assert_eq(hysteresis_update<u32:8>(c0, u8:1, true, pv0, pu0), (u8:1, false, false));
-    let (c255, pv255, pu255) = hysteresis_update<u32:8>(u8:255, u8:254, true, false, false);
+    assert_eq(AdcState8b::hysteresis_update(c0, u8:1, true, pv0, pu0), (u8:1, false, false));
+    let (c255, pv255, pu255) = AdcState8b::hysteresis_update(u8:255, u8:254, true, false, false);
     assert_eq((c255, pv255, pu255), (u8:255, true, false));
-    assert_eq(hysteresis_update<u32:8>(c255, u8:254, true, pv255, pu255), (u8:254, false, false));
+    assert_eq(AdcState8b::hysteresis_update(c255, u8:254, true, pv255, pu255), (u8:254, false, false));
 
     // Large steps (`>= 2 LSB`) commit immediately.
-    assert_eq(hysteresis_update<u32:8>(u8:0, u8:2, true, false, false), (u8:2, false, false));
-    assert_eq(hysteresis_update<u32:8>(u8:255, u8:253, true, false, false), (u8:253, false, false));
+    assert_eq(AdcState8b::hysteresis_update(u8:0, u8:2, true, false, false), (u8:2, false, false));
+    assert_eq(AdcState8b::hysteresis_update(u8:255, u8:253, true, false, false), (u8:253, false, false));
 }
 
 // Helper for multi-sweep tests: drives ticks `1..2^BITS` of an already-started sweep `cur` and

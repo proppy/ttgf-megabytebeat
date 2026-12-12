@@ -51,6 +51,7 @@ REQUIRED_MACRO_FILES = (
     "dac/r2r_ladder_8bit.lef",
     "dac/r2r_ladder_8bit.lib",
     "dac/r2r_ladder_8bit.spice",
+    "dac/r2r_ladder_8bit.lvs.spice",
     "dac/r2r_ladder_8bit.pex.spice",
 )
 
@@ -87,6 +88,17 @@ ZERO_METRIC_GATES = (
     "magic__drc_error__count",
     "klayout__drc_error__count",
     "design__lvs_error__count",
+    "design__lvs_device_difference__count",
+    "design__lvs_net_difference__count",
+    "design__lvs_property_fail__count",
+    "design__lvs_unmatched_device__count",
+    "design__lvs_unmatched_net__count",
+    "design__lvs_unmatched_pin__count",
+    "design__disconnected_pin__count",
+    "design__critical_disconnected_pin__count",
+    "design__power_grid_violation__count",
+    "timing__setup_vio__count",
+    "timing__hold_vio__count",
 )
 
 ANTENNA_METRIC_KEYS = (
@@ -94,12 +106,38 @@ ANTENNA_METRIC_KEYS = (
     "route__antenna_violation_count",
 )
 
+EXPECTED_VH_PORTS = (
+    "clk",
+    "rst_n",
+    "ena",
+    "step_in",
+    "step_mode",
+    "t_reset",
+    "grain_up",
+    "grain_down",
+    "side",
+    "adc_mode",
+    "ua",
+    "vdd_bb_hi_s",
+    "vss_lo_s",
+)
+
+GDSII_HEADER_MAGIC = b"\x00\x06\x00\x02"
+
 # Calibrated static IR-drop signoff threshold: 5% of slow-corner VDD_BB (4.50 V -> 225 mV) per rail
 MAX_STATIC_IR_DROP_V = 0.225
 IR_DROP_NETS = ("VDD_BB", "VSS")
 
 
-def _get_antenna_violations(metrics: dict) -> int | None:
+def _is_strict_zero(val: object) -> bool:
+    return chip.is_finite_number(val) and float(val) == 0.0  # type: ignore[arg-type]
+
+
+def _is_finite_nonneg(val: object) -> bool:
+    return chip.is_finite_number(val) and float(val) >= 0.0  # type: ignore[arg-type]
+
+
+def _get_antenna_violations(metrics: dict) -> object:
     for key in ANTENNA_METRIC_KEYS:
         if key in metrics and metrics[key] is not None:
             return metrics[key]
@@ -114,6 +152,153 @@ def validate_ir_drop_metrics(
 ) -> list[str]:
     """Validate calibrated static IR-drop metrics for ISHI-KAI `VDD_BB`/`VSS`."""
     return chip.validate_ir_drop_metrics(metrics, nets=nets, max_drop_v=max_drop_v)
+
+
+def normalize_liberty_semicolons(lib_text: str) -> str:
+    """Fix OpenSTA `write_timing_model` missing trailing `;` on `area : <num>` lines."""
+    return re.sub(
+        r"^(\s*area\s*:\s*[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$",
+        r"\1;",
+        lib_text,
+        flags=re.MULTILINE,
+    )
+
+
+def _extract_liberty_pin_block(lib_text: str, pin_name: str) -> str | None:
+    """Return the body of `pin("<pin_name>") { ... }` or `pin(<pin_name>) { ... }`, if present."""
+    m = re.search(rf'\bpin\s*\(\s*"?{re.escape(pin_name)}"?\s*\)\s*\{{', lib_text)
+    if not m:
+        return None
+    depth = 1
+    pos = m.end()
+    n = len(lib_text)
+    while pos < n and depth > 0:
+        ch = lib_text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        pos += 1
+    return lib_text[m.end() : pos - 1] if depth == 0 else None
+
+
+def validate_liberty_file(lib_path: Path) -> list[str]:
+    """Validate Liberty syntax, `;`-terminated `area`, balanced braces, and clk/ena/rst_n arcs."""
+    errors: list[str] = []
+    if not lib_path.is_file() or lib_path.stat().st_size == 0:
+        return [f"{lib_path.name}: missing or 0-byte Liberty file"]
+    text = lib_path.read_text(encoding="utf-8", errors="replace")
+    if not re.search(r"\blibrary\s*\(", text):
+        errors.append(f"{lib_path.name}: missing library(...) header")
+    opens, closes = text.count("{"), text.count("}")
+    if opens == 0 or opens != closes:
+        errors.append(f"{lib_path.name}: unbalanced braces ({{={opens}, }}={closes})")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if re.match(r"^area\s*:", stripped) and not stripped.endswith(";"):
+            errors.append(f"{lib_path.name}:{lineno}: missing trailing ';' on {stripped!r}")
+    for pin_name in ("clk", "ena", "rst_n"):
+        blk = _extract_liberty_pin_block(text, pin_name)
+        if blk is None:
+            errors.append(f"{lib_path.name}: missing pin({pin_name}) block")
+        elif "timing()" not in blk:
+            errors.append(f"{lib_path.name}: pin({pin_name}) missing timing() arc")
+    return errors
+
+
+def parse_spice_subckts(spice_text: str) -> dict[str, list[str]]:
+    """Parse `.subckt <name> <ports...>` headers (joining `+` continuations) into name -> ports."""
+    logical_lines: list[str] = []
+    for raw in spice_text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("*"):
+            continue
+        if s.startswith("+") and logical_lines:
+            logical_lines[-1] = logical_lines[-1] + " " + s[1:].strip()
+        else:
+            logical_lines.append(s)
+    subckts: dict[str, list[str]] = {}
+    for line in logical_lines:
+        m = re.match(r"^\.subckt\s+(\S+)\s*(.*)$", line, flags=re.IGNORECASE)
+        if m:
+            name = m.group(1)
+            ports = [tok for tok in m.group(2).split() if "=" not in tok]
+            subckts[name] = ports
+    return subckts
+
+
+def validate_spice_macro_port_parity(bundle_dir: Path) -> list[str]:
+    """Assert exact `.subckt` port-name & port-order parity between final/spice and macros/*."""
+    final_spice = bundle_dir / "final" / "spice" / "megabytebeat_macro.spice"
+    if not final_spice.is_file() or final_spice.stat().st_size == 0:
+        return ["final/spice/megabytebeat_macro.spice: missing or empty"]
+    top_subckts = parse_spice_subckts(final_spice.read_text(encoding="utf-8", errors="replace"))
+    errors: list[str] = []
+    macro_specs = (
+        ("sc_adc_ramp_1ch_4b", (bundle_dir / "macros/adc/sc_adc_ramp_1ch_4b.spice",)),
+        ("sc_adc_ramp_1ch_8b", (bundle_dir / "macros/adc/sc_adc_ramp_1ch_8b.spice",)),
+        (
+            "r2r_ladder_8bit",
+            (
+                bundle_dir / "macros/dac/r2r_ladder_8bit.lvs.spice",
+                bundle_dir / "macros/dac/r2r_ladder_8bit.spice",
+            ),
+        ),
+    )
+    for cell_name, candidates in macro_specs:
+        macro_path = next((p for p in candidates if p.is_file()), None)
+        if macro_path is None:
+            errors.append(f"missing staged SPICE for {cell_name}")
+            continue
+        macro_subckts = parse_spice_subckts(
+            macro_path.read_text(encoding="utf-8", errors="replace")
+        )
+        if cell_name not in macro_subckts:
+            errors.append(f"{macro_path.name}: missing .subckt {cell_name}")
+            continue
+        if cell_name not in top_subckts:
+            errors.append(f"final/spice/megabytebeat_macro.spice: missing .subckt {cell_name}")
+            continue
+        got = top_subckts[cell_name]
+        exp = macro_subckts[cell_name]
+        if got != exp:
+            errors.append(
+                f"{cell_name} SPICE port parity mismatch: "
+                f"final/spice={got} vs {macro_path.name}={exp}"
+            )
+    return errors
+
+
+def _parse_vh_module_ports(vh_text: str, module_name: str = "megabytebeat_macro") -> set[str]:
+    """Extract declared port identifiers from `module <module_name> (...)` after stripping comments."""
+    clean = chip.strip_verilog_comments(vh_text)
+    m = re.search(rf"\bmodule\s+{re.escape(module_name)}\s*\(([^;]*?)\)\s*;", clean, re.DOTALL)
+    if not m:
+        return set()
+    body = re.sub(r"\[[^\]]*\]", " ", m.group(1))
+    keywords = {
+        "input",
+        "output",
+        "inout",
+        "wire",
+        "reg",
+        "logic",
+        "signed",
+        "unsigned",
+        "ifdef",
+        "ifndef",
+        "endif",
+        "else",
+        "USE_POWER_PINS",
+    }
+    ports: set[str] = set()
+    for line in body.splitlines():
+        if line.lstrip().startswith("`"):
+            continue
+        for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", line):
+            if tok not in keywords:
+                ports.add(tok)
+    return ports
 
 
 def rewrite_config_for_ishikai(config_text: str) -> str:
@@ -204,6 +389,15 @@ def stage_bundle(
         else:
             shutil.copy2(src_entry, dst_entry)
 
+    # Normalize OpenSTA `write_timing_model` missing trailing ';' on `area : <num>` across all 9 corners.
+    for corner in REQUIRED_LIB_CORNERS:
+        lib_path = bundle_final / "lib" / corner / f"megabytebeat_macro__{corner}.lib"
+        if lib_path.is_file():
+            orig = lib_path.read_text(encoding="utf-8")
+            patched = normalize_liberty_semicolons(orig)
+            if patched != orig:
+                lib_path.write_text(patched, encoding="utf-8")
+
     return validate_bundle(out_dir)
 
 
@@ -221,6 +415,9 @@ def validate_bundle(bundle_dir: Path) -> dict:
         final_dir / "spice" / "megabytebeat_macro.spice",
         final_dir / "vh" / "megabytebeat_macro.vh",
         final_dir / "metrics.json",
+        bundle_dir / "src" / "megabytebeat_macro.sv",
+        *(bundle_dir / "src" / dst_name for _, dst_name in REQUIRED_SRC_FILES),
+        *(bundle_dir / "macros" / rel for rel in REQUIRED_MACRO_FILES),
     ]
     for corner in REQUIRED_LIB_CORNERS:
         required_files.append(final_dir / "lib" / corner / f"megabytebeat_macro__{corner}.lib")
@@ -228,6 +425,36 @@ def validate_bundle(bundle_dir: Path) -> dict:
     missing = [str(p.relative_to(bundle_dir)) for p in required_files if not p.is_file()]
     if missing:
         raise RuntimeError(f"Bundle is missing required views: {', '.join(missing)}")
+
+    empty = [str(p.relative_to(bundle_dir)) for p in required_files if p.stat().st_size == 0]
+    if empty:
+        raise RuntimeError(f"Bundle has empty (0-byte) required views: {', '.join(empty)}")
+
+    # Structural header checks on binary/physical views.
+    gds_path = final_dir / "gds" / "megabytebeat_macro.gds"
+    with gds_path.open("rb") as fh:
+        gds_magic = fh.read(4)
+    if gds_magic != GDSII_HEADER_MAGIC:
+        raise RuntimeError(
+            f"Staged megabytebeat_macro.gds has invalid GDSII header magic: {gds_magic!r}"
+        )
+
+    lef_text = (final_dir / "lef" / "megabytebeat_macro.lef").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    if not re.search(r"^\s*MACRO\s+megabytebeat_macro\b", lef_text, flags=re.MULTILINE):
+        raise RuntimeError("Staged megabytebeat_macro.lef is missing 'MACRO megabytebeat_macro'")
+
+    lib_errors: list[str] = []
+    for corner in REQUIRED_LIB_CORNERS:
+        lib_path = final_dir / "lib" / corner / f"megabytebeat_macro__{corner}.lib"
+        lib_errors.extend(validate_liberty_file(lib_path))
+    if lib_errors:
+        raise RuntimeError("Staged Liberty validation failed: " + "; ".join(lib_errors))
+
+    spice_errors = validate_spice_macro_port_parity(bundle_dir)
+    if spice_errors:
+        raise RuntimeError("Staged SPICE port parity failed: " + "; ".join(spice_errors))
 
     # Verify staged config.yaml is self-contained (every dir:: ref exists inside bundle_dir
     # and programmatic macro + FIRM stdcell placements + VSRC_LOC_FILES are baked in).
@@ -249,31 +476,14 @@ def validate_bundle(bundle_dir: Path) -> dict:
     broken_refs = [
         rel
         for rel in re.findall(r"dir::([^\s,'\"\]]+)", cfg_text)
-        if not (bundle_dir / rel).is_file()
+        if not (bundle_dir / rel).is_file() or (bundle_dir / rel).stat().st_size == 0
     ]
     if broken_refs:
         raise RuntimeError(f"Staged config.yaml has broken dir:: refs: {', '.join(broken_refs)}")
 
     vh_text = (final_dir / "vh" / "megabytebeat_macro.vh").read_text(encoding="utf-8")
-    missing_ports = [
-        port
-        for port in (
-            "clk",
-            "rst_n",
-            "ena",
-            "step_in",
-            "step_mode",
-            "t_reset",
-            "grain_up",
-            "grain_down",
-            "side",
-            "adc_mode",
-            "ua",
-            "vdd_bb_hi_s",
-            "vss_lo_s",
-        )
-        if not re.search(rf"\b{port}\b", vh_text)
-    ]
+    declared_ports = _parse_vh_module_ports(vh_text, "megabytebeat_macro")
+    missing_ports = [port for port in EXPECTED_VH_PORTS if port not in declared_ports]
     if missing_ports:
         raise RuntimeError(
             f"Staged megabytebeat_macro.vh missing expected ports: {', '.join(missing_ports)}"
@@ -283,26 +493,46 @@ def validate_bundle(bundle_dir: Path) -> dict:
     failures = []
     for key in ZERO_METRIC_GATES:
         val = metrics.get(key)
-        if val != 0:
+        if not _is_strict_zero(val):
             failures.append(f"{key}={val} (expected 0)")
 
+    for key, val in metrics.items():
+        if key.startswith("design__power_grid_violation__count__net:"):
+            if not _is_strict_zero(val):
+                failures.append(f"{key}={val} (expected 0)")
+
     antenna_val = _get_antenna_violations(metrics)
-    if antenna_val != 0:
+    if not _is_strict_zero(antenna_val):
         failures.append(f"antenna_violations={antenna_val} (expected 0)")
 
     for key in ("timing__setup__wns", "timing__hold__wns"):
         val = metrics.get(key)
-        if val is None or val < 0:
-            failures.append(f"{key}={val} (expected >= 0)")
+        if not _is_finite_nonneg(val):
+            failures.append(f"{key}={val} (expected finite >= 0)")
 
     for prefix in ("design__max_slew_violation__count", "design__max_cap_violation__count"):
-        vals = [
-            val
-            for key, val in metrics.items()
-            if (key == prefix or key.startswith(f"{prefix}__corner:")) and val is not None
-        ]
-        if not vals or max(vals) != 0:
-            failures.append(f"{prefix}={max(vals) if vals else None} (expected 0)")
+        agg = metrics.get(prefix)
+        if not _is_strict_zero(agg):
+            failures.append(f"{prefix}={agg} (expected 0)")
+
+    # Require every one of the 9 expected PVT STA corners to be present and violation-free.
+    for corner in REQUIRED_LIB_CORNERS:
+        for wns_key in (
+            f"timing__setup__wns__corner:{corner}",
+            f"timing__hold__wns__corner:{corner}",
+        ):
+            val = metrics.get(wns_key)
+            if not _is_finite_nonneg(val):
+                failures.append(f"{wns_key}={val} (expected finite >= 0)")
+        for zero_key in (
+            f"timing__setup_vio__count__corner:{corner}",
+            f"timing__hold_vio__count__corner:{corner}",
+            f"design__max_slew_violation__count__corner:{corner}",
+            f"design__max_cap_violation__count__corner:{corner}",
+        ):
+            val = metrics.get(zero_key)
+            if not _is_strict_zero(val):
+                failures.append(f"{zero_key}={val} (expected 0)")
 
     failures.extend(validate_ir_drop_metrics(metrics))
 
@@ -311,7 +541,7 @@ def validate_bundle(bundle_dir: Path) -> dict:
         final_dir / "pnl" / "megabytebeat_macro.pnl.v"
     )
     metrics["ishikai__onchip_decap_pf"] = round(decap_pf, 2)
-    if decap_pf < min_decap_pf:
+    if not chip.is_finite_number(decap_pf) or decap_pf < min_decap_pf:
         failures.append(
             f"onchip_decap_pf={decap_pf:.2f} pF (expected >= {min_decap_pf:.1f} pF from fillcap_*)"
         )

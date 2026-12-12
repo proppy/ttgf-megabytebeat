@@ -26,7 +26,8 @@ struct TtCtrl {
     dac_sel: megabytebeat::TrackSel[2],
 }
 
-// Stateless 0-FF TT front-end: applies Mode 5 preset override (`0x0a2a`) while preserving live
+// TT front-end (no user state; synthesizes 1 XLS diamond-channel `already_done_reg` FF
+// synchronously reset to 0): applies Mode 5 preset override (`0x0a2a`) while preserving live
 // ADC updates in `AdcRamp4b` so switching back to Modes 0..4 immediately restores live knobs.
 proc TtParamStage {
     adc_tick_r: chan<adc_ramp::Adc4bTick> in,

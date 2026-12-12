@@ -1115,6 +1115,11 @@ def plan_ishikai_vsrc_locations(
     gnd_net = str((base_cfg.get("GND_NETS") or ["VSS"])[0])
     vdd_v = corner_voltage(base_cfg, default=4.5)
 
+    hpitch = float(base_cfg.get("PDN_HPITCH", 60.0))
+    # Horizontal Metal5 PDN stripes start at 48.01 um (VDD_BB) and 54.01 um (VSS) on 60 um pitch.
+    m5_y0_vdd = 48.01
+    m5_y0_gnd = 54.01
+
     def _ring_perimeter_points(
         ring_idx: int, voltage: float
     ) -> list[tuple[float, float, float, float]]:
@@ -1131,9 +1136,11 @@ def plan_ishikai_vsrc_locations(
             x = round(x_w + frac * (x_e - x_w), 2)
             pts.append((x, y_s, hwidth, voltage))
             pts.append((x, y_n, hwidth, voltage))
-        # West & East perimeter Metal5 stripe-to-ring endpoints (25%, 50%, 75% macro height)
-        for frac in (0.25, 0.5, 0.75):
-            y = round(y_s + frac * (y_n - y_s), 2)
+        # West & East perimeter Metal5 stripe-to-ring endpoints snapped to exact Metal5 stripe
+        # centers (k in {3, 7, 11} -> ~25%, ~50%, ~75% macro height; 0 um snap offset in PSM).
+        m5_y0 = m5_y0_vdd if ring_idx == 0 else m5_y0_gnd
+        for k in (3, 7, 11):
+            y = round(m5_y0 + k * hpitch, 2)
             pts.append((x_w, y, vwidth, voltage))
             pts.append((x_e, y, vwidth, voltage))
         return pts
@@ -1218,13 +1225,26 @@ FILLCAP_UNIT_WEIGHTS: dict[str, int] = {
 }
 
 
+def strip_verilog_comments(text: str) -> str:
+    """Strip Verilog `/* ... */` block and `// ...` line comments while preserving newlines."""
+    return re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", text)
+
+
+def is_finite_number(val: Any) -> bool:
+    """Return True iff `val` is an int/float (excluding `bool`) and strictly finite (not NaN/Inf)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
 def parse_netlist_fillcap_decap_pf(
     netlist_path: Path,
     *,
     cap_per_unit_ff: float = FILLCAP_4_CAP_FF,
 ) -> tuple[dict[str, int], float]:
     """Count GF180MCU `fillcap_{4,8,16,32,64}` cells in a `.pnl.v`/`.def` and return `(counts, c_pf)`."""
-    text = netlist_path.read_text(encoding="utf-8", errors="replace")
+    raw_text = netlist_path.read_text(encoding="utf-8", errors="replace")
+    text = strip_verilog_comments(raw_text)
     counts: dict[str, int] = {name: 0 for name in FILLCAP_UNIT_WEIGHTS}
     for m in re.finditer(r"\bgf180mcu_fd_sc_mcu7t5v0__(fillcap_(?:4|8|16|32|64))\b", text):
         counts[m.group(1)] += 1
@@ -1239,7 +1259,7 @@ def calibrated_pdn_profile(target: str) -> dict[str, float]:
             "vdd_v": 5.0,
             "r_per_rail_ohm": 0.25,  # 0.15 Ohm bondwire/padring + 0.10 Ohm M5/M4 macro mesh
             "l_per_rail_nh": 2.0,  # QFN/wirebond package inductance per supply rail
-            "default_decap_pf": 225.0,  # ~43,388 fillcap_4-equiv units in 960x960 um macro
+            "default_decap_pf": 195.0,  # ~37,686 fillcap_4-equiv units in 960x960 um macro
             "min_decap_pf": 150.0,
             "n_clkbuf20_gclk": 64.0,  # 8x 8-bit DACs updating simultaneously on gclk (32 kHz)
             "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on gclk (32 kHz)
@@ -1251,7 +1271,7 @@ def calibrated_pdn_profile(target: str) -> dict[str, float]:
             "vdd_v": 3.3,
             "r_per_rail_ohm": 0.50,  # single-layer M4 vertical stripes + tile rail + bondwire
             "l_per_rail_nh": 2.0,
-            "default_decap_pf": 28.0,  # ~5,325 fillcap_4-equiv units in 2x2 TTGF26c tile
+            "default_decap_pf": 23.0,  # ~4,458 fillcap_4-equiv units in 2x2 TTGF26c tile
             "min_decap_pf": 20.0,
             "n_clkbuf20_gclk": 16.0,  # 2x 8-bit DACs updating simultaneously on clk (32 kHz)
             "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on clk (32 kHz)
@@ -1264,24 +1284,28 @@ def get_net_ir_drop_worst(metrics: dict[str, Any], net: str) -> float | None:
     """Return worst-case static IR drop (V) for `net` across OpenROAD PSM metric keys."""
     direct = metrics.get(f"design_powergrid__drop__worst__net:{net}")
     if direct is not None:
-        return float(direct)
+        return float(direct) if is_finite_number(direct) else float("nan")
     prefix = f"design_powergrid__drop__worst__net:{net}__corner:"
-    vals = [float(v) for k, v in metrics.items() if k.startswith(prefix) and v is not None]
-    if vals:
-        return max(vals)
-    return None
+    raw_vals = [v for k, v in metrics.items() if k.startswith(prefix) and v is not None]
+    if not raw_vals:
+        return None
+    if any(not is_finite_number(v) for v in raw_vals):
+        return float("nan")
+    return max(float(v) for v in raw_vals)
 
 
 def get_net_ir_drop_avg(metrics: dict[str, Any], net: str) -> float | None:
     """Return average static IR drop (V) for `net` across OpenROAD PSM metric keys."""
     direct = metrics.get(f"design_powergrid__drop__average__net:{net}")
     if direct is not None:
-        return float(direct)
+        return float(direct) if is_finite_number(direct) else float("nan")
     prefix = f"design_powergrid__drop__average__net:{net}__corner:"
-    vals = [float(v) for k, v in metrics.items() if k.startswith(prefix) and v is not None]
-    if vals:
-        return max(vals)
-    return None
+    raw_vals = [v for k, v in metrics.items() if k.startswith(prefix) and v is not None]
+    if not raw_vals:
+        return None
+    if any(not is_finite_number(v) for v in raw_vals):
+        return float("nan")
+    return max(float(v) for v in raw_vals)
 
 
 def validate_ir_drop_metrics(
@@ -1290,14 +1314,14 @@ def validate_ir_drop_metrics(
     nets: tuple[str, ...],
     max_drop_v: float,
 ) -> list[str]:
-    """Return signoff failure messages if calibrated static IR-drop metrics are missing or exceed limit."""
+    """Return signoff failure messages if calibrated static IR-drop metrics are missing, non-finite, or exceed limit."""
     failures: list[str] = []
     worst_ir = metrics.get("ir__drop__worst")
-    if worst_ir is None or float(worst_ir) <= 0.0 or float(worst_ir) > max_drop_v:
+    if not is_finite_number(worst_ir) or not (0.0 < float(worst_ir) <= max_drop_v):
         failures.append(f"ir__drop__worst={worst_ir} (expected 0 < drop <= {max_drop_v:.3f} V)")
     for net in nets:
         drop_v = get_net_ir_drop_worst(metrics, net)
-        if drop_v is None or drop_v <= 0.0 or drop_v > max_drop_v:
+        if not is_finite_number(drop_v) or not (0.0 < float(drop_v) <= max_drop_v):
             failures.append(
                 f"design_powergrid__drop__worst__net:{net}={drop_v} "
                 f"(expected 0 < drop <= {max_drop_v:.3f} V)"

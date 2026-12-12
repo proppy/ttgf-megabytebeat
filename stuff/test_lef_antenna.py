@@ -279,6 +279,48 @@ def test_adc8_lef_antenna_properties() -> None:
         assert len(pg.rects) == n_stripes
 
 
+def test_lef_pin_order_and_liberty_timing_arcs() -> None:
+    """Verify M-02 LEF PIN order matches SPICE and M-04 Liberty arcs/caps/max_transition."""
+    # 1. 4-bit ADC: LEF PIN order matches CANONICAL_PINS 1:1; Liberty has timing arcs & ff caps.
+    _, cell4, pins4 = adc.build_adc(bits=4, name="sc_adc_ramp_1ch_4b_pin_order")
+    lef4 = analog.export_lef(cell4)
+    assert list(_parse_lef_pins(lef4).keys()) == pins4
+    lib4 = analog.export_lib(cell4)
+    assert "max_capacitance : 0.226;" in lib4
+    assert "max_transition : 2.6;" in lib4
+    for b in range(4):
+        assert f'related_pin : "step[{b}]";' in lib4
+    assert 'values("15.000");' in lib4
+    assert 'values("1.500");' in lib4
+
+    # 2. 8-bit ADC: LEF PIN order matches CANONICAL_PINS_8B 1:1; Liberty has timing arcs & 0.005 pF adc_in.
+    _, cell8, pins8 = adc.build_adc(bits=8, name="sc_adc_ramp_1ch_8b_pin_order")
+    lef8 = analog.export_lef(cell8)
+    assert list(_parse_lef_pins(lef8).keys()) == pins8
+    lib8 = analog.export_lib(cell8)
+    assert "max_capacitance : 0.469;" in lib8
+    assert "max_transition : 2.6;" in lib8
+    assert "capacitance : 0.005;" in lib8
+    for b in range(8):
+        assert f'related_pin : "step[{b}]";' in lib8
+    assert 'values("4.000");' in lib8
+    assert 'values("0.500");' in lib8
+
+    # 3. 8-bit DAC: LEF PIN order matches 10-port lvs.spice (`term`, `in[7]..in[0]`, `out`); in cap=0.004.
+    s_dac, cell_dac, pins_dac = dac.build_r2r(name="r2r_ladder_8bit_pin_order")
+    lef_dac = analog.export_lef(cell_dac)
+    expected_dac_lef_order = [p for p in pins_dac if p != "VSS"]
+    assert list(_parse_lef_pins(lef_dac).keys()) == expected_dac_lef_order
+    lib_dac = analog.export_lib(cell_dac)
+    assert "capacitance : 0.004;" in lib_dac
+    lvs_spice = analog.export_substrate_global_lvs_spice(
+        analog.export_spice(s_dac.netlist(), cell_dac.name, pins=pins_dac),
+        cell_dac.name,
+    )
+    assert ".GLOBAL VSS" in lvs_spice
+    assert f".SUBCKT r2r_ladder_8bit_pin_order {' '.join(expected_dac_lef_order)}" in lvs_spice
+
+
 def _write_mock_mixed_spef(
     path: Path,
     *,
