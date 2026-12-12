@@ -213,14 +213,18 @@ def test_grain_ctrl_south_pins_sdc_and_sync_contract() -> None:
     sdc = (ISHIKAI_DIR / "megabytebeat_macro.sdc").read_text(encoding="utf-8")
     pins = (ISHIKAI_DIR / "pin_order.cfg").read_text(encoding="utf-8")
 
-    # Both ports declared in megabytebeat_macro.sv and synchronized with PULSE_STRETCH(1) on gclk.
-    for sig, inst in (("grain_up", "u_sync_grain_up"), ("grain_down", "u_sync_grain_down")):
+    # Edge-detected inputs synchronized with PULSE_STRETCH(1), SUPPRESS_RESET_EDGE(1) on gclk (M-14/CDC-3).
+    for sig, inst in (
+        ("step_in", "u_sync_step"),
+        ("grain_up", "u_sync_grain_up"),
+        ("grain_down", "u_sync_grain_down"),
+    ):
         assert re.search(rf"input\s+wire\s+{sig}\b", sv), f"Missing {sig} port in macro SV"
         assert re.search(
-            rf"input_sync\s*#\(\.PULSE_STRETCH\(1\)\)\s+{inst}\s*\([\s\S]*?\.clk\s*\(gclk\)"
-            rf"[\s\S]*?\.async_in\s*\({sig}\)",
+            rf"input_sync\s*#\(\.PULSE_STRETCH\(1\)\s*,\s*\.SUPPRESS_RESET_EDGE\(1\)\)\s+{inst}"
+            rf"\s*\([\s\S]*?\.clk\s*\(gclk\)[\s\S]*?\.async_in\s*\({sig}\)",
             sv,
-        ), f"Missing PULSE_STRETCH(1) gclk input_sync {inst} for {sig}"
+        ), f"Missing PULSE_STRETCH(1), SUPPRESS_RESET_EDGE(1) gclk input_sync {inst} for {sig}"
 
     # Both constrained in SDC `dig_inputs`.
     m_dig = re.search(r"set\s+dig_inputs\s+\[get_ports\s+\{([^}]+)\}\]", sdc)

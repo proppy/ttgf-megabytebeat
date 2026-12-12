@@ -117,16 +117,98 @@ async def cocotb_level_only_mode(dut):
     assert await _step(dut, async_in=0, tick_en=0) == (0, 0, 0)
 
 
+async def _reset_with_async_in(dut, *, async_in: int) -> None:
+    """Reset DUT while holding `async_in` at a fixed level, then deassert `rst` before the 1st tick."""
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    dut.rst.value = 1
+    dut.tick_en.value = 0
+    dut.async_in.value = async_in
+    await ClockCycles(dut.clk, 3)
+    await Timer(1, unit="ns")
+    assert (int(dut.sync_level.value), int(dut.sync_edge.value), int(dut.sync_stretched.value)) == (
+        0,
+        0,
+        0,
+    )
+    dut.rst.value = 0
+
+
+@cocotb.test()
+async def cocotb_legacy_reset_high_emits_edge(dut):
+    """Verify `SUPPRESS_RESET_EDGE=0` preserves legacy behavior (held-HIGH across reset emits 1 edge)."""
+    await _reset_with_async_in(dut, async_in=1)
+
+    # Tick 1: ff0=1, ff1=0.
+    assert await _step(dut, async_in=1, tick_en=0) == (0, 0, 0)
+    # Tick 2: ff1=1, prev=0 -> legacy mode emits 1 rising edge.
+    assert await _step(dut, async_in=1, tick_en=0) == (1, 1, 1)
+    # Tick 3: tick_en clears pend, held HIGH stays quiet thereafter.
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)
+
+
+@cocotb.test()
+async def cocotb_suppress_reset_edge_held_high(dut):
+    """Verify `SUPPRESS_RESET_EDGE=1` emits 0 spurious edges when held HIGH across reset, then tracks 1->0->1."""
+    await _reset_with_async_in(dut, async_in=1)
+
+    # Hold async_in=1 across reset release with both tick_en=0 and tick_en=1: zero spurious edges.
+    assert await _step(dut, async_in=1, tick_en=0) == (0, 0, 0)  # tick 1: ff0=1, arm=1
+    assert await _step(dut, async_in=1, tick_en=0) == (1, 0, 1)  # tick 2: arm=2 -> masked
+    assert await _step(dut, async_in=1, tick_en=0) == (1, 0, 1)  # tick 3: arm=3, pend=0
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)  # tick 4: remains quiet
+
+    # Drop LOW (1 -> 0) and then rise HIGH (0 -> 1): emits exactly 1 rising edge.
+    assert await _step(dut, async_in=0, tick_en=0) == (1, 0, 1)
+    assert await _step(dut, async_in=0, tick_en=0) == (0, 0, 0)
+    assert await _step(dut, async_in=1, tick_en=0) == (0, 0, 0)
+    assert await _step(dut, async_in=1, tick_en=0) == (1, 1, 1)  # real rising edge!
+    assert await _step(dut, async_in=1, tick_en=0) == (1, 1, 1)  # stretched until tick_en
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)  # cleared on tick_en
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)
+
+    # Mid-run synchronous reset while async_in=1 is still held HIGH re-arms cleanly (0 spurious edges).
+    dut.rst.value = 1
+    assert await _step(dut, async_in=1, tick_en=1) == (0, 0, 0)
+    dut.rst.value = 0
+    assert await _step(dut, async_in=1, tick_en=1) == (0, 0, 0)
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)
+    assert await _step(dut, async_in=1, tick_en=1) == (1, 0, 1)
+
+
+@cocotb.test()
+async def cocotb_suppress_reset_edge_low_then_rise(dut):
+    """Verify `SUPPRESS_RESET_EDGE=1` captures the earliest post-reset `0 -> 1` edge cleanly."""
+    await _reset_with_async_in(dut, async_in=0)
+
+    # Tick 1 samples initial LOW (arm=1); Tick 2 sees earliest possible 0->1 narrow pulse (arm=2).
+    assert await _step(dut, async_in=0, tick_en=0) == (0, 0, 0)
+    assert await _step(dut, async_in=1, tick_en=0) == (0, 0, 0)
+    # Tick 3: ff1=1, prev=0, arm=3 (armed!) -> real rising edge emitted on exact cycle!
+    assert await _step(dut, async_in=0, tick_en=0) == (1, 1, 1)
+    # Tick 4: pend holds narrow pulse stretched until tick_en.
+    assert await _step(dut, async_in=0, tick_en=0) == (0, 1, 1)
+    assert await _step(dut, async_in=0, tick_en=1) == (0, 0, 0)
+
+
 def _run_input_sync(
-    tmp_path: Path, *, pulse_stretch: int, test_filter: str, min_tests: int
+    tmp_path: Path,
+    *,
+    pulse_stretch: int,
+    suppress_reset_edge: int = 0,
+    test_filter: str,
+    min_tests: int,
 ) -> None:
     sim = os.environ.get("SIM", "verilator")
-    build_dir = tmp_path / f"build_ps{pulse_stretch}"
+    build_dir = tmp_path / f"build_ps{pulse_stretch}_sre{suppress_reset_edge}"
     runner = get_runner(sim)
     runner.build(
         sources=[INPUT_SYNC_V],
         hdl_toplevel="input_sync",
-        parameters={"PULSE_STRETCH": pulse_stretch},
+        parameters={
+            "PULSE_STRETCH": pulse_stretch,
+            "SUPPRESS_RESET_EDGE": suppress_reset_edge,
+        },
         timescale=("1ns", "1ps"),
         build_dir=build_dir,
         always=True,
@@ -153,12 +235,31 @@ def _run_input_sync(
 
 
 def test_input_sync_pulse_stretch(tmp_path: Path) -> None:
-    """Run all PULSE_STRETCH=1 cocotb unit tests on `stuff/input_sync.v`."""
+    """Run all default PULSE_STRETCH=1, SUPPRESS_RESET_EDGE=0 cocotb unit tests on `stuff/input_sync.v`."""
     _run_input_sync(
         tmp_path,
         pulse_stretch=1,
-        test_filter="cocotb_(2ff_sync_latency|short_pulse_stretch_and_clear|held_high_single_rising_edge)",
-        min_tests=3,
+        suppress_reset_edge=0,
+        test_filter=(
+            "cocotb_(2ff_sync_latency|short_pulse_stretch_and_clear|"
+            "held_high_single_rising_edge|legacy_reset_high_emits_edge)"
+        ),
+        min_tests=4,
+    )
+
+
+def test_input_sync_suppress_reset_edge(tmp_path: Path) -> None:
+    """Run PULSE_STRETCH=1, SUPPRESS_RESET_EDGE=1 cocotb unit tests on `stuff/input_sync.v`."""
+    _run_input_sync(
+        tmp_path,
+        pulse_stretch=1,
+        suppress_reset_edge=1,
+        test_filter=(
+            "cocotb_(2ff_sync_latency|short_pulse_stretch_and_clear|"
+            "held_high_single_rising_edge|suppress_reset_edge_held_high|"
+            "suppress_reset_edge_low_then_rise)"
+        ),
+        min_tests=5,
     )
 
 
@@ -167,6 +268,7 @@ def test_input_sync_level_only(tmp_path: Path) -> None:
     _run_input_sync(
         tmp_path,
         pulse_stretch=0,
+        suppress_reset_edge=0,
         test_filter="cocotb_level_only_mode",
         min_tests=1,
     )

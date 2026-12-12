@@ -206,6 +206,14 @@ jobs:
           uv run python -m stuff.formal sec \
             --top input_sync \
             --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=1 \
+            --param SUPPRESS_RESET_EDGE=1 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
             --param PULSE_STRETCH=0 \
             --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
             --reset rst:high \
