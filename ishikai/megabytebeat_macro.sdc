@@ -7,7 +7,7 @@
 #  /4 = 8000.000 Hz exact DAC audio, 4x 4-bit + 4x 8-bit ADC + 8x simultaneous DAC + side[1:0] +
 #  adc_mode[1:0] + grain_up/grain_down).
 # Excludes passive analog inout ports `ua[15:0]` from digital delay/load/driving-cell checks.
-# Keeps u_clk_div, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on
+# Keeps u_clk_div, rst_n_s0/s1, ena_s0/s1, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on
 # u_icg/Q (`gclk`, -edges {27 28 527} -> 31.25 us, half-phase staggered) and u_icg_adc/Q (`gclk_adc`, -edges {1 2 51} -> 3.125 us).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
