@@ -2488,27 +2488,6 @@ def run_ngspice(
         return tuple(list(col) for col in zip(*rows))
 
 
-# Ordered bottom-to-top GF180MCU silicon die-shot palette:
-# (layer, datatype, fill_hex, frame_hex, dither_pattern, line_width, transparent, name)
-# Omits blanket wells, implants, dualgate, labels, and PR boundaries so the
-# analog resistor ladders (SAB/Poly2), active stdcell routing (M1-M3), and
-# semi-translucent copper/gold M4/M5 PDN ring & stripes pop cleanly.
-SILICON_LAYER_STACK: tuple[tuple[int, int, int, int, int, int, bool, str], ...] = (
-    (22, 0, 0x182536, 0x203147, 0, 0, False, "COMP"),
-    (30, 0, 0xB83B5E, 0xD44D73, 0, 0, False, "Poly2"),
-    (49, 0, 0xFF7B54, 0xFFA372, 0, 1, False, "SAB"),
-    (34, 0, 0x2B5C8F, 0x3B78B8, 0, 0, False, "Metal1"),
-    (36, 0, 0x2EC4B6, 0x45DFD0, 0, 0, False, "Metal2"),
-    (42, 0, 0x9B5DE5, 0xB57EF5, 0, 0, False, "Metal3"),
-    (46, 0, 0xD98A4E, 0xF4A261, 5, 1, True, "Metal4"),
-    (81, 0, 0xD4AF55, 0xE9C46A, 5, 1, True, "Metal5"),
-    (35, 0, 0x72EFDD, 0x72EFDD, 0, 0, False, "Via1"),
-    (38, 0, 0xD0A9F5, 0xD0A9F5, 0, 0, False, "Via2"),
-    (40, 0, 0xFFCFA3, 0xFFCFA3, 0, 0, False, "Via3"),
-    (41, 0, 0xFFF1C1, 0xFFF1C1, 0, 0, False, "Via4"),
-)
-
-
 def render_gds(
     gds_path: Path,
     png_path: Path,
@@ -2518,6 +2497,9 @@ def render_gds(
     lyp_path: Path = gf180.LYP_PATH,
     *,
     style: str = "pdk",
+    layer_stack: Sequence[tuple[int, int, int, int, int, int, bool, str]] = (
+        gf180.SILICON_LAYER_STACK
+    ),
     background_color: str = "#0c111d",
 ) -> Path:
     """Render a GDSII layout to PNG using KLayout LayoutView (`style='pdk'` or `'silicon'`)."""
@@ -2551,7 +2533,7 @@ def render_gds(
             line_width,
             transparent,
             name,
-        ) in SILICON_LAYER_STACK:
+        ) in layer_stack:
             lp = lay.LayerPropertiesNode()
             lp.source_layer = layer
             lp.source_datatype = datatype

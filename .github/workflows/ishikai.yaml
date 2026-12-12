@@ -503,7 +503,7 @@ jobs:
 
       - name: Render high-contrast GF180MCU silicon die shot PNG
         run: |
-          uv run python -m ishikai.render dieshot \
+          uv run python -m ishikai.dieshot \
             --gds ishikai/bundle/final/gds/megabytebeat_macro.gds \
             --out gen/render/megabytebeat_macro-dieshot.png \
             --summary-file "$GITHUB_STEP_SUMMARY"
@@ -523,7 +523,7 @@ jobs:
 
       - name: Render 24 × 8 s 8 kHz bytebeat WAV previews (track_00..track_23)
         run: |
-          python3 -m ishikai.render wav \
+          python3 -m ishikai.wav \
             --out-dir gen/render/wav \
             --summary-file "$GITHUB_STEP_SUMMARY"
 

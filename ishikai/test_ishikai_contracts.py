@@ -1178,22 +1178,21 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
 
 
 def test_ishikai_render_wav_and_asset_sort_order(tmp_path: Path) -> None:
-    """Verify `track_NN_*.wav` naming sorts cleanly after macro/checksum assets and renders 24 WAVs."""
-    from ishikai import render as ishikai_render
+    """Verify `track_NN_*.wav` naming sorts cleanly after macro assets and renders 24 WAVs."""
+    from ishikai import wav as ishikai_wav
 
     out_dir = tmp_path / "wav"
-    rendered = ishikai_render.render_wav_previews(out_dir, duration_s=0.01)
+    rendered = ishikai_wav.render_wav_previews(out_dir, duration_s=0.01)
     assert len(rendered) == 24
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["sample_rate"] == 8000
     assert len(manifest["tracks"]) == 24
 
-    tag = "ishikai-run3-rc2"
+    tag = "ishikai-run3-rc1"
     assets = [
         f"megabytebeat_macro-{tag}.tar.gz",
         f"megabytebeat_macro-{tag}_dieshot.png",
-        "SHA256SUMS.txt",
-        *(ishikai_render.track_filename(i) for i in range(24)),
+        *(ishikai_wav.track_filename(i) for i in range(24)),
     ]
     assert assets == sorted(assets, key=str.casefold)
     for item in rendered:
@@ -1204,24 +1203,25 @@ def test_ishikai_render_wav_and_asset_sort_order(tmp_path: Path) -> None:
 
 
 def test_ishikai_render_dieshot_silicon_palette(tmp_path: Path) -> None:
-    """Verify `analog.render_gds(..., style='silicon')` renders a valid PNG without PDK `.lyp`."""
+    """Verify `ishikai.dieshot` / `analog.render_gds(..., style='silicon')` renders without PDK `.lyp`."""
     import klayout.db as kdb
-    from stuff import analog
+    from ishikai import dieshot as ishikai_dieshot
+    from stuff import gf180
 
     gds_path = tmp_path / "mini_macro.gds"
     ly = kdb.Layout()
     ly.dbu = 0.001
     top = ly.create_cell("mini_macro")
-    for layer, dt, *_ in analog.SILICON_LAYER_STACK:
+    for layer, dt, *_ in gf180.SILICON_LAYER_STACK:
         lidx = ly.layer(layer, dt)
         top.shapes(lidx).insert(kdb.DBox(0, 0, 20.0, 20.0))
     ly.write(str(gds_path))
 
-    png_path = tmp_path / "mini_macro-dieshot.png"
-    out = analog.render_gds(
-        gds_path, png_path, width=256, height=256, margin_um=2.0, style="silicon"
+    png_path = tmp_path / "mini_macro_dieshot.png"
+    rc = ishikai_dieshot.main(
+        ["--gds", str(gds_path), "--out", str(png_path), "--width", "256", "--height", "256"]
     )
-    assert out == png_path
+    assert rc == 0
     assert png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert png_path.stat().st_size > 100
 
@@ -1242,7 +1242,8 @@ def test_ishikai_and_release_workflow_render_wiring() -> None:
         "ishikai-wav-previews",
     ):
         assert artifact in release_text
-    from ishikai.render import parse_readme_liner_notes
+    assert "release/SHA256SUMS.txt" not in release_text
+    from ishikai.wav import parse_readme_liner_notes
 
     banner, liner_meta = parse_readme_liner_notes(REPO_ROOT / "README.md")
     assert "GF180MCU 5.0V AMS EDITION" in banner

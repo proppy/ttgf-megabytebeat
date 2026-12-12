@@ -1,6 +1,6 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""CLI renderers for ISHI-KAI die shot PNGs and 24-track 8 kHz WAV previews."""
+"""CLI renderer for ISHI-KAI 24-track 8 kHz bytebeat WAV previews and README liner notes."""
 
 from __future__ import annotations
 
@@ -90,93 +90,43 @@ def render_wav_previews(
     return rendered
 
 
-def _append_summary(summary_file: Path | None, markdown: str) -> None:
-    if summary_file is None:
-        return
-    summary_file.parent.mkdir(parents=True, exist_ok=True)
-    with summary_file.open("a", encoding="utf-8") as fh:
-        fh.write(markdown)
-        if not markdown.endswith("\n"):
-            fh.write("\n")
-
-
-def _cmd_dieshot(args: argparse.Namespace) -> int:
-    from stuff import analog
-
-    png_path = analog.render_gds(
-        args.gds,
-        args.out,
-        width=args.width,
-        height=args.height,
-        margin_um=args.margin,
-        style="silicon",
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for WAVs.")
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=DEFAULT_PREVIEW_DURATION_S,
+        help="Preview duration per track in seconds.",
     )
-    size_kb = png_path.stat().st_size / 1024.0
-    print(f"Rendered die shot: {png_path} ({args.width}x{args.height}, {size_kb:.1f} KiB)")
-    _append_summary(
-        args.summary_file,
-        (
-            "### ISHI-KAI Die Shot Render\n\n"
-            "| Field | Value |\n"
-            "|---|---|\n"
-            f"| GDS | `{args.gds}` |\n"
-            f"| Output | `{png_path.name}` |\n"
-            f"| Resolution | `{args.width}×{args.height}` |\n"
-            f"| Size | `{size_kb:.1f} KiB` |\n"
-        ),
+    parser.add_argument(
+        "--summary-file", type=Path, default=None, help="Optional Markdown summary."
     )
-    return 0
+    args = parser.parse_args(argv)
 
-
-def _cmd_wav(args: argparse.Namespace) -> int:
     rendered = render_wav_previews(args.out_dir, duration_s=args.duration)
     total_kb = sum(int(t["bytes"]) for t in rendered) / 1024.0
     print(
         f"Rendered {len(rendered)} preview WAVs ({args.duration:g} s @ {SAMPLE_RATE} Hz, "
         f"{total_kb:.1f} KiB total) -> {args.out_dir}"
     )
-    lines = [
-        f"### ISHI-KAI WAV Previews ({len(rendered)} tracks × {args.duration:g} s @ {SAMPLE_RATE} Hz)",
-        "",
-        "| # | Track | Params | File | Size |",
-        "|:---:|---|:---:|---|---:|",
-    ]
-    for item in rendered:
-        lines.append(
-            f"| `{int(item['index']):02d}` | `{item['name']}` | "
-            f"`0x{int(item['packed_params']):04x}` | `{item['filename']}` | "
-            f"{int(item['bytes']) / 1024.0:.1f} KiB |"
-        )
-    _append_summary(args.summary_file, "\n".join(lines) + "\n")
+    if args.summary_file is not None:
+        args.summary_file.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f"### ISHI-KAI WAV Previews ({len(rendered)} tracks × {args.duration:g} s @ {SAMPLE_RATE} Hz)",
+            "",
+            "| # | Track | Params | File | Size |",
+            "|:---:|---|:---:|---|---:|",
+        ]
+        for item in rendered:
+            lines.append(
+                f"| `{int(item['index']):02d}` | `{item['name']}` | "
+                f"`0x{int(item['packed_params']):04x}` | `{item['filename']}` | "
+                f"{int(item['bytes']) / 1024.0:.1f} KiB |"
+            )
+        with args.summary_file.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
     return 0
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_die = sub.add_parser("dieshot", help="Render high-contrast GF180MCU silicon die shot PNG.")
-    p_die.add_argument("--gds", type=Path, required=True, help="Input macro GDSII path.")
-    p_die.add_argument("--out", type=Path, required=True, help="Output PNG path.")
-    p_die.add_argument("--width", type=int, default=2048, help="Output image width in pixels.")
-    p_die.add_argument("--height", type=int, default=2048, help="Output image height in pixels.")
-    p_die.add_argument("--margin", type=float, default=18.0, help="Bounding-box margin in um.")
-    p_die.add_argument("--summary-file", type=Path, default=None, help="Optional Markdown summary.")
-    p_die.set_defaults(func=_cmd_dieshot)
-
-    p_wav = sub.add_parser("wav", help="Render 24-track 8 kHz bytebeat WAV previews.")
-    p_wav.add_argument("--out-dir", type=Path, required=True, help="Output directory for WAVs.")
-    p_wav.add_argument(
-        "--duration",
-        type=float,
-        default=DEFAULT_PREVIEW_DURATION_S,
-        help="Preview duration per track in seconds.",
-    )
-    p_wav.add_argument("--summary-file", type=Path, default=None, help="Optional Markdown summary.")
-    p_wav.set_defaults(func=_cmd_wav)
-
-    parsed = parser.parse_args(argv)
-    return int(parsed.func(parsed))
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ jobs:
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
             -n ishikai-wav-previews -D release/previews
 
-      - name: Package drop-in tarball, die shot, WAV previews, checksums & release notes
+      - name: Package drop-in tarball, die shot, WAV previews & release notes
         env:
           TAG: ${{ github.ref_name }}
           RUN_URL: ${{ steps.fetch.outputs.run_url }}
@@ -77,12 +77,12 @@ jobs:
           from pathlib import Path
 
           from bytebeat.formulas import DEFAULT_PARAMS_24, TRACK_NAMES_24
-          from ishikai.render import (
+          from ishikai.stage_bundle import format_summary
+          from ishikai.wav import (
               DEFAULT_PREVIEW_DURATION_S,
               parse_readme_liner_notes,
               track_filename,
           )
-          from ishikai.stage_bundle import format_summary
           from stuff import chip
 
           preview_dir = Path("release/previews")
@@ -167,14 +167,6 @@ jobs:
           print("| `config.yaml`, `*.sdc`, `pdn_cfg.tcl`, `pin_order.cfg`, `vsrc_*.loc` | LibreLane config, PDN, pin order & calibrated VSRC probe points |")
           PY
 
-          (
-            cd release
-            sha256sum \
-              "megabytebeat_macro-${TAG}.tar.gz" \
-              "megabytebeat_macro-${TAG}_dieshot.png" \
-              previews/track_*.wav \
-              | sed 's|  previews/|  |' > SHA256SUMS.txt
-          )
           cat release/NOTES.md
 
       - name: Create or update GitHub Release
@@ -189,13 +181,12 @@ jobs:
           ASSETS=(
             "release/megabytebeat_macro-${TAG}.tar.gz"
             "release/megabytebeat_macro-${TAG}_dieshot.png"
-            release/SHA256SUMS.txt
             release/previews/track_*.wav
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Prune legacy unprefixed NN_*.wav or hyphenated dieshot assets on re-publish.
+            # Prune legacy unprefixed NN_*.wav, hyphenated dieshot, or SHA256SUMS assets on re-publish.
             for old_asset in $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --json assets --jq '.assets[].name | select(test("^[0-9]{2}_.*\\.wav$|-dieshot\\.png$"))'); do
+              --json assets --jq '.assets[].name | select(test("^[0-9]{2}_.*\\.wav$|-dieshot\\.png$|^SHA256SUMS\\.txt$"))'); do
               gh release delete-asset "$TAG" "$old_asset" --repo "$GITHUB_REPOSITORY" --yes
             done
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
