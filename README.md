@@ -39,8 +39,6 @@ $$$$$$$  |   $$ |       $$ |   $$$$$$$$\ $$$$$$$  |$$$$$$$$\ $$ |  $$ |  $$ |
 
 ![ISHI会 megabytebeat_macro Silicon Die Shot](img/megabytebeat_macro_dieshot.png)
 
-[![ishikai](../../actions/workflows/ishikai.yaml/badge.svg)](../../actions/workflows/ishikai.yaml)
-
 | Metric | Value |
 | --- | --- |
 | Die BBox | `0.0 0.0 960.0 960.0` |
