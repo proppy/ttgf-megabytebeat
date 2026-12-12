@@ -1,0 +1,190 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "ishikai-*"
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ISHI-KAI GitHub Release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download verified artifacts from green ishikai run
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ISHIKAI_SHA=$(git log -n 1 --format=%H HEAD -- \
+            ishikai/ adc/ dac/ bytebeat/ stuff/ conftest.py pyproject.toml \
+            .github/workflows/ishikai.yaml .github/actions/)
+          RUN_ID=$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow ishikai.yaml \
+            --commit "$ISHIKAI_SHA" \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::error::No successful 'ishikai' workflow run found for commit ${ISHIKAI_SHA} (latest ISHI-KAI change at/before ${GITHUB_SHA}). Wait for ishikai CI to pass before tagging."
+            exit 1
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          echo "ishikai_sha=${ISHIKAI_SHA}" >> "$GITHUB_OUTPUT"
+          echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "run_url=${RUN_URL}" >> "$GITHUB_OUTPUT"
+          echo "Reusing verified ishikai run ${RUN_ID} (${RUN_URL}) for ${ISHIKAI_SHA}"
+
+          mkdir -p dist/megabytebeat_macro
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n ishikai-megabytebeat-macro -D dist/megabytebeat_macro
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n ishikai-signoff-reports -D dist/megabytebeat_macro/reports
+
+      - name: Package drop-in tarball, 8 s audio previews, checksums & album-cover release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          ISHIKAI_SHA: ${{ steps.fetch.outputs.ishikai_sha }}
+          RUN_URL: ${{ steps.fetch.outputs.run_url }}
+          BASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          mkdir -p release/previews
+          tar -C dist -czf "release/megabytebeat_macro-${TAG}.tar.gz" megabytebeat_macro
+
+          python3 - <<'PY' > release/NOTES.md
+          import json
+          import os
+          import re
+          from concurrent.futures import ProcessPoolExecutor
+          from pathlib import Path
+
+          from bytebeat.formulas import (
+              DEFAULT_PARAMS_24,
+              TRACK_NAMES_24,
+              eval_tracks_24,
+              unpack_params,
+          )
+          from ishikai.stage_bundle import format_summary
+          from stuff.wav import SAMPLE_RATE, write_wav
+
+          DURATION_S = 8
+          N_SAMPLES = DURATION_S * SAMPLE_RATE
+          OUT_DIR = Path("release/previews")
+
+          def render_track(idx: int) -> tuple[int, str, int]:
+              packed = DEFAULT_PARAMS_24[idx]
+              a, b, c, d = unpack_params(packed)
+              pcm = bytes(eval_tracks_24(t, a, b, c, d)[idx] for t in range(N_SAMPLES))
+              fname = f"{idx:02d}_{TRACK_NAMES_24[idx]}.wav"
+              write_wav(OUT_DIR / fname, pcm)
+              return idx, fname, packed
+
+          with ProcessPoolExecutor() as pool:
+              rendered = list(pool.map(render_track, range(len(TRACK_NAMES_24))))
+
+          # Extract iconic ASCII logo and album liner metadata directly from README.md.
+          readme = Path("README.md").read_text(encoding="utf-8")
+          logo_match = re.search(r"```\n(.*?)\n```", readme, re.S)
+          ascii_logo = logo_match.group(1) if logo_match else ""
+          liner_meta: dict[int, tuple[str, str]] = {}
+          for line in readme.splitlines():
+              m = re.match(
+                  r"^\|\s*`(\d+)`\s*\|\s*[^|]+\|\s*`[^`]+`\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|",
+                  line,
+              )
+              if m:
+                  liner_meta[int(m.group(1))] = (m.group(2).strip(), m.group(3).strip())
+
+          tag = os.environ["TAG"]
+          sha = os.environ["SHA"]
+          ishikai_sha = os.environ["ISHIKAI_SHA"]
+          run_url = os.environ["RUN_URL"]
+          base_url = os.environ["BASE_URL"]
+          metrics = json.loads(Path("dist/megabytebeat_macro/final/metrics.json").read_text())
+
+          if ascii_logo:
+              print("```")
+              print(ascii_logo)
+              print("```")
+              print()
+          print(f"### Bytebeat's Mega Hits 2011 (LP) — ISHI会 Silicon Edition `{tag}`")
+          print("*24 bytebeat tracks on GF180MCU 5.0 V silicon · 8× simultaneous 8-bit R-2R DACs · 4× 4-bit + 4× 8-bit ramp ADCs · 8.000 kHz PCM*")
+          print()
+
+          sides = [
+              ("SIDE A — Classic 2011 Hits (`side = 2'b00`)", "A", 0, 8),
+              ("SIDE B — Dollchan & Deep Cuts (`side = 2'b01`)", "B", 8, 16),
+              ("BONUS SIDE — Extra Hits & Bring-Up (`side = 2'b10` / DMM `2'b11`)", "C", 16, 24),
+          ]
+          for heading, letter, start, end in sides:
+              print(f"#### {heading}")
+              print("| # | Title | Artist | Params | Preview (`8 kHz`) |")
+              print("|:---:|---|---|:---:|:---:|")
+              for pos, (idx, fname, packed) in enumerate(rendered[start:end], start=1):
+                  title, artist = liner_meta.get(idx, (TRACK_NAMES_24[idx], "—"))
+                  url = f"{base_url}/{fname}"
+                  print(
+                      f"| **{letter}{pos}** | **{title}** | {artist} | `0x{packed:04x}` | [▶ 0:0{DURATION_S} WAV]({url}) |"
+                  )
+              print()
+
+          print("---")
+          print()
+          print("### Silicon Drop-In Package & Provenance")
+          print(f"- **Tagged Commit**: `{sha}`")
+          if ishikai_sha != sha:
+              print(f"- **Verified Silicon Commit**: `{ishikai_sha}`")
+          print(f"- **Verified CI Run**: {run_url} (`macro`, `gl_test`, `ams_test`, `cosim_test` all GREEN)")
+          print(f"- **Drop-In Archive**: [`megabytebeat_macro-{tag}.tar.gz`]({base_url}/megabytebeat_macro-{tag}.tar.gz) (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `reports/`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
+          print(f"- **Checksums**: [`SHA256SUMS.txt`]({base_url}/SHA256SUMS.txt)")
+          print()
+          print(format_summary(metrics))
+          PY
+
+          (
+            cd release
+            sha256sum "megabytebeat_macro-${TAG}.tar.gz" previews/*.wav \
+              | sed 's|  previews/|  |' > SHA256SUMS.txt
+          )
+          cat release/NOTES.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-rc* || "$TAG" == *-alpha* || "$TAG" == *-beta* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          ASSETS=(
+            "release/megabytebeat_macro-${TAG}.tar.gz"
+            release/SHA256SUMS.txt
+            release/previews/*.wav
+          )
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release/NOTES.md
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Bytebeat's Mega Hits 2011 (LP) — ISHI-KAI ${TAG}" \
+              --notes-file release/NOTES.md \
+              $PRERELEASE_FLAG \
+              "${ASSETS[@]}"
+          fi
