@@ -36,7 +36,9 @@ if str(REPO_ROOT) not in sys.path:
 import adc  # noqa: E402
 from bytebeat import formulas  # noqa: E402
 import dac  # noqa: E402
+from ishikai import floorplan as ishikai_floorplan  # noqa: E402
 from stuff import analog, chip, cosim, gf180  # noqa: E402
+from ttgf import floorplan as tt_floorplan  # noqa: E402
 from stuff.wav import (  # noqa: E402
     PARAM_SWEEP_INIT,
     quantize_voltages_8bit,
@@ -1284,7 +1286,7 @@ def _resolve_ishikai_decap_pf() -> tuple[float, Path | None]:
         if cand.is_file():
             _, decap_pf = chip.parse_netlist_fillcap_decap_pf(cand)
             return decap_pf, cand
-    return chip.calibrated_pdn_profile("ishikai")["default_decap_pf"], None
+    return ishikai_floorplan.calibrated_pdn_profile()["default_decap_pf"], None
 
 
 @dataclass(frozen=True)
@@ -1313,8 +1315,8 @@ def _parse_ngspice_meas(stdout: str) -> dict[str, float]:
 def dynamic_droop_run(tmp_path_factory: pytest.TempPathFactory) -> DynamicDroopSummary:
     """Run calibrated FF/-40C simultaneous switching droop transient for ISHI-KAI and TTGF26c."""
     work_dir = tmp_path_factory.mktemp("dynamic_droop")
-    ish_prof = chip.calibrated_pdn_profile("ishikai")
-    tt_prof = chip.calibrated_pdn_profile("tinytapeout")
+    ish_prof = ishikai_floorplan.calibrated_pdn_profile()
+    tt_prof = tt_floorplan.calibrated_pdn_profile()
     ish_decap_pf, ish_src = _resolve_ishikai_decap_pf()
     tt_decap_pf = tt_prof["default_decap_pf"]
 
@@ -1483,7 +1485,7 @@ quit
 
 def test_dynamic_switching_droop_ishikai(dynamic_droop_run: DynamicDroopSummary):
     """Verify ISHI-KAI 5 V FF/-40C simultaneous switching droop, decap attenuation, and <100 ns settling."""
-    prof = chip.calibrated_pdn_profile("ishikai")
+    prof = ishikai_floorplan.calibrated_pdn_profile()
     m = dynamic_droop_run.meas
     assert dynamic_droop_run.ishikai_decap_pf >= prof["min_decap_pf"], (
         f"ISHI-KAI on-chip fillcap decap {dynamic_droop_run.ishikai_decap_pf:.1f} pF "
@@ -1521,7 +1523,7 @@ def test_dynamic_switching_droop_ishikai(dynamic_droop_run: DynamicDroopSummary)
 
 def test_dynamic_switching_droop_tinytapeout(dynamic_droop_run: DynamicDroopSummary):
     """Verify TTGF26c 3.3 V single-layer M4 simultaneous switching droop & settling well before ADC sample."""
-    prof = chip.calibrated_pdn_profile("tinytapeout")
+    prof = tt_floorplan.calibrated_pdn_profile()
     m = dynamic_droop_run.meas
     assert dynamic_droop_run.tt_decap_pf >= prof["min_decap_pf"]
 
