@@ -55,7 +55,7 @@ jobs:
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
             -n ishikai-signoff-reports -D dist/megabytebeat_macro/reports
 
-      - name: Package drop-in tarball, 8 s audio previews, checksums & release notes
+      - name: Package drop-in tarball, 8 s audio previews, checksums & album-cover release notes
         env:
           TAG: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
@@ -69,6 +69,7 @@ jobs:
           python3 - <<'PY' > release/NOTES.md
           import json
           import os
+          import re
           from concurrent.futures import ProcessPoolExecutor
           from pathlib import Path
 
@@ -96,6 +97,19 @@ jobs:
           with ProcessPoolExecutor() as pool:
               rendered = list(pool.map(render_track, range(len(TRACK_NAMES_24))))
 
+          # Extract iconic ASCII logo and album liner metadata directly from README.md.
+          readme = Path("README.md").read_text(encoding="utf-8")
+          logo_match = re.search(r"```\n(.*?)\n```", readme, re.S)
+          ascii_logo = logo_match.group(1) if logo_match else ""
+          liner_meta: dict[int, tuple[str, str]] = {}
+          for line in readme.splitlines():
+              m = re.match(
+                  r"^\|\s*`(\d+)`\s*\|\s*[^|]+\|\s*`[^`]+`\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|",
+                  line,
+              )
+              if m:
+                  liner_meta[int(m.group(1))] = (m.group(2).strip(), m.group(3).strip())
+
           tag = os.environ["TAG"]
           sha = os.environ["SHA"]
           ishikai_sha = os.environ["ISHIKAI_SHA"]
@@ -103,33 +117,43 @@ jobs:
           base_url = os.environ["BASE_URL"]
           metrics = json.loads(Path("dist/megabytebeat_macro/final/metrics.json").read_text())
 
-          print(f"## ISHI-KAI `megabytebeat_macro` Release `{tag}`")
+          if ascii_logo:
+              print("```")
+              print(ascii_logo)
+              print("```")
+              print()
+          print(f"### Bytebeat's Mega Hits 2011 (LP) — ISHI会 Silicon Edition `{tag}`")
+          print("*24 bytebeat tracks on GF180MCU 5.0 V silicon · 8× simultaneous 8-bit R-2R DACs · 4× 4-bit + 4× 8-bit ramp ADCs · 8.000 kHz PCM*")
           print()
+
+          sides = [
+              ("SIDE A — Classic 2011 Hits (`side = 2'b00`)", "A", 0, 8),
+              ("SIDE B — Dollchan & Deep Cuts (`side = 2'b01`)", "B", 8, 16),
+              ("BONUS SIDE — Extra Hits & Bring-Up (`side = 2'b10` / DMM `2'b11`)", "C", 16, 24),
+          ]
+          for heading, letter, start, end in sides:
+              print(f"#### {heading}")
+              print("| # | Title | Artist | Params | Preview (`8 kHz`) |")
+              print("|:---:|---|---|:---:|:---:|")
+              for pos, (idx, fname, packed) in enumerate(rendered[start:end], start=1):
+                  title, artist = liner_meta.get(idx, (TRACK_NAMES_24[idx], "—"))
+                  url = f"{base_url}/{fname}"
+                  print(
+                      f"| **{letter}{pos}** | **{title}** | {artist} | `0x{packed:04x}` | [▶ 0:0{DURATION_S} WAV]({url}) |"
+                  )
+              print()
+
+          print("---")
+          print()
+          print("### Silicon Drop-In Package & Provenance")
           print(f"- **Tagged Commit**: `{sha}`")
           if ishikai_sha != sha:
               print(f"- **Verified Silicon Commit**: `{ishikai_sha}`")
           print(f"- **Verified CI Run**: {run_url} (`macro`, `gl_test`, `ams_test`, `cosim_test` all GREEN)")
-          print()
-          print("### Release Assets")
-          print(f"- [`megabytebeat_macro-{tag}.tar.gz`]({base_url}/megabytebeat_macro-{tag}.tar.gz) — Self-contained drop-in macro bundle (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `reports/`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
-          print(f"- [`SHA256SUMS.txt`]({base_url}/SHA256SUMS.txt) — SHA-256 checksums for all release assets")
-          print(f"- `00_*.wav` .. `23_*.wav` — {DURATION_S}-second 8 kHz audio previews for all 24 tracks (canonical `DEFAULT_PARAMS_24`, bit-exact to post-PnR silicon)")
+          print(f"- **Drop-In Archive**: [`megabytebeat_macro-{tag}.tar.gz`]({base_url}/megabytebeat_macro-{tag}.tar.gz) (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `reports/`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
+          print(f"- **Checksums**: [`SHA256SUMS.txt`]({base_url}/SHA256SUMS.txt)")
           print()
           print(format_summary(metrics))
-          print()
-          print(f"### 24-Track Audio Previews ({DURATION_S} s @ {SAMPLE_RATE} Hz)")
-          print()
-          print("| Bank | Track | Default Params | Preview WAV |")
-          print("|---|---|---|---|")
-          banks = [
-              ("Side A (`00`)", 0, 8),
-              ("Side B (`01`)", 8, 16),
-              ("Bonus (`10`)", 16, 24),
-          ]
-          for bank_label, start, end in banks:
-              for idx, fname, packed in rendered[start:end]:
-                  url = f"{base_url}/{fname}"
-                  print(f"| {bank_label} | `{idx:02d}` `{TRACK_NAMES_24[idx]}` | `0x{packed:04x}` | [`{fname}`]({url}) |")
           PY
 
           (
@@ -159,7 +183,7 @@ jobs:
           else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --title "ISHI-KAI ${TAG}" \
+              --title "Bytebeat's Mega Hits 2011 (LP) — ISHI-KAI ${TAG}" \
               --notes-file release/NOTES.md \
               $PRERELEASE_FLAG \
               "${ASSETS[@]}"
