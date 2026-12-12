@@ -122,7 +122,7 @@ jobs:
               print(ascii_logo)
               print("```")
               print()
-          print(f"![ISHI-KAI megabytebeat_macro Silicon Die Shot]({base_url}/{dieshot_name})")
+          print(f"![ISHI会 megabytebeat_macro Silicon Die Shot]({base_url}/{dieshot_name})")
           print()
           print(f"[![ishikai]({badge_url})]({run_url})")
           print()
@@ -133,12 +133,12 @@ jobs:
           print()
 
           sides = [
-              ("SIDE A — Classic 2011 Hits (`side = 2'b00`)", "A", 0, 8),
-              ("SIDE B — Dollchan & Deep Cuts (`side = 2'b01`)", "B", 8, 16),
-              ("BONUS SIDE — Extra Hits & Bring-Up (`side = 2'b10`)", "C", 16, 24),
+              ("side 2'b00: classic 2011 hits", "A", 0, 8),
+              ("side 2'b01: dollchan & deep cuts", "B", 8, 16),
+              ("side 2'b10: bonus tracks", "C", 16, 24),
           ]
           for heading, letter, start, end in sides:
-              print(f"#### {heading}")
+              print(f"## {heading}")
               print("| # | Title | Artist | Params | Preview (`8 kHz`) |")
               print("|:---:|---|---|:---:|:---:|")
               for pos, (idx, fname, packed) in enumerate(rendered[start:end], start=1):
