@@ -432,12 +432,20 @@ def check_hierarchical_spice_smoke(bundle_dir: Path, work_dir: Path) -> dict:
         pdk_headers = stage_bundle.parse_spice_subckt_headers(
             sc_spice_path.read_text(encoding="utf-8")
         )
+        pg_only = {"VDD", "VSS", "VNW", "VPW"}
         for cell_name, bb_pins in stripped_stubs.items():
             if cell_name in pdk_headers:
-                if bb_pins != pdk_headers[cell_name]:
+                pdk_pins = pdk_headers[cell_name]
+                if set(bb_pins) <= pg_only:
+                    # Physical-only cells (`endcap`, `filltie`) may expose only `VDD VSS` in LEF
+                    # abstracts while PDK SPICE lists `VDD VNW VPW VSS`; still assert PG order.
+                    ok = [p for p in pdk_pins if p in bb_pins] == bb_pins
+                else:
+                    ok = bb_pins == pdk_pins
+                if not ok:
                     raise RuntimeError(
                         f"Stdcell SPICE port mismatch for {cell_name}: "
-                        f"final/spice={bb_pins} vs PDK={pdk_headers[cell_name]}"
+                        f"final/spice={bb_pins} vs PDK={pdk_pins}"
                     )
                 pdk_stdcells_checked += 1
 
