@@ -396,3 +396,70 @@ def select_side_dacs(pcm_24: list[int], side: int) -> list[int]:
     if side == 2:
         return pcm_24[16:24]
     return [pcm_24[23]] * 8
+
+
+# Variable grain-size table for ISHI-KAI `step_mode == 1` (samples @ 8 kHz; all multiples of 32).
+# Matching `GRAIN_SEL_DEFAULT` and `GRAIN_LENS` in `bytebeat/megabytebeat.x`.
+GRAIN_SEL_DEFAULT: int = 3
+GRAIN_LENS: tuple[int, ...] = (64, 96, 192, 256, 384, 768, 1280, 1792)
+
+
+def grain_len(grain_sel: int) -> int:
+    """Return the grain length in 8 kHz samples for 3-bit `grain_sel` (0..7)."""
+    return GRAIN_LENS[grain_sel & 0x7]
+
+
+def update_grain_sel(
+    grain_sel: int,
+    *,
+    grain_up_rising: bool = False,
+    grain_down_rising: bool = False,
+    grain_both_high: bool = False,
+) -> int:
+    """Update 3-bit saturating `grain_sel` (`0..7`), snapping to `3` when both inputs are high."""
+    sel = grain_sel & 0x7
+    if grain_both_high or (grain_up_rising and grain_down_rising):
+        return GRAIN_SEL_DEFAULT
+    if grain_up_rising:
+        return min(sel + 1, 7)
+    if grain_down_rising:
+        return max(sel - 1, 0)
+    return sel
+
+
+def advance_grain(
+    grain_base: int,
+    grain_off: int,
+    grain_sel: int,
+    *,
+    sample_tick: bool,
+    step_rising: bool,
+    step_mode: bool,
+    t_rst: bool,
+    grain_up_rising: bool = False,
+    grain_down_rising: bool = False,
+    grain_both_high: bool = False,
+) -> tuple[int, int, int]:
+    """Exact golden model matching `MegaBytebeatState::advance_grain` (`GRAIN_CTRL == true`)."""
+    next_sel = update_grain_sel(
+        grain_sel,
+        grain_up_rising=grain_up_rising,
+        grain_down_rising=grain_down_rising,
+        grain_both_high=grain_both_high,
+    )
+    length = grain_len(next_sel)
+    base = grain_base & 0xFFFFFFFF
+    off = grain_off & 0x7FF
+    t_eff = (base + off) & 0xFFFFFFFF
+
+    if t_rst:
+        return (0, 0, next_sel)
+    if step_mode:
+        if step_rising:
+            return ((base + length) & 0xFFFFFFFF, 0, next_sel)
+        if sample_tick:
+            next_off = 0 if (off + 1) >= length else (off + 1)
+            return (base, next_off, next_sel)
+        next_off = 0 if off >= length else off
+        return (base, next_off, next_sel)
+    return ((t_eff + (1 if sample_tick else 0)) & 0xFFFFFFFF, 0, next_sel)

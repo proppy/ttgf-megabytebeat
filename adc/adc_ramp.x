@@ -3,11 +3,14 @@
 
 // Parametric 4-channel x `BITS`-bit In-Place Crossing-Latch Ramp ADC Controller.
 // Specializations:
-//   - 4-bit (`AdcState<u32:4, false>`, 29 FFs): embedded in `megabytebeat.x` at 32.000 kHz
-//     (16-step sweep = 2.000 kHz CV refresh), instantiates 4x `sc_adc_ramp_1ch_4b`.
-//   - 8-bit (`AdcState<u32:8, true>` / `AdcRamp8b`, 81 FFs: 49 state + 32 latched): clocked on
-//     `gclk_adc` (320.000 kHz = 8.000 MHz / 25 -> 256-step sweep = 1.250 kHz refresh) in ISHI-KAI,
-//     instantiates 4x `sc_adc_ramp_1ch_8b` with synchronous state reset on `!en`.
+//   - 4-bit raw (`AdcState<u32:4, false>` / `AdcRamp4b<false>`, 45 FFs: 29 sweep + 16 params):
+//     used in `tt_megabytebeat.x` at 32.000 kHz (16-step sweep = 2.000 kHz CV refresh),
+//     instantiates 4x `sc_adc_ramp_1ch_4b`.
+//   - 4-bit hysteresis (`AdcState<u32:4, true>` / `AdcRamp4b<true>`, 54 FFs: 29 sweep + 16 committed
+//     + 9 hyst): used in `ishikai_megabytebeat.x` at 32.000 kHz.
+//   - 8-bit hysteresis (`AdcState<u32:8, true>` / `AdcRamp8b`, 90 FFs: 49 sweep + 32 committed + 9 hyst):
+//     clocked on `gclk_adc` (320.000 kHz = 8.000 MHz / 25 -> 256-step sweep = 1.250 kHz refresh) in
+//     ISHI-KAI, instantiates 4x `sc_adc_ramp_1ch_8b` with synchronous state reset on `!en`.
 //
 // Each channel's combinational comparator (`sc_adc_ramp_1ch_{4,8}b.cmp`) feeds a single capture FF
 // (`AdcState.cmp_q[i]`) and settles for a full tick before fanning out to `done[i]` and `vals[i]`,
@@ -41,7 +44,39 @@ pub fn adc_ramp_1ch<BITS: u32>(step: uN[BITS], adc_in: uN[BITS]) -> u1 {
     }
 }
 
-pub struct AdcState<BITS: u32> {
+// Per-channel digital 1-LSB hysteresis / deadband filter:
+//   - First sweep after reset (`!settled`): accepts `raw` unconditionally (no stale init bias).
+//   - Rail boundary codes (`raw == 0` or `raw == MAX`): accepted immediately so full-scale
+//     endpoints remain reachable in 1 sweep while `0 <-> 1` and `(MAX-1) <-> MAX` dither stays
+//     pinned cleanly at the rail.
+//   - Large steps (`|raw - committed| >= 2`): accepted immediately (zero latency penalty).
+//   - 1-LSB step (`|raw - committed| == 1`, non-rail): requires 2 consecutive sweeps in the same
+//     direction (`pend_valid && (is_up == pend_up)`) before committing, suppressing 1-LSB boundary
+//     dithering (`k <-> k+1`) and single-sweep glitches while preserving full `BITS`-bit resolution.
+pub fn hysteresis_update<BITS: u32>(
+    committed: uN[BITS],
+    raw: uN[BITS],
+    settled: bool,
+    pend_valid: bool,
+    pend_up: bool,
+) -> (uN[BITS], bool, bool) {
+    let max_val = !uN[BITS]:0;
+    let is_up = raw > committed;
+    let diff = if is_up { raw - committed } else { committed - raw };
+    let is_rail = (raw == uN[BITS]:0) || (raw == max_val);
+
+    if !settled || (diff >= uN[BITS]:2) || is_rail {
+        (raw, false, false)
+    } else if diff == uN[BITS]:0 {
+        (committed, false, false)
+    } else if pend_valid && (pend_up == is_up) {
+        (raw, false, false)
+    } else {
+        (committed, true, is_up)
+    }
+}
+
+pub struct AdcState<BITS: u32, HYSTERESIS: bool> {
     count: uN[BITS],
     // 1-tick registered comparator snapshot from `eval_step = count - 1` (single capture FF/ch).
     cmp_q: u4,
@@ -49,10 +84,20 @@ pub struct AdcState<BITS: u32> {
     primed: bool,
     done: u4,
     vals: uN[BITS][4],
+    // Optional 1-LSB digital hysteresis state (dead-state eliminated to 0 FFs when `!HYSTERESIS`):
+    //   - `settled`: false until Sweep 1 commits so power-on / re-enable sweeps latch immediately.
+    //   - `pend_valid[i]` / `pend_up[i]`: tracks a pending 1-LSB move (+1 / -1) per channel.
+    //   - `committed`: filtered committed output per channel.
+    settled: bool,
+    pend_valid: u4,
+    pend_up: u4,
+    committed: uN[BITS][4],
 }
 
-pub type AdcState4b = AdcState<u32:4>;
-pub type AdcState8b = AdcState<u32:8>;
+pub type AdcState4b = AdcState<u32:4, false>;
+pub type AdcState4bHyst = AdcState<u32:4, true>;
+pub type AdcState8bRaw = AdcState<u32:8, false>;
+pub type AdcState8b = AdcState<u32:8, true>;
 
 impl AdcState {
     pub fn new() -> Self {
@@ -61,13 +106,22 @@ impl AdcState {
         } else {
             uN[BITS][4]:[uN[BITS]:0, ...]
         };
-        Self {
+        AdcState<BITS, HYSTERESIS> {
             count: uN[BITS]:0,
             cmp_q: u4:0,
             primed: false,
             done: u4:0,
             vals: init_vals,
+            settled: false,
+            pend_valid: u4:0,
+            pend_up: u4:0,
+            committed: init_vals,
         }
+    }
+
+    // Little-endian channel packing of the registered committed values: ch0 in LSBs, ch3 in MSBs.
+    pub fn packed_committed(self) -> uN[BITS * u32:4] {
+        self.committed[3] ++ self.committed[2] ++ self.committed[1] ++ self.committed[0]
     }
 
     // Core 1-tick state update given pre-evaluated comparator bits `next_cmp_q`.
@@ -82,7 +136,7 @@ impl AdcState {
         let step_eff = if en { self.count } else { max_step };
         let reset_on_disable = BITS == u32:8;
         if reset_on_disable && !en {
-            (AdcState<BITS>::new(), step_eff, false, uN[BITS * u32:4]:0)
+            (AdcState<BITS, HYSTERESIS>::new(), step_eff, false, uN[BITS * u32:4]:0)
         } else {
             let eval_step = self.count - uN[BITS]:1;
             let is_zero = eval_step == uN[BITS]:0;
@@ -99,15 +153,42 @@ impl AdcState {
             } else {
                 (self.done, self.vals)
             };
+            let (next_settled, next_pend_valid, next_pend_up, next_committed) = const if HYSTERESIS {
+                if is_last {
+                    let (pv, pu, comm) =
+                        for (i, (pv, pu, comm)): (u32, (u4, u4, uN[BITS][4])) in u32:0..u32:4 {
+                            let (c_i, pv_i, pu_i) = hysteresis_update<BITS>(
+                                self.committed[i],
+                                next_vals[i],
+                                self.settled,
+                                self.pend_valid[i+:u1] == u1:1,
+                                self.pend_up[i+:u1] == u1:1,
+                            );
+                            let pv_bit = (pv_i as u4) << (i as u4);
+                            let pu_bit = (pu_i as u4) << (i as u4);
+                            (pv | pv_bit, pu | pu_bit, update(comm, i, c_i))
+                        }((u4:0, u4:0, self.committed));
+                    (true, pv, pu, comm)
+                } else {
+                    (self.settled, self.pend_valid, self.pend_up, self.committed)
+                }
+            } else {
+                (self.settled, self.pend_valid, self.pend_up, self.committed)
+            };
+            let out_vals = const if HYSTERESIS { next_committed } else { next_vals };
             // Little-endian channel packing: ch0 in LSBs, ch3 in MSBs.
             let params: uN[BITS * u32:4] =
-                next_vals[3] ++ next_vals[2] ++ next_vals[1] ++ next_vals[0];
-            let next_state = Self {
+                out_vals[3] ++ out_vals[2] ++ out_vals[1] ++ out_vals[0];
+            let next_state = AdcState<BITS, HYSTERESIS> {
                 count: self.count + uN[BITS]:1,
                 cmp_q: next_cmp_q,
                 primed: true,
                 done: next_done,
                 vals: next_vals,
+                settled: next_settled,
+                pend_valid: next_pend_valid,
+                pend_up: next_pend_up,
+                committed: next_committed,
             };
             (next_state, step_eff, is_last, params)
         }
@@ -129,15 +210,78 @@ impl AdcState {
     }
 }
 
+pub const DEFAULT_PARAMS_4B: u16 = u16:0x0a2a;  // a=0xa, b=0x2, c=0xa, d=0x0
+
+// Per-tick output of the 4-bit ramp ADC proc (`AdcRamp4b`):
+//   - `en`:          forwarded standby-enable flag for downstream DAC/output gating
+//   - `params`:      registered 4x 4-bit packed ADC codes `{d, c, b, a}` (updated on `adc_vld`)
+//   - `sample_tick`: 1/4-rate audio sample strobe (`(adc.count & 3) == 3`, 32.000 kHz / 4 = 8 kHz)
+pub struct Adc4bTick {
+    en: bool,
+    params: u16,
+    sample_tick: bool,
+}
+
+// 4x 4-bit ramp ADC child proc clocked at 32.000 kHz (16-step sweep = 2.000 kHz CV refresh).
+// Emits registered `params` (`0x0a2a` initial) and `sample_tick` (`adc.count % 4 == 3`).
+// Because `adc_vld` only asserts at `adc.count == 0` while `sample_tick` asserts at `count % 4 == 3`,
+// registered `params` is already settled on every `sample_tick` and matches direct ADC readout 1:1.
+// When `HYSTERESIS == true`, `adc.committed` replaces the external `params` register (+9 FFs net).
+// When `HYSTERESIS == false`, all hysteresis state is dead-state eliminated (0 extra FFs).
+pub proc AdcRamp4b<HYSTERESIS: bool> {
+    en_r: chan<bool> in,
+    adc_in_r: chan<u4[4]> in,
+    tick_s: chan<Adc4bTick> out,
+    adc: AdcState<u32:4, HYSTERESIS>,
+    params: u16,
+}
+
+impl AdcRamp4b {
+    pub fn new(
+        en_r: chan<bool> in,
+        adc_in_r: chan<u4[4]> in,
+        tick_s: chan<Adc4bTick> out,
+    ) -> Self {
+        Self {
+            en_r,
+            adc_in_r,
+            tick_s,
+            adc: AdcState<u32:4, HYSTERESIS>::new(),
+            params: DEFAULT_PARAMS_4B,
+        }
+    }
+
+    fn next(self) {
+        let adc = read(self.adc);
+        let params_reg = read(self.params);
+        let (tok_e, en) = recv(join(), self.en_r);
+        let (tok_a, adc_in) = recv(join(), self.adc_in_r);
+        let tok = join(tok_e, tok_a);
+
+        let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
+        let params_out = const if HYSTERESIS { adc.packed_committed() } else { params_reg };
+        let next_params = const if HYSTERESIS {
+            DEFAULT_PARAMS_4B
+        } else {
+            if adc_vld { adc_params } else { params_reg }
+        };
+        let sample_tick = (adc.count & u4:3) == u4:3;
+
+        send(tok, self.tick_s, Adc4bTick { en, params: params_out, sample_tick });
+        write(self.adc, next_adc);
+        write(self.params, next_params);
+    }
+}
+
 // Standalone 4x 8-bit ramp ADC proc clocked on `gclk_adc` (320.000 kHz).
 // Drives registered `params_8b_s` (`{p3, p2, p1, p0}`) for pure FF-to-FF `gclk_adc -> gclk`
-// synchronous crossing (initial latency: 257 ticks to observe Sweep 1, then every 256 ticks).
+// synchronous crossing (initial latency: 257 ticks to observe Sweep 1, then every 256 ticks;
+// 1-LSB digital hysteresis suppresses boundary dithering while preserving full 8-bit resolution).
 pub proc AdcRamp8b {
     en_r: chan<bool> in,
     adc_in_r: chan<u8[4]> in,
     params_8b_s: chan<u32> out,
     adc: AdcState8b,
-    params: u32,
 }
 
 impl AdcRamp8b {
@@ -151,29 +295,19 @@ impl AdcRamp8b {
             adc_in_r,
             params_8b_s,
             adc: AdcState8b::new(),
-            params: u32:0,
         }
     }
 
     fn next(self) {
         let adc = read(self.adc);
-        let params_reg = read(self.params);
         let (tok_e, en) = recv(join(), self.en_r);
         let (tok_a, adc_in) = recv(join(), self.adc_in_r);
         let tok = join(tok_e, tok_a);
 
-        let (next_adc, _, adc_vld, adc_params) = adc.step(en, adc_in);
-        let next_params = if !en {
-            u32:0
-        } else if adc_vld {
-            adc_params
-        } else {
-            params_reg
-        };
+        let (next_adc, _, _, _) = adc.step(en, adc_in);
 
-        send(tok, self.params_8b_s, params_reg);
+        send(tok, self.params_8b_s, adc.packed_committed());
         write(self.adc, next_adc);
-        write(self.params, next_params);
     }
 }
 
@@ -407,6 +541,376 @@ impl AdcRamp8bProcTest {
         let tok = send(tok, self.adc_in_s, u8[4]:[0x12, 0x34, 0x56, 0x78]);
         let (tok, got_reacq) = recv(tok, self.params_8b_r);
         assert_eq(got_reacq, u32:0x78_56_34_12);
+
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+proc AdcRamp4bProcTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    tick_r: chan<Adc4bTick> in,
+}
+
+impl AdcRamp4bProcTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (tick_s, tick_r) = chan<Adc4bTick>("tick");
+        AdcRamp4b<false>::new(en_r, adc_in_r, tick_s).spawn();
+        Self { terminator, en_s, adc_in_s, tick_r }
+    }
+
+    fn next(self) {
+        // Ticks 0..15: sweep [5, 1, 3, 2], registered params holds DEFAULT_PARAMS_4B, sample_tick every 4 ticks.
+        let tok = for (i, tok): (u32, token) in u32:0..u32:16 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[5, 1, 3, 2]);
+            let (tok, got) = recv(tok, self.tick_r);
+            assert_eq(got.en, true);
+            assert_eq(got.params, DEFAULT_PARAMS_4B);
+            assert_eq(got.sample_tick, (i % u32:4) == u32:3);
+            tok
+        }(join());
+
+        // Tick 16: commits Sweep 1 (0x2315) at posedge while pre-posedge output is still DEFAULT_PARAMS_4B.
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
+        let (tok, got16) = recv(tok, self.tick_r);
+        assert_eq(got16.params, DEFAULT_PARAMS_4B);
+        assert_eq(got16.sample_tick, false);
+
+        // Tick 17..19: observe settled 0x2315 (including sample_tick at tick 19).
+        let tok = for (i, tok): (u32, token) in u32:1..u32:4 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u4[4]:[15, 0, 12, 9]);
+            let (tok, got) = recv(tok, self.tick_r);
+            assert_eq(got.params, u16:0x2315);
+            assert_eq(got.sample_tick, i == u32:3);
+            tok
+        }(tok);
+
+        // Standby en=false forwards en=false cleanly without corrupting registered params.
+        let tok = send(tok, self.en_s, false);
+        let tok = send(tok, self.adc_in_s, u4[4]:[0, 0, 0, 0]);
+        let (tok, got_off) = recv(tok, self.tick_r);
+        assert_eq(got_off.en, false);
+        assert_eq(got_off.params, u16:0x2315);
+
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+proc AdcRamp4bHystProcTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    tick_r: chan<Adc4bTick> in,
+}
+
+impl AdcRamp4bHystProcTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (tick_s, tick_r) = chan<Adc4bTick>("tick");
+        AdcRamp4b<true>::new(en_r, adc_in_r, tick_s).spawn();
+        Self { terminator, en_s, adc_in_s, tick_r }
+    }
+
+    fn next(self) {
+        // Sweep 1 (ticks 0..15): cold-start [0, 1, 14, 15] commits at tick 16 (observed tick 17+).
+        // Sweep 2 (ticks 16..31): [1, 0, 15, 14] -> rails 0/15 snap immediately, 0/15 hold -> 0xff00.
+        // Sweep 3 (ticks 32..47): [0, 1, 14, 15] -> dither suppressed -> stays 0xff00.
+        // Sweep 4 (ticks 48..63): [1, 1, 14, 14] -> ch1/ch2 2nd consecutive -> 0xfe10.
+        // Sweep 5 (ticks 64..79): [1, 1, 14, 14] -> ch0/ch3 2nd consecutive -> 0xee11.
+        let sweeps = u4[4][5]:[
+            u4[4]:[0, 1, 14, 15],
+            u4[4]:[1, 0, 15, 14],
+            u4[4]:[0, 1, 14, 15],
+            u4[4]:[1, 1, 14, 14],
+            u4[4]:[1, 1, 14, 14],
+        ];
+        let exp = u16[5]:[u16:0xfe10, u16:0xff00, u16:0xff00, u16:0xfe10, u16:0xee11];
+        let tok = for (tick, tok): (u32, token) in u32:0..u32:82 {
+            let sw = tick >> u32:4;
+            let cv = if sw < u32:5 { sweeps[sw] } else { sweeps[4] };
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, cv);
+            let (tok, got) = recv(tok, self.tick_r);
+            assert_eq(got.sample_tick, (tick % u32:4) == u32:3);
+            if tick <= u32:16 {
+                assert_eq(got.params, DEFAULT_PARAMS_4B);
+            } else if tick == u32:17 || tick == u32:33 || tick == u32:49 || tick == u32:65 ||
+                      tick == u32:81 {
+                let idx = (tick - u32:17) >> u32:4;
+                assert_eq(got.params, exp[idx]);
+            } else {
+                ()
+            };
+            tok
+        }(join());
+        send(tok, self.terminator, true);
+    }
+}
+
+#[test]
+fn hysteresis_update_4b_test() {
+    // Cold start (`!settled`): accepts every boundary & adjacent code immediately.
+    assert_eq(hysteresis_update<u32:4>(u4:2, u4:1, false, false, false), (u4:1, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:10, u4:0, false, false, false), (u4:0, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:0, u4:1, false, false, false), (u4:1, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:15, u4:14, false, false, false), (u4:14, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:14, u4:15, false, false, false), (u4:15, false, false));
+
+    // Alternating 1-LSB dither at mid-scale (`7 <-> 8`): zero output transitions.
+    let (c, pv, pu) = hysteresis_update<u32:4>(u4:7, u4:8, true, false, false);
+    assert_eq((c, pv, pu), (u4:7, true, true));
+    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:7, true, pv, pu);
+    assert_eq((c, pv, pu), (u4:7, false, false));
+    // Direction reversal (`7 -> 8 -> 6 -> 8`): re-arms without committing.
+    let (c, pv, pu) = hysteresis_update<u32:4>(u4:7, u4:8, true, false, false);
+    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:6, true, pv, pu);
+    assert_eq((c, pv, pu), (u4:7, true, false));
+    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:8, true, pv, pu);
+    assert_eq((c, pv, pu), (u4:7, true, true));
+    // Second consecutive sweep in the same direction (`8, 8`) commits `8`.
+    let (c, pv, pu) = hysteresis_update<u32:4>(c, u4:8, true, pv, pu);
+    assert_eq((c, pv, pu), (u4:8, false, false));
+
+    // Rail boundary codes `0`, `1`, `14`, `15`:
+    //   - `1 -> 0` and `14 -> 15` commit immediately on 1st sweep.
+    //   - `0 -> 1` and `15 -> 14` hold on 1st sweep (suppressing rail dither) and commit on 2nd.
+    assert_eq(hysteresis_update<u32:4>(u4:1, u4:0, true, false, false), (u4:0, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:14, u4:15, true, false, false), (u4:15, false, false));
+    let (c0, pv0, pu0) = hysteresis_update<u32:4>(u4:0, u4:1, true, false, false);
+    assert_eq((c0, pv0, pu0), (u4:0, true, true));
+    assert_eq(hysteresis_update<u32:4>(c0, u4:0, true, pv0, pu0), (u4:0, false, false));
+    assert_eq(hysteresis_update<u32:4>(c0, u4:1, true, pv0, pu0), (u4:1, false, false));
+
+    let (c15, pv15, pu15) = hysteresis_update<u32:4>(u4:15, u4:14, true, false, false);
+    assert_eq((c15, pv15, pu15), (u4:15, true, false));
+    assert_eq(hysteresis_update<u32:4>(c15, u4:15, true, pv15, pu15), (u4:15, false, false));
+    assert_eq(hysteresis_update<u32:4>(c15, u4:14, true, pv15, pu15), (u4:14, false, false));
+
+    // Large steps (`>= 2 LSB`) commit immediately with zero extra latency.
+    assert_eq(hysteresis_update<u32:4>(u4:0, u4:2, true, false, false), (u4:2, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:15, u4:13, true, false, false), (u4:13, false, false));
+    assert_eq(hysteresis_update<u32:4>(u4:7, u4:9, true, true, false), (u4:9, false, false));
+}
+
+#[test]
+fn hysteresis_update_8b_test() {
+    // Cold start (`!settled`): commits `0 -> 1` and `255 -> 254` immediately.
+    assert_eq(hysteresis_update<u32:8>(u8:0, u8:1, false, false, false), (u8:1, false, false));
+    assert_eq(hysteresis_update<u32:8>(u8:255, u8:254, false, false, false), (u8:254, false, false));
+
+    // Mid-scale `127 <-> 128` dither suppression + 2-sweep tracking (`127 -> 128`, `128 -> 127`, `128 -> 129`).
+    let (c, pv, pu) = hysteresis_update<u32:8>(u8:127, u8:128, true, false, false);
+    assert_eq((c, pv, pu), (u8:127, true, true));
+    assert_eq(hysteresis_update<u32:8>(c, u8:127, true, pv, pu), (u8:127, false, false));
+    assert_eq(hysteresis_update<u32:8>(c, u8:128, true, pv, pu), (u8:128, false, false));
+
+    let (c, pv, pu) = hysteresis_update<u32:8>(u8:128, u8:127, true, false, false);
+    assert_eq((c, pv, pu), (u8:128, true, false));
+    assert_eq(hysteresis_update<u32:8>(c, u8:127, true, pv, pu), (u8:127, false, false));
+
+    let (c, pv, pu) = hysteresis_update<u32:8>(u8:128, u8:129, true, false, false);
+    assert_eq((c, pv, pu), (u8:128, true, true));
+    assert_eq(hysteresis_update<u32:8>(c, u8:129, true, pv, pu), (u8:129, false, false));
+
+    // Rail boundary codes `0`, `1`, `254`, `255`:
+    assert_eq(hysteresis_update<u32:8>(u8:1, u8:0, true, false, false), (u8:0, false, false));
+    assert_eq(hysteresis_update<u32:8>(u8:254, u8:255, true, false, false), (u8:255, false, false));
+    let (c0, pv0, pu0) = hysteresis_update<u32:8>(u8:0, u8:1, true, false, false);
+    assert_eq((c0, pv0, pu0), (u8:0, true, true));
+    assert_eq(hysteresis_update<u32:8>(c0, u8:1, true, pv0, pu0), (u8:1, false, false));
+    let (c255, pv255, pu255) = hysteresis_update<u32:8>(u8:255, u8:254, true, false, false);
+    assert_eq((c255, pv255, pu255), (u8:255, true, false));
+    assert_eq(hysteresis_update<u32:8>(c255, u8:254, true, pv255, pu255), (u8:254, false, false));
+
+    // Large steps (`>= 2 LSB`) commit immediately.
+    assert_eq(hysteresis_update<u32:8>(u8:0, u8:2, true, false, false), (u8:2, false, false));
+    assert_eq(hysteresis_update<u32:8>(u8:255, u8:253, true, false, false), (u8:253, false, false));
+}
+
+// Helper for multi-sweep tests: drives ticks `1..2^BITS` of an already-started sweep `cur` and
+// tick `0` of `next_in`, returning the post-commit state and packed output.
+fn run_sweep_after_step0<BITS: u32, HYSTERESIS: bool>(
+    st_after_step0: AdcState<BITS, HYSTERESIS>,
+    cur: uN[BITS][4],
+    next_in: uN[BITS][4],
+) -> (AdcState<BITS, HYSTERESIS>, uN[BITS * u32:4]) {
+    let n_steps = u32:1 << BITS;
+    let st_end = for (i, st): (u32, AdcState<BITS, HYSTERESIS>) in u32:1..n_steps {
+        let (next_st, _, vld, _) = st.step(true, cur);
+        assert_eq(vld, false);
+        next_st
+    }(st_after_step0);
+    let (st_next, _, vld, packed) = st_end.step(true, next_in);
+    assert_eq(vld, true);
+    (st_next, packed)
+}
+
+#[test]
+fn adc_state_4b_hysteresis_dither_and_boundaries_test() {
+    // Capture step 0 of Sweep 1 [0, 1, 14, 15].
+    let (st0, _, vld0, _) = AdcState4bHyst::new().step(true, u4[4]:[0, 1, 14, 15]);
+    assert_eq(vld0, false);
+
+    // Sweep 1 (cold start): commits boundary codes [0, 1, 14, 15] immediately.
+    let (st1, p1) = run_sweep_after_step0(st0, u4[4]:[0, 1, 14, 15], u4[4]:[1, 0, 15, 14]);
+    assert_eq(p1, u16:0xfe10);
+
+    // Sweep 2 (rail dither): ch0 holds 0, ch1 snaps to rail 0, ch2 snaps to rail 15, ch3 holds 15.
+    let (st2, p2) = run_sweep_after_step0(st1, u4[4]:[1, 0, 15, 14], u4[4]:[0, 1, 14, 15]);
+    assert_eq(p2, u16:0xff00);
+
+    // Sweep 3 (opposite rail dither): all 4 channels stay rock solid at [0, 0, 15, 15].
+    let (st3, p3) = run_sweep_after_step0(st2, u4[4]:[0, 1, 14, 15], u4[4]:[1, 1, 14, 14]);
+    assert_eq(p3, u16:0xff00);
+
+    // Sweep 4 (1st steady 1-LSB move for ch0/ch3, 2nd consecutive for ch1/ch2):
+    // ch0 arms +1 (holds 0), ch1 commits 1, ch2 commits 14, ch3 arms -1 (holds 15).
+    let (st4, p4) = run_sweep_after_step0(st3, u4[4]:[1, 1, 14, 14], u4[4]:[1, 1, 14, 14]);
+    assert_eq(p4, u16:0xfe10);
+
+    // Sweep 5 (2nd consecutive 1-LSB move for ch0/ch3): ch0 commits 1, ch3 commits 14.
+    let (st5, p5) = run_sweep_after_step0(st4, u4[4]:[1, 1, 14, 14], u4[4]:[7, 8, 5, 10]);
+    assert_eq(p5, u16:0xee11);
+
+    // Sweep 6 (large step >= 2 LSB): all 4 commit immediately in 1 sweep -> [7, 8, 5, 10].
+    let (st6, p6) = run_sweep_after_step0(st5, u4[4]:[7, 8, 5, 10], u4[4]:[8, 7, 6, 15]);
+    assert_eq(p6, u16:0xa587);
+
+    // Sweep 7 & 8 (mid-scale dither ch0/ch1, +/-1 reversal ch2 6->4, rail jump ch3 10->15):
+    let (st7, p7) = run_sweep_after_step0(st6, u4[4]:[8, 7, 6, 15], u4[4]:[7, 8, 4, 15]);
+    assert_eq(p7, u16:0xf587);
+    let (_, p8) = run_sweep_after_step0(st7, u4[4]:[7, 8, 4, 15], u4[4]:[0, 0, 0, 0]);
+    assert_eq(p8, u16:0xf587);
+}
+
+#[test]
+fn adc_state_8b_raw_step_test() {
+    // `HYSTERESIS = false` commits 1-LSB steps immediately on Sweep 2 (zero deadband).
+    let (st0, _, _, _) = AdcState8bRaw::new().step(true, u8[4]:[0, 127, 128, 255]);
+    let (st1, p1) = run_sweep_after_step0(st0, u8[4]:[0, 127, 128, 255], u8[4]:[1, 128, 127, 254]);
+    assert_eq(p1, u32:0xff_80_7f_00);
+    let (_, p2) = run_sweep_after_step0(st1, u8[4]:[1, 128, 127, 254], u8[4]:[0, 0, 0, 0]);
+    assert_eq(p2, u32:0xfe_7f_80_01);
+}
+
+#[test]
+fn adc_state_8b_hysteresis_dither_and_boundaries_test() {
+    // Capture step 0 of Sweep 1 [0, 1, 127, 255].
+    let (st0, _, vld0, _) = AdcState8b::new().step(true, u8[4]:[0, 1, 127, 255]);
+    assert_eq(vld0, false);
+
+    // Sweep 1 (cold start): commits [0, 1, 127, 255] immediately.
+    let (st1, p1) = run_sweep_after_step0(st0, u8[4]:[0, 1, 127, 255], u8[4]:[1, 0, 128, 254]);
+    assert_eq(p1, u32:0xff_7f_01_00);
+
+    // Sweep 2 (dither 1): ch0 holds 0, ch1 snaps to rail 0, ch2 holds 127, ch3 holds 255.
+    let (st2, p2) = run_sweep_after_step0(st1, u8[4]:[1, 0, 128, 254], u8[4]:[0, 1, 127, 255]);
+    assert_eq(p2, u32:0xff_7f_00_00);
+
+    // Sweep 3 (dither 2): all 4 channels stay pinned at [0, 0, 127, 255].
+    let (st3, p3) = run_sweep_after_step0(st2, u8[4]:[0, 1, 127, 255], u8[4]:[1, 1, 128, 254]);
+    assert_eq(p3, u32:0xff_7f_00_00);
+
+    // Sweep 4 (1st steady 1-LSB move for ch0/ch2/ch3, 2nd consecutive for ch1 -> ch1 commits 1).
+    let (st4, p4) = run_sweep_after_step0(st3, u8[4]:[1, 1, 128, 254], u8[4]:[1, 1, 128, 254]);
+    assert_eq(p4, u32:0xff_7f_01_00);
+
+    // Sweep 5 (2nd consecutive 1-LSB move): ch0 commits 1, ch2 commits 128, ch3 commits 254.
+    let (st5, p5) = run_sweep_after_step0(st4, u8[4]:[1, 1, 128, 254], u8[4]:[0, 0, 127, 255]);
+    assert_eq(p5, u32:0xfe_80_01_01);
+
+    // Sweep 6 (rail escape): ch0/ch1 snap to 0, ch3 snaps to 255 immediately; ch2 holds 128 (1st -1).
+    let (st6, p6) = run_sweep_after_step0(st5, u8[4]:[0, 0, 127, 255], u8[4]:[0, 0, 127, 255]);
+    assert_eq(p6, u32:0xff_80_00_00);
+
+    // Standby `!en`: clears all hysteresis & sweep state cleanly so re-enable acquires [1, 128, 254, 0] in 1 sweep.
+    let (st_rst, step_off, vld_off, packed_off) = st6.step(false, u8[4]:[0xff, 0xff, 0xff, 0xff]);
+    assert_eq(step_off, u8:255);
+    assert_eq(vld_off, false);
+    assert_eq(packed_off, u32:0);
+    assert_eq(st_rst, AdcState8b::new());
+
+    let (st_r0, _, _, _) = st_rst.step(true, u8[4]:[1, 128, 254, 0]);
+    let (_, p_reacq) = run_sweep_after_step0(st_r0, u8[4]:[1, 128, 254, 0], u8[4]:[0, 0, 0, 0]);
+    assert_eq(p_reacq, u32:0x00_fe_80_01);
+}
+
+#[test]
+proc AdcRamp8bHysteresisProcTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    adc_in_s: chan<u8[4]> out,
+    params_8b_r: chan<u32> in,
+}
+
+impl AdcRamp8bHysteresisProcTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (adc_in_s, adc_in_r) = chan<u8[4]>("adc_in");
+        let (params_8b_s, params_8b_r) = chan<u32>("params_8b");
+        AdcRamp8b::new(en_r, adc_in_r, params_8b_s).spawn();
+        Self { terminator, en_s, adc_in_s, params_8b_r }
+    }
+
+    fn next(self) {
+        // Sweep 1 (ticks 0..255): cold start [0, 127, 128, 255].
+        let tok = for (_, tok): (u32, token) in u32:0..u32:256 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u8[4]:[0, 127, 128, 255]);
+            let (tok, got) = recv(tok, self.params_8b_r);
+            assert_eq(got, u32:0);
+            tok
+        }(join());
+
+        // Tick 256 commits Sweep 1 (0xff_80_7f_00) while capturing step 0 of Sweep 2 [1, 128, 127, 254].
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u8[4]:[1, 128, 127, 254]);
+        let (tok, _) = recv(tok, self.params_8b_r);
+
+        // Sweep 2 (1-LSB step on all 4 channels): held off on first occurrence!
+        let tok = for (_, tok): (u32, token) in u32:1..u32:256 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u8[4]:[1, 128, 127, 254]);
+            let (tok, got) = recv(tok, self.params_8b_r);
+            assert_eq(got, u32:0xff_80_7f_00);
+            tok
+        }(tok);
+
+        // Tick 512 evaluates Sweep 2 (arms pending, holds 0xff_80_7f_00) while capturing step 0 of Sweep 3 [1, 128, 127, 254].
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u8[4]:[1, 128, 127, 254]);
+        let (tok, got512) = recv(tok, self.params_8b_r);
+        assert_eq(got512, u32:0xff_80_7f_00);
+
+        // Ticks 513..767: output MUST STILL BE 0xff_80_7f_00 (1-LSB glitch suppressed)!
+        let tok = for (_, tok): (u32, token) in u32:1..u32:256 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.adc_in_s, u8[4]:[1, 128, 127, 254]);
+            let (tok, got) = recv(tok, self.params_8b_r);
+            assert_eq(got, u32:0xff_80_7f_00);
+            tok
+        }(tok);
+
+        // Tick 768 evaluates Sweep 3 (2nd consecutive 1-LSB sweep -> commits 0xfe_7f_80_01).
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u8[4]:[1, 128, 127, 254]);
+        let (tok, got768) = recv(tok, self.params_8b_r);
+        assert_eq(got768, u32:0xff_80_7f_00);
+
+        // Tick 769 observes committed 0xfe_7f_80_01 on registered `params_8b_s`.
+        let tok = send(tok, self.en_s, true);
+        let tok = send(tok, self.adc_in_s, u8[4]:[1, 128, 127, 254]);
+        let (tok, got769) = recv(tok, self.params_8b_r);
+        assert_eq(got769, u32:0xfe_7f_80_01);
 
         send(tok, self.terminator, true);
     }

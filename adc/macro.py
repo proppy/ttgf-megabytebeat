@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""4-bit & 8-bit Ramp ADC passive analog macros: builds & verifies `r2r_ladder_{4,8}bit_sum`.
+"""Self-contained 4-bit & 8-bit Ramp ADC channel macros: builds & verifies `sc_adc_ramp_1ch_{4,8}b`.
 
-- 4-bit (`r2r_ladder_4bit_sum`): `clkinv_12` drivers and 2-stage `aoi21_1` + `inv_1` comparator in
-  `adc/sc_adc_ramp_1ch_4b.v` (instantiated from `adc/adc_ramp.x` via XLS `#[extern_verilog]`).
-- 8-bit (`r2r_ladder_8bit_sum`): `tiel` -> `clkbuf_20` + 8x (`clkinv_4` -> `clkbuf_20`) drivers
-  and 3-stage `tiel` -> `aoi21_1` -> `inv_1` -> `buf_2` comparator in `adc/sc_adc_ramp_1ch_8b.v`.
+Each hardened kfactory macro bakes its active GF180MCU 7T 5V0 standard cells, welltaps,
+horizontal Metal3 power rails (`VDD`/`VSS`), deterministic Metal2 internal routing, and
+`ppolyf_u_1k_6p0` summing R-2R ladder into a single flat GDS/LEF/LIB/SPICE block with ports
+`(VDD, VSS, step[B-1:0], adc_in, cmp)`:
+- 4-bit (`sc_adc_ramp_1ch_4b`): `tieh` + 5x `clkinv_12` drivers + 4-bit summing R-2R ladder +
+  `tiel` -> `aoi21_1` -> `inv_1` comparator.
+- 8-bit (`sc_adc_ramp_1ch_8b`): `tiel` + 8x `clkinv_4` + 9x `clkbuf_20` drivers + 8-bit summing
+  R-2R ladder + `tiel` -> `aoi21_1` -> `inv_1` -> `buf_2` 3-stage comparator.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import random
@@ -22,8 +26,10 @@ import tempfile
 
 try:
     import kfactory as kf
+    from kfactory import kdb
 except ImportError:  # pragma: no cover - layout build only needed for GDS generation
     kf = None  # type: ignore[assignment]
+    kdb = None  # type: ignore[assignment]
 
 import dac
 from stuff import analog, gf180, tools
@@ -32,30 +38,43 @@ ADC_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ADC_DIR.parent
 CHANNELS = 4
 BITS = 4
-CELL_NAME = "r2r_ladder_4bit_sum"
+CELL_NAME = "sc_adc_ramp_1ch_4b"
 AMS_SUBCKT = "sc_adc_ramp_1ch_4b_ams"
 TT_MUX_R_OHM = 0  # Keep 1R summing ratio exact (matching adc_ramp.spice); SPEF in_rc adds route R
 TT_PAD_C_PF = 10
 W_RES = gf180.HRES_W
 L_1R = 6.00  # um; 1R unit finger (~6.3 kOhm)
 L_2R = 5.82  # um; 2 * L_2R + clkinv_12 R_on ~= 2 * L_1R across 3.0-5.5 V PVT
-CANONICAL_PINS = ["VSS", "term", *[f"in[{b}]" for b in range(BITS - 1, -1, -1)], "out", "sum_in"]
+CANONICAL_PINS = [
+    "VDD",
+    "VSS",
+    *[f"step[{b}]" for b in range(BITS - 1, -1, -1)],
+    "adc_in",
+    "cmp",
+]
 
-BUF_2_CELL = f"{gf180.SC_LIB}__buf_2"
-CLKINV_4_CELL = f"{gf180.SC_LIB}__clkinv_4"
+BUF_2_CELL = gf180.BUF_2_CELL
+CLKINV_4_CELL = gf180.CLKINV_4_CELL
 BITS_8 = 8
-CELL_NAME_8B = "r2r_ladder_8bit_sum"
+CELL_NAME_8B = "sc_adc_ramp_1ch_8b"
 AMS_SUBCKT_8B = "sc_adc_ramp_1ch_8b_ams"
 W_RES_8B = dac.W_RES
 L_1R_8B = dac.L_1R
 L_2R_8B = dac.L_2R
 CANONICAL_PINS_8B = [
+    "VDD",
     "VSS",
-    "term",
-    *[f"in[{b}]" for b in range(BITS_8 - 1, -1, -1)],
-    "out",
-    "sum_in",
+    *[f"step[{b}]" for b in range(BITS_8 - 1, -1, -1)],
+    "adc_in",
+    "cmp",
 ]
+ADC_4B_TARGET_CELLS: tuple[str, ...] = (
+    gf180.TIEH_CELL,
+    gf180.CLKINV_12_CELL,
+    gf180.TIEL_CELL,
+    gf180.AOI21_1_CELL,
+    gf180.INV_1_CELL,
+)
 ADC_8B_TARGET_CELLS: tuple[str, ...] = (
     gf180.TIEL_CELL,
     CLKINV_4_CELL,
@@ -64,6 +83,12 @@ ADC_8B_TARGET_CELLS: tuple[str, ...] = (
     gf180.INV_1_CELL,
     BUF_2_CELL,
 )
+
+# Exact Liberty input/output capacitances (pF) from gf180mcu_fd_sc_mcu7t5v0__ss_125C_4v50.lib
+_CAP_CLKINV_12_IN = 0.048
+_CAP_CLKINV_4_IN = 0.016
+_MAX_CAP_INV_1_OUT = 0.239
+_MAX_CAP_BUF_2_OUT = 0.495
 
 _DC_SIM = None  # retain libngspice ctypes callback closures until next ngSpice_Init
 
@@ -194,17 +219,10 @@ class AdcTranResult:
 
 @dataclass(frozen=True)
 class AdcChannelParasitics:
-    """Post-PnR SPEF routing R/C for one ADC channel: `ua[ch]` sum_in, `vsum`, and driver nets."""
+    """Post-PnR SPEF routing R/C for one self-contained ADC channel (`ua[ch]` / `adc_in`)."""
 
     in_rc: tuple[float, float] = (0.0, 0.0)
-    vsum_rc: tuple[float, float] = (0.0, 0.0)
-    term_rc: tuple[float, float] = (0.0, 0.0)
-    bit_rc: tuple[tuple[float, float], ...] = ()
     in_net: str | None = None
-
-    @property
-    def drv_res_ohms(self) -> list[float]:
-        return [self.term_rc[0], *(r for r, _ in self.bit_rc)]
 
 
 @dataclass(frozen=True)
@@ -220,6 +238,184 @@ class AdcSpefCheckResult:
         return not self.violations
 
 
+# ---------------------------------------------------------------------------
+# Self-contained kfactory layout + schematic SPICE builder
+# ---------------------------------------------------------------------------
+
+
+def _drop_via1(
+    c: kf.DKCell,
+    cx: float,
+    cy: float,
+    *,
+    add_m1: bool = False,
+    m2_hw: float = 0.19,
+    m2_hh: float = 0.19,
+    tech=gf180,
+) -> None:
+    """Drop a DRC-clean 0.26 x 0.26 um Via1 at `(cx, cy)` with Metal2 cap (and optional Metal1)."""
+    cx = analog.snap_grid(cx, tech.GRID)
+    cy = analog.snap_grid(cy, tech.GRID)
+    analog.box(c, cx - 0.13, cy - 0.13, cx + 0.13, cy + 0.13, tech.LAYER.via1)
+    if add_m1:
+        analog.box(c, cx - 0.20, cy - 0.20, cx + 0.20, cy + 0.20, tech.LAYER.metal1)
+    analog.box(c, cx - m2_hw, cy - m2_hh, cx + m2_hw, cy + m2_hh, tech.LAYER.metal2)
+
+
+def _m2_hbar(c: kf.DKCell, x0: float, x1: float, y: float, w: float = 0.34, tech=gf180) -> None:
+    hw = round(w / 2.0, 3)
+    y = analog.snap_grid(y, tech.GRID)
+    analog.box(
+        c,
+        analog.snap_grid(min(x0, x1), tech.GRID) - hw,
+        y - hw,
+        analog.snap_grid(max(x0, x1), tech.GRID) + hw,
+        y + hw,
+        tech.LAYER.metal2,
+    )
+
+
+def _m2_vbar(c: kf.DKCell, x: float, y0: float, y1: float, w: float = 0.34, tech=gf180) -> None:
+    hw = round(w / 2.0, 3)
+    x = analog.snap_grid(x, tech.GRID)
+    analog.box(
+        c,
+        x - hw,
+        analog.snap_grid(min(y0, y1), tech.GRID) - hw,
+        x + hw,
+        analog.snap_grid(max(y0, y1), tech.GRID) + hw,
+        tech.LAYER.metal2,
+    )
+
+
+def _drop_pg_via_stack(c: kf.DKCell, cx: float, cy: float, tech=gf180) -> None:
+    """Drop stacked Via1 + Metal2 landing pad + Via2 connecting Metal1 rail to Metal3 PG stripe."""
+    cx = analog.snap_grid(cx, tech.GRID)
+    cy = analog.snap_grid(cy, tech.GRID)
+    analog.box(c, cx - 0.13, cy - 0.13, cx + 0.13, cy + 0.13, tech.LAYER.via1)
+    analog.box(c, cx - 0.28, cy - 0.28, cx + 0.28, cy + 0.28, tech.LAYER.metal2)
+    analog.box(c, cx - 0.13, cy - 0.13, cx + 0.13, cy + 0.13, tech.LAYER.via2)
+
+
+def _filler_sequence(width_um: float, tech=gf180) -> list[str]:
+    """Decompose an exact multiple of `SITE_W` into GF180MCU `fill_{8,4,2,1}` cells."""
+    sites = int(round(width_um / tech.SITE_W))
+    assert abs(sites * tech.SITE_W - width_um) < 1e-4, f"Off-site filler width: {width_um}"
+    out: list[str] = []
+    for n_sites, cname in (
+        (8, tech.FILL_8_CELL),
+        (4, tech.FILL_4_CELL),
+        (2, tech.FILL_2_CELL),
+        (1, tech.FILL_1_CELL),
+    ):
+        while sites >= n_sites:
+            out.append(cname)
+            sites -= n_sites
+    return out
+
+
+def _place_stdcell_row(
+    cell: kf.DKCell,
+    x0: float,
+    y: float,
+    orient: str,
+    specs: list[tuple[str | None, str]],
+    *,
+    pdk_root: Path | None = None,
+    require_pdk: bool = False,
+    tech=gf180,
+) -> tuple[dict[str, tuple[float, float, str, str]], float]:
+    """Place a contiguous row of stdcells starting at `(x0, y)`, returning `(placed_map, x_end)`."""
+    placed: dict[str, tuple[float, float, str, str]] = {}
+    cur_x = round(x0, 3)
+    for inst_name, cname in specs:
+        info = tech.STDCELL_INFO[cname]
+        tech.copy_stdcell_shapes(
+            cell,
+            cname,
+            cur_x,
+            y,
+            orient=orient,
+            pdk_root=pdk_root,
+            require_pdk=require_pdk,
+        )
+        if inst_name is not None:
+            placed[inst_name] = (cur_x, y, orient, cname)
+        cur_x = round(cur_x + info.width, 3)
+    return placed, cur_x
+
+
+def _pin_rect_global(
+    placed: dict[str, tuple[float, float, str, str]],
+    inst: str,
+    pin: str,
+    tech=gf180,
+) -> tuple[float, float, float, float]:
+    x, y, orient, cname = placed[inst]
+    local_rect = tech.STDCELL_INFO[cname].pins[pin]
+    return tech.transform_rect(local_rect, x, y, orient=orient, height=tech.ROW_H)
+
+
+def _rect_center(rect: tuple[float, float, float, float]) -> tuple[float, float]:
+    return (
+        analog.snap_grid(0.5 * (rect[0] + rect[2])),
+        analog.snap_grid(0.5 * (rect[1] + rect[3])),
+    )
+
+
+def _build_adc_schematic_spice(
+    *,
+    bits: int,
+    cell_name: str,
+    pins: list[str],
+    l_1r: float,
+    l_2r: float,
+    w: float,
+    tech=gf180,
+) -> str:
+    """Emit canonical LVS & ngspice `.SUBCKT` for self-contained `sc_adc_ramp_1ch_{4,8}b`."""
+    lines = [
+        f"* Self-contained {bits}-bit resistive-summing ramp ADC channel macro ({cell_name})",
+        f".SUBCKT {cell_name} {' '.join(pins)}",
+    ]
+    if bits == BITS_8:
+        lines.append(f"X_TIEL term_tie VDD VDD VSS VSS {tech.TIEL_CELL}")
+        lines.append(f"X_TERM term_tie term_drv VDD VDD VSS VSS {tech.CLKBUF_20_CELL}")
+        for b in range(bits):
+            lines.append(f"X_PRE{b} step[{b}] pre_drv_{b} VDD VDD VSS VSS {CLKINV_4_CELL}")
+            lines.append(f"X_B{b} pre_drv_{b} in_drv_{b} VDD VDD VSS VSS {tech.CLKBUF_20_CELL}")
+    else:
+        lines.append(f"X_TIEH term_tie VDD VDD VSS VSS {tech.TIEH_CELL}")
+        lines.append(f"X_TERM term_tie term_drv VDD VDD VSS VSS {tech.CLKINV_12_CELL}")
+        for b in range(bits):
+            lines.append(f"X_I{b} step[{b}] in_drv_{b} VDD VDD VSS VSS {tech.CLKINV_12_CELL}")
+
+    # Summing R-2R poly resistor ladder (exact 1:1 match with `dac.r2r_schematic(..., sum_res=True)`).
+    lines.append(f"RR_term_0 term_drv n_term_mid VSS {tech.RES_MODEL} W={w}e-6 L={l_2r}e-6")
+    lines.append(f"RR_term_1 n_term_mid tap_0 VSS {tech.RES_MODEL} W={w}e-6 L={l_2r}e-6")
+    for b in range(bits):
+        tap = "vsum" if b == bits - 1 else f"tap_{b}"
+        lines.append(
+            f"RR_r2r_{b}_0 in_drv_{b} n_b{b}_mid VSS {tech.RES_MODEL} W={w}e-6 L={l_2r}e-6"
+        )
+        lines.append(f"RR_r2r_{b}_1 n_b{b}_mid {tap} VSS {tech.RES_MODEL} W={w}e-6 L={l_2r}e-6")
+        if b < bits - 1:
+            nxt = "vsum" if b == bits - 2 else f"tap_{b + 1}"
+            lines.append(f"RR_r2r_{b}_2 {tap} {nxt} VSS {tech.RES_MODEL} W={w}e-6 L={l_1r}e-6")
+        else:
+            lines.append(f"RR_r2r_{b}_2 vsum adc_in VSS {tech.RES_MODEL} W={w}e-6 L={l_1r}e-6")
+
+    lines.append(f"X_TIEL_C cmp_lo VDD VDD VSS VSS {tech.TIEL_CELL}")
+    lines.append(f"X_CMP vsum vsum cmp_lo cmp_raw VDD VDD VSS VSS {tech.AOI21_1_CELL}")
+    if bits == BITS_8:
+        lines.append(f"X_INV_CMP cmp_raw cmp_mid VDD VDD VSS VSS {tech.INV_1_CELL}")
+        lines.append(f"X_POST cmp_mid cmp VDD VDD VSS VSS {BUF_2_CELL}")
+    else:
+        lines.append(f"X_POST cmp_raw cmp VDD VDD VSS VSS {tech.INV_1_CELL}")
+    lines.extend([f".ENDS {cell_name}", ""])
+    return "\n".join(lines)
+
+
 def build_adc(
     l_1r: float | None = None,
     l_2r: float | None = None,
@@ -227,17 +423,476 @@ def build_adc(
     *,
     bits: int = BITS,
     name: str | None = None,
-) -> tuple[kf.DSchematic, kf.DKCell, list[str]]:
-    """Build passive 4-bit or 8-bit summing R-2R ladder for the ramp ADC."""
-    default_name, _, default_l1r, default_l2r, default_w, _ = _adc_defaults(bits)
-    return dac.build_r2r(
+    pdk_root: Path | None = None,
+    require_pdk: bool = False,
+    tech=gf180,
+) -> tuple[str, kf.DKCell, list[str]]:
+    """Build self-contained 4-bit or 8-bit ramp ADC macro `(spice_text, cell, pins)`.
+
+    Places active GF180MCU stdcells (drivers + comparator + endcaps/welltaps + fillers) on the left
+    in `bits + 2` alternating `N`/`FS` rows aligned 1:1 with the `ppolyf_u_1k_6p0` summing R-2R
+    ladder on the right (`y_pitch = 3.92 um = ROW_H`), routes all internal nets deterministically
+    on Metal2, and straps `VDD`/`VSS` on horizontal Metal3 power bars spanning the full macro width.
+    """
+    default_name, _, default_l1r, default_l2r, default_w, pins = _adc_defaults(bits)
+    cell_name = default_name if name is None else name
+    resolved_l1r = default_l1r if l_1r is None else l_1r
+    resolved_l2r = default_l2r if l_2r is None else l_2r
+    resolved_w = default_w if w is None else w
+
+    x_pad = tech.SITE_W  # 0.56 um (> 0.43 um stdcell well/dualgate overhang)
+    y_pad = tech.SITE_W  # 0.56 um
+    n_rows = bits + 2  # row 0 = term, rows 1..bits = step[0..bits-1], row bits+1 = comparator
+    sc_w = 43.68 if bits == BITS_8 else 19.04
+    x_lad = round(x_pad + sc_w + 2.80, 3)  # 2.37 um clean gap between stdcell & ladder dualgate
+    y_lad_margin = round(y_pad + tech.ROW_H / 2.0, 3)  # 2.52 um (exact centerline of row 0)
+
+    # 1. Build passive summing R-2R ladder on `y_pitch = ROW_H` aligned 1:1 to driver rows.
+    s_lad, rows_meta = dac.r2r_schematic(
+        name=f"{cell_name}_lad",
         bits=bits,
-        l_1r=default_l1r if l_1r is None else l_1r,
-        l_2r=default_l2r if l_2r is None else l_2r,
-        w=default_w if w is None else w,
+        l_1r=resolved_l1r,
+        l_2r=resolved_l2r,
+        w=resolved_w,
         sum_res=True,
-        name=default_name if name is None else name,
+        y_pitch=tech.ROW_H,
+        x_margin=x_lad,
+        y_margin=y_lad_margin,
+        tech=tech,
     )
+    lad_cell = s_lad.create_cell(
+        kf.DKCell,
+        routing_strategies={
+            "m1_strap": dac.macro.route_m1_strap,
+            "m1_spine": dac.macro.route_m1_spine,
+        },
+    )
+    for x0, x1, y in rows_meta:
+        tech.add_hres_row_guard(lad_cell, x0, x1, y, w=resolved_w)
+    lad_ports = {p.name: (round(p.dx, 3), round(p.dy, 3)) for p in lad_cell.ports}
+    lad_cell.flatten()
+
+    max_x1 = max(x1 for _, x1, _ in rows_meta)
+    width = round(math.ceil((max_x1 + 0.84) / tech.SITE_W) * tech.SITE_W, 3)
+    if bits == BITS and width < 50.40:
+        width = 50.40  # 90 sites: clears Tiny Tapeout 38.87 um M4 PDN pitch with margin
+    height = round(2 * y_pad + n_rows * tech.ROW_H, 3)
+
+    # 2. Assemble top macro cell and copy flattened ladder shapes into it.
+    cell = kf.DKCell(name=cell_name)
+    src_ly = lad_cell.kcl.layout
+    dst_ly = cell.kcl.layout
+    for src_li in src_ly.layer_indexes():
+        info = src_ly.get_info(src_li)
+        if (info.layer, info.datatype) == (0, 0):
+            continue
+        shapes = lad_cell.kdb_cell.shapes(src_li)
+        if shapes.is_empty():
+            continue
+        dst_li = dst_ly.layer(info.layer, info.datatype)
+        dst_shapes = cell.kdb_cell.shapes(dst_li)
+        for sh in shapes.each():
+            dst_shapes.insert(sh)
+
+    # 3. Place stdcell rows on the left (alternating N / FS so adjacent rows share VDD/VSS M1 rails).
+    placed: dict[str, tuple[float, float, str, str]] = {}
+    x_vss_spine = round(x_pad + 0.56, 3)  # left endcap center (1.12 um)
+    x_vdd_spine = round(width - 1.12, 3)  # right margin clear of ladder/adc_in
+    vss_via_xs: list[float] = [x_vss_spine]
+    vdd_via_xs: list[float] = []
+    if bits == BITS_8:
+        mid_tap_x = round(x_pad + 1.12 + 5.60 + 0.56, 3)  # filltie column center (7.84)
+        vss_via_xs.append(mid_tap_x)
+        vdd_via_xs.append(mid_tap_x)
+    else:
+        vdd_via_xs.append(round(x_pad + 1.12 + 1.12, 3))  # 2.80 um (clear on odd VDD rails)
+    right_endcap_x = round(x_pad + sc_w - 0.56, 3)
+    vss_via_xs.append(right_endcap_x)
+    vdd_via_xs.append(right_endcap_x)
+
+    for r in range(n_rows):
+        ry = round(y_pad + r * tech.ROW_H, 3)
+        orient = "FS" if (r % 2 == 1) else "N"
+        if bits == BITS_8:
+            if r == 0:
+                row_specs: list[tuple[str | None, str]] = [
+                    (None, tech.ENDCAP_CELL),
+                    (None, tech.FILL_4_CELL),
+                    (None, tech.FILL_2_CELL),
+                    ("u_tiel", tech.TIEL_CELL),
+                    (None, tech.FILLTIE_CELL),
+                    ("u_term", tech.CLKBUF_20_CELL),
+                    (None, tech.ENDCAP_CELL),
+                ]
+            elif r <= bits:
+                b = r - 1
+                row_specs = [
+                    (None, tech.ENDCAP_CELL),
+                    (f"u_pre_{b}", CLKINV_4_CELL),
+                    (None, tech.FILLTIE_CELL),
+                    (f"u_buf_{b}", tech.CLKBUF_20_CELL),
+                    (None, tech.ENDCAP_CELL),
+                ]
+            else:
+                # Row 9 (FS): comparator trio + tiel + welltaps spaced <= 18 um.
+                prefix_specs: list[tuple[str | None, str]] = [
+                    (None, tech.ENDCAP_CELL),
+                    *[(None, f) for f in _filler_sequence(5.60, tech=tech)],
+                    (None, tech.FILLTIE_CELL),
+                    *[(None, f) for f in _filler_sequence(7.28, tech=tech)],
+                    ("u_post", BUF_2_CELL),
+                    ("u_inv_cmp", tech.INV_1_CELL),
+                    ("u_cmp", tech.AOI21_1_CELL),
+                    ("u_tiel_cmp", tech.TIEL_CELL),
+                    (None, tech.FILLTIE_CELL),
+                ]
+                used_w = sum(tech.STDCELL_INFO[c].width for _, c in prefix_specs) + 1.12
+                rem_w = round(sc_w - used_w, 3)
+                assert rem_w >= 0.0, f"8-bit comparator row overflow: {rem_w}"
+                row_specs = [
+                    *prefix_specs,
+                    *[(None, f) for f in _filler_sequence(rem_w, tech=tech)],
+                    (None, tech.ENDCAP_CELL),
+                ]
+        else:
+            if r == 0:
+                row_specs = [
+                    (None, tech.ENDCAP_CELL),
+                    ("u_tieh", tech.TIEH_CELL),
+                    ("u_term", tech.CLKINV_12_CELL),
+                    (None, tech.ENDCAP_CELL),
+                ]
+            elif r <= bits:
+                b = r - 1
+                row_specs = [
+                    (None, tech.ENDCAP_CELL),
+                    (None, tech.FILL_4_CELL),
+                    (f"u_inv_{b}", tech.CLKINV_12_CELL),
+                    (None, tech.ENDCAP_CELL),
+                ]
+            else:
+                # Row 5 (FS): u_post (inv_1) + u_cmp (aoi21_1) + u_tiel (tiel).
+                prefix_specs = [
+                    (None, tech.ENDCAP_CELL),
+                    (None, tech.FILL_4_CELL),
+                    ("u_post", tech.INV_1_CELL),
+                    ("u_cmp", tech.AOI21_1_CELL),
+                    ("u_tiel_cmp", tech.TIEL_CELL),
+                ]
+                used_w = sum(tech.STDCELL_INFO[c].width for _, c in prefix_specs) + 1.12
+                rem_w = round(sc_w - used_w, 3)
+                assert rem_w >= 0.0, f"4-bit comparator row overflow: {rem_w}"
+                row_specs = [
+                    *prefix_specs,
+                    *[(None, f) for f in _filler_sequence(rem_w, tech=tech)],
+                    (None, tech.ENDCAP_CELL),
+                ]
+
+        row_placed, row_x1 = _place_stdcell_row(
+            cell,
+            x_pad,
+            ry,
+            orient,
+            row_specs,
+            pdk_root=pdk_root,
+            require_pdk=require_pdk,
+            tech=tech,
+        )
+        assert abs(row_x1 - (x_pad + sc_w)) < 1e-4, (
+            f"Row {r} width mismatch: {row_x1 - x_pad:.3f} != {sc_w:.3f}"
+        )
+        placed.update(row_placed)
+
+    # 4. Horizontal Metal3 VDD/VSS power stripes spanning the full macro width at every row boundary,
+    #    stitched into single continuous VSS and VDD nets by vertical Metal2 spines at the left
+    #    endcap (VSS) and right margin (VDD) for clean KLayout LVS and Magic PEX extraction.
+    m3_x0 = round(x_pad + 0.28, 3)  # 0.84 um (clears left pr_bndry by > 0.8 um)
+    m3_x1 = round(width - 0.84, 3)
+    m3_hw = 0.40  # 0.80 um wide Metal3 power stripes (3.12 um edge-to-edge gap between rails)
+    vdd_rects: list[tuple[float, float, float, float]] = []
+    vss_rects: list[tuple[float, float, float, float]] = []
+    vdd_ys: list[float] = []
+    vss_ys: list[float] = []
+    for k in range(n_rows + 1):
+        y_rail = round(y_pad + k * tech.ROW_H, 3)
+        is_vdd = (k % 2) == 1
+        rect = (m3_x0, round(y_rail - m3_hw, 3), m3_x1, round(y_rail + m3_hw, 3))
+        analog.box(cell, *rect, tech.LAYER.metal3)
+        if is_vdd:
+            vdd_ys.append(y_rail)
+            for vx in vdd_via_xs:
+                _drop_pg_via_stack(cell, vx, y_rail, tech=tech)
+            # Via2 + Metal2 pad on right margin to stitch all odd VDD M3 stripes vertically.
+            analog.box(
+                cell,
+                x_vdd_spine - 0.13,
+                y_rail - 0.13,
+                x_vdd_spine + 0.13,
+                y_rail + 0.13,
+                tech.LAYER.via2,
+            )
+            analog.box(
+                cell,
+                x_vdd_spine - 0.28,
+                y_rail - 0.28,
+                x_vdd_spine + 0.28,
+                y_rail + 0.28,
+                tech.LAYER.metal2,
+            )
+        else:
+            vss_ys.append(y_rail)
+            for vx in vss_via_xs:
+                _drop_pg_via_stack(cell, vx, y_rail, tech=tech)
+        pg_name = "VDD" if is_vdd else "VSS"
+        (vdd_rects if is_vdd else vss_rects).append(rect)
+        analog.add_label(
+            cell, pg_name, round(0.5 * (m3_x0 + m3_x1), 3), y_rail, tech.LAYER.metal3_label
+        )
+    analog.add_label(cell, "VDD", vdd_via_xs[-1], vdd_ys[0], tech.LAYER.metal1_label)
+    analog.add_label(cell, "VSS", vss_via_xs[0], vss_ys[0], tech.LAYER.metal1_label)
+    _m2_vbar(cell, x_vss_spine, min(vss_ys), max(vss_ys), w=0.44, tech=tech)
+    _m2_vbar(cell, x_vdd_spine, min(vdd_ys), max(vdd_ys), w=0.44, tech=tech)
+
+    # 5. Deterministic internal Metal2 routing + external Metal2 signal pins.
+    # 5a. Row 0 tie -> term driver input.
+    if bits == BITS_8:
+        tx, ty = _rect_center(_pin_rect_global(placed, "u_tiel", "ZN", tech=tech))
+        ix_r = _pin_rect_global(placed, "u_term", "I", tech=tech)
+        ix, iy = analog.snap_grid(ix_r[0] + 0.56), _rect_center(ix_r)[1]
+        _drop_via1(cell, tx, ty, tech=tech)
+        _drop_via1(cell, ix, iy, tech=tech)
+        _m2_vbar(cell, tx, ty, iy, tech=tech)
+        _m2_hbar(cell, tx, ix, iy, tech=tech)
+    else:
+        tx, ty = _rect_center(_pin_rect_global(placed, "u_tieh", "Z", tech=tech))
+        ix_r = _pin_rect_global(placed, "u_term", "I", tech=tech)
+        ix, iy = analog.snap_grid(ix_r[0] + 0.56), _rect_center(ix_r)[1]
+        _drop_via1(cell, tx, ty, tech=tech)
+        _drop_via1(cell, ix, iy, tech=tech)
+        _m2_vbar(cell, tx, ty, iy, tech=tech)
+        _m2_hbar(cell, tx, ix, iy, tech=tech)
+
+    # 5b. Rows 0..bits: driver outputs -> straight horizontal Metal2 straps into R-2R ladder r0.
+    drv_out_pin = "Z" if bits == BITS_8 else "ZN"
+    for r in range(bits + 1):
+        drv_inst = (
+            "u_term" if r == 0 else (f"u_buf_{r - 1}" if bits == BITS_8 else f"u_inv_{r - 1}")
+        )
+        lad_name = "term" if r == 0 else f"in[{r - 1}]"
+        out_rect = _pin_rect_global(placed, drv_inst, drv_out_pin, tech=tech)
+        lad_x, lad_y = lad_ports[lad_name]
+        # Drop multi-via array near right end of driver output bar for < 2 Ohm internal resistance.
+        vy = _rect_center(out_rect)[1]
+        vx_hi = analog.snap_grid(out_rect[2] - 0.56)
+        n_vias = 3 if bits == BITS_8 else 2
+        vxs = [analog.snap_grid(vx_hi - k * 0.56) for k in range(n_vias)]
+        for vx in vxs:
+            _drop_via1(cell, vx, vy, m2_hw=0.22, m2_hh=0.22, tech=tech)
+        # Solid Metal2 landing pad across all driver vias and lad_y (zero M2.2a same-net notch).
+        analog.box(
+            cell,
+            analog.snap_grid(min(vxs) - 0.22, tech.GRID),
+            analog.snap_grid(min(vy - 0.22, lad_y - 0.28), tech.GRID),
+            analog.snap_grid(vx_hi + 0.28, tech.GRID),
+            analog.snap_grid(max(vy + 0.22, lad_y + 0.28), tech.GRID),
+            tech.LAYER.metal2,
+        )
+        _m2_hbar(cell, vx_hi, lad_x, lad_y, w=0.56, tech=tech)
+        _drop_via1(cell, lad_x, lad_y, add_m1=True, m2_hw=0.28, m2_hh=0.28, tech=tech)
+
+    # 5c. Rows 1..bits: step[b] external pins (and 8-bit pre-inverter -> clkbuf_20 jumper).
+    step_gate_area = (
+        tech.STDCELL_INFO[CLKINV_4_CELL].antenna_gate["I"]
+        if bits == BITS_8
+        else tech.STDCELL_INFO[tech.CLKINV_12_CELL].antenna_gate["I"]
+    )
+    step_cap_pf = _CAP_CLKINV_4_IN if bits == BITS_8 else _CAP_CLKINV_12_IN
+    for b in range(bits):
+        in_inst = f"u_pre_{b}" if bits == BITS_8 else f"u_inv_{b}"
+        in_rect = _pin_rect_global(placed, in_inst, "I", tech=tech)
+        px = analog.snap_grid(
+            round((0.5 * (in_rect[0] + in_rect[2])) / tech.SITE_W) * tech.SITE_W, tech.GRID
+        )
+        # Keep pin center strictly inside the M1 input bar for clean Via1 landing.
+        px = max(analog.snap_grid(in_rect[0] + 0.28), min(analog.snap_grid(in_rect[2] - 0.28), px))
+        py = _rect_center(in_rect)[1]
+        _drop_via1(cell, px, py, tech=tech)
+        p_step = cell.create_port(
+            name=f"step[{b}]",
+            center=(px, py),
+            width=0.56,
+            orientation=180,
+            layer=tech.LAYER.metal2,
+            port_type="electrical",
+        )
+        analog.add_m2_pin(
+            cell,
+            p_step,
+            "INPUT",
+            analog=False,
+            tech=tech,
+            draw_via1=False,
+            antenna_gate_area=step_gate_area,
+            cap_pf=step_cap_pf,
+        )
+        analog.add_label(cell, p_step.name, px, py, tech.LAYER.metal1_label)
+
+        if bits == BITS_8:
+            pre_zn = _pin_rect_global(placed, f"u_pre_{b}", "ZN", tech=tech)
+            buf_i = _pin_rect_global(placed, f"u_buf_{b}", "I", tech=tech)
+            x1, y1 = _rect_center(pre_zn)
+            x2 = analog.snap_grid(buf_i[0] + 0.56)
+            y2 = _rect_center(buf_i)[1]
+            _drop_via1(cell, x1, y1, tech=tech)
+            _drop_via1(cell, x2, y2, tech=tech)
+            _m2_vbar(cell, x1, y1, y2, tech=tech)
+            _m2_hbar(cell, x1, x2, y2, tech=tech)
+
+    # 5d. Comparator row (Row bits + 1, FS): vsum, cmp_lo, cmp_raw, (cmp_mid), and external cmp pin.
+    cmp_row_y = round(y_pad + (bits + 1) * tech.ROW_H, 3)
+    vsum_track_y = analog.snap_grid(cmp_row_y + 0.89)  # 0.44 um clear above rail M2 pad
+    a2_x, a2_y = _rect_center(_pin_rect_global(placed, "u_cmp", "A2", tech=tech))
+    a1_x, a1_y = _rect_center(_pin_rect_global(placed, "u_cmp", "A1", tech=tech))
+    b_x, b_y = _rect_center(_pin_rect_global(placed, "u_cmp", "B", tech=tech))
+    zn_rect = _pin_rect_global(placed, "u_cmp", "ZN", tech=tech)
+    zn_x = _rect_center(zn_rect)[0]
+    tiel_x, tiel_y = _rect_center(_pin_rect_global(placed, "u_tiel_cmp", "ZN", tech=tech))
+    out_x, out_y = lad_ports["out"]
+
+    # Net vsum: ladder `out` -> lower Y track -> u_cmp.A1 & u_cmp.A2
+    _drop_via1(cell, out_x, out_y, add_m1=True, m2_hw=0.22, m2_hh=0.22, tech=tech)
+    _drop_via1(cell, a1_x, a1_y, tech=tech)
+    _drop_via1(cell, a2_x, a2_y, tech=tech)
+    _m2_vbar(cell, out_x, out_y, vsum_track_y, w=0.44, tech=tech)
+    _m2_hbar(cell, a2_x, out_x, vsum_track_y, w=0.34, tech=tech)
+    _m2_vbar(cell, a1_x, vsum_track_y, a1_y, w=0.34, tech=tech)
+    _m2_vbar(cell, a2_x, vsum_track_y, a2_y, w=0.34, tech=tech)
+
+    # Net cmp_lo: u_tiel_cmp.ZN -> u_cmp.B
+    _drop_via1(cell, tiel_x, tiel_y, tech=tech)
+    _drop_via1(cell, b_x, b_y, tech=tech)
+    _m2_vbar(cell, tiel_x, tiel_y, b_y, tech=tech)
+    _m2_hbar(cell, b_x, tiel_x, b_y, tech=tech)
+
+    if bits == BITS_8:
+        inv_i_rect = _pin_rect_global(placed, "u_inv_cmp", "I", tech=tech)
+        inv_zn_rect = _pin_rect_global(placed, "u_inv_cmp", "ZN", tech=tech)
+        post_i_x, post_i_y = _rect_center(_pin_rect_global(placed, "u_post", "I", tech=tech))
+        post_z_rect = _pin_rect_global(placed, "u_post", "Z", tech=tech)
+        post_z_x = _rect_center(post_z_rect)[0]
+
+        # Net cmp_raw: u_cmp.ZN (upper end, 0.50 um clear above u_cmp.A2) -> u_inv_cmp.I
+        inv_i_x = _rect_center(inv_i_rect)[0]
+        raw_y = analog.snap_grid(cmp_row_y + 2.84)
+        inv_i_y = analog.snap_grid(cmp_row_y + 2.40)
+        _drop_via1(cell, zn_x, raw_y, tech=tech)
+        _drop_via1(cell, inv_i_x, inv_i_y, tech=tech)
+        _m2_hbar(cell, inv_i_x, zn_x, raw_y, w=0.38, tech=tech)
+        _m2_vbar(cell, inv_i_x, inv_i_y, raw_y, w=0.38, tech=tech)
+
+        # Net cmp_mid: u_inv_cmp.ZN (lower end) -> lower Y track (clear below cmp pin) -> u_post.I
+        inv_zn_x = _rect_center(inv_zn_rect)[0]
+        mid_y = analog.snap_grid(cmp_row_y + 0.78)
+        _drop_via1(cell, inv_zn_x, mid_y, tech=tech)
+        _drop_via1(cell, post_i_x, post_i_y, tech=tech)
+        _m2_hbar(cell, post_i_x, inv_zn_x, mid_y, tech=tech)
+        _m2_vbar(cell, post_i_x, mid_y, post_i_y, tech=tech)
+
+        # External pin `cmp`: pad [y+1.32, y+2.12] clears cmp_mid [y+0.61, y+0.95] by 0.37 um
+        # while Via1 at y+1.54 lands cleanly inside u_post.Z [y+1.22, y+1.71].
+        cmp_x = post_z_x
+        cmp_y = analog.snap_grid(cmp_row_y + 1.72)
+        cmp_via_y = analog.snap_grid(cmp_row_y + 1.54)
+        _drop_via1(cell, cmp_x, cmp_via_y, tech=tech)
+        cmp_diff_area = tech.STDCELL_INFO[BUF_2_CELL].antenna_diff["Z"]
+        cmp_max_cap = _MAX_CAP_BUF_2_OUT
+        cmp_m1_label_xy = (cmp_x, cmp_via_y)
+    else:
+        post_i_rect = _pin_rect_global(placed, "u_post", "I", tech=tech)
+        post_zn_rect = _pin_rect_global(placed, "u_post", "ZN", tech=tech)
+
+        # Net cmp_raw: u_cmp.ZN (upper end) -> upper Y track -> u_post.I
+        raw_y = analog.snap_grid(cmp_row_y + 2.79)
+        post_i_x = _rect_center(post_i_rect)[0]
+        post_i_y = analog.snap_grid(min(post_i_rect[3] - 0.25, raw_y))
+        _drop_via1(cell, zn_x, raw_y, tech=tech)
+        _drop_via1(cell, post_i_x, post_i_y, tech=tech)
+        _m2_hbar(cell, post_i_x, zn_x, raw_y, tech=tech)
+        _m2_vbar(cell, post_i_x, post_i_y, raw_y, tech=tech)
+
+        # External pin `cmp`: tap u_post.ZN at lower end and jog left onto 0.56 grid over fill_4
+        post_zn_x = _rect_center(post_zn_rect)[0]
+        post_zn_y = analog.snap_grid(cmp_row_y + 1.04)
+        cmp_x = analog.snap_grid(round((x_pad + 1.12 + 1.12) / tech.SITE_W) * tech.SITE_W)  # 2.80
+        cmp_y = analog.snap_grid(cmp_row_y + 1.40)
+        _drop_via1(cell, post_zn_x, post_zn_y, tech=tech)
+        _m2_hbar(cell, cmp_x, post_zn_x, post_zn_y, tech=tech)
+        _m2_vbar(cell, cmp_x, post_zn_y, cmp_y, tech=tech)
+        cmp_diff_area = tech.STDCELL_INFO[tech.INV_1_CELL].antenna_diff["ZN"]
+        cmp_max_cap = _MAX_CAP_INV_1_OUT
+        cmp_m1_label_xy = (post_zn_x, post_zn_y)
+
+    p_cmp = cell.create_port(
+        name="cmp",
+        center=(cmp_x, cmp_y),
+        width=0.56,
+        orientation=180,
+        layer=tech.LAYER.metal2,
+        port_type="electrical",
+    )
+    analog.add_m2_pin(
+        cell,
+        p_cmp,
+        "OUTPUT",
+        analog=False,
+        tech=tech,
+        draw_via1=False,
+        antenna_diff_area=cmp_diff_area,
+        max_cap_pf=cmp_max_cap,
+    )
+    analog.add_label(cell, "cmp", cmp_m1_label_xy[0], cmp_m1_label_xy[1], tech.LAYER.metal1_label)
+
+    # 5e. External analog pin `adc_in` on ladder `sum_in` (poly resistor on STI -> 0 antenna area).
+    sum_x, sum_y = lad_ports["sum_in"]
+    p_adc_in = cell.create_port(
+        name="adc_in",
+        center=(sum_x, sum_y),
+        width=0.56,
+        orientation=0,
+        layer=tech.LAYER.metal2,
+        port_type="electrical",
+    )
+    analog.add_m2_pin(
+        cell,
+        p_adc_in,
+        "INPUT",
+        analog=True,
+        tech=tech,
+        draw_via1=True,
+        antenna_gate_area=0.0,
+    )
+
+    analog.box(cell, 0.0, 0.0, width, height, tech.LAYER.pr_bndry)
+    cell.info["width"] = width
+    cell.info["height"] = height
+    cell.info["area"] = width * height
+    cell.info["adc_in_pin"] = (sum_x, sum_y)
+    cell.info["pg_pins"] = [
+        {"name": "VDD", "use": "POWER", "layer": "Metal3", "rects": vdd_rects},
+        {"name": "VSS", "use": "GROUND", "layer": "Metal3", "rects": vss_rects},
+    ]
+    cell.flatten()
+
+    spice_text = _build_adc_schematic_spice(
+        bits=bits,
+        cell_name=cell_name,
+        pins=pins,
+        l_1r=resolved_l1r,
+        l_2r=resolved_l2r,
+        w=resolved_w,
+        tech=tech,
+    )
+    return spice_text, cell, pins
 
 
 def find_spice(
@@ -246,7 +901,7 @@ def find_spice(
     *,
     bits: int = BITS,
 ) -> Path | None:
-    """Locate the generated passive `r2r_ladder_{4,8}bit_sum` SPICE netlist (preferring PEX)."""
+    """Locate the generated self-contained `sc_adc_ramp_1ch_{4,8}b` SPICE netlist (preferring PEX)."""
     cell_name = _adc_defaults(bits)[0]
     candidates: list[Path] = []
     if explicit is not None:
@@ -270,15 +925,14 @@ def check_adc_parasitics(
     bits: int = BITS,
     max_in_r_ohm: float | None = None,
     max_in_c_pf: float = 5.0,
-    max_vsum_r_ohm: float = 200.0,
-    max_vsum_c_pf: float = 2.0,
-    max_drv_r_ohm: float | None = None,
-    max_drv_c_pf: float = 5.0,
     in_nets: tuple[str, ...] | list[str] | None = None,
 ) -> AdcSpefCheckResult:
-    """Verify post-PnR `ua`/`adc_in`, `vsum`, and `in_drv`/`term_drv` SPEF R/C."""
+    """Verify post-PnR `ua`/`adc_in` external routing R/C into self-contained ADC macros.
+
+    Internal driver (`term_drv`, `in_drv[*]`) and comparator (`vsum`) metal now lives inside the
+    hardened `sc_adc_ramp_1ch_{4,8}b` macro and is extracted directly by single-cell Magic PEX.
+    """
     resolved_max_in_r = (200.0 if bits >= 8 else 500.0) if max_in_r_ohm is None else max_in_r_ohm
-    resolved_max_drv_r = (60.0 if bits >= 8 else 200.0) if max_drv_r_ohm is None else max_drv_r_ohm
 
     violations: list[str] = []
     if in_nets is not None:
@@ -293,12 +947,8 @@ def check_adc_parasitics(
     else:
         prefixes_to_check = ("ua", "adc_in")
         candidate_in_nets = {f"{pfx}[{ch}]" for pfx in prefixes_to_check for ch in range(channels)}
-    net_re = re.compile(r"^(.+)\.(in_drv\[(\d+)\]|term_drv|vsum)$")
 
-    def _want(net: str) -> bool:
-        return net in candidate_in_nets or net_re.match(net) is not None
-
-    parsed = analog.parse_spef_net_rc(spef_path, predicate=_want)
+    parsed = analog.parse_spef_net_rc(spef_path, net_names=candidate_in_nets)
 
     if in_nets is not None:
         resolved_in_nets = list(in_nets)
@@ -317,31 +967,8 @@ def check_adc_parasitics(
         violations.append(f"{spef_path}: missing analog ADC input net(s) in SPEF: {missing_in}")
         return AdcSpefCheckResult(spef_path=spef_path, channels={}, violations=tuple(violations))
 
-    by_prefix: dict[str, dict[str, tuple[float, float]]] = {}
-    for net, rc in parsed.items():
-        m = net_re.match(net)
-        if m:
-            prefix, pin_name = m.group(1), m.group(2)
-            by_prefix.setdefault(prefix, {})[pin_name] = rc
-
-    # Distinguish ADC instances from 8-bit DAC instances (ADCs define `vsum`, DACs do not).
-    adc_prefixes = sorted(
-        (
-            prefix
-            for prefix, pins_map in by_prefix.items()
-            if "vsum" in pins_map and sum(1 for k in pins_map if k.startswith("in_drv[")) == bits
-        ),
-        key=dac.macro._natural_key,
-    )
-    if len(adc_prefixes) != channels:
-        violations.append(
-            f"{spef_path}: expected {channels} {bits}-bit ADC driver instances in SPEF, "
-            f"found {len(adc_prefixes)}: {adc_prefixes}"
-        )
-        return AdcSpefCheckResult(spef_path=spef_path, channels={}, violations=tuple(violations))
-
     by_ch: dict[int, AdcChannelParasitics] = {}
-    for ch, (prefix, in_name) in enumerate(zip(adc_prefixes, resolved_in_nets, strict=True)):
+    for ch, in_name in enumerate(resolved_in_nets):
         in_r, in_c = parsed[in_name]
         if in_r >= resolved_max_in_r:
             violations.append(
@@ -351,71 +978,23 @@ def check_adc_parasitics(
             violations.append(
                 f"{spef_path}: {in_name} routing C={in_c:.4f} pF >= {max_in_c_pf:.2f} pF"
             )
-        pins_map = by_prefix[prefix]
-        if "term_drv" not in pins_map:
-            violations.append(f"{spef_path}: missing {prefix}.term_drv in SPEF")
-            continue
-        if "vsum" not in pins_map:
-            violations.append(f"{spef_path}: missing {prefix}.vsum in SPEF")
-            continue
-        term_rc = pins_map["term_drv"]
-        vsum_rc = pins_map["vsum"]
-        if vsum_rc[0] >= max_vsum_r_ohm:
-            violations.append(
-                f"{spef_path}: adc ch{ch} vsum R={vsum_rc[0]:.2f} Ohm >= {max_vsum_r_ohm:.1f} Ohm"
-            )
-        if vsum_rc[1] >= max_vsum_c_pf:
-            violations.append(
-                f"{spef_path}: adc ch{ch} vsum C={vsum_rc[1]:.4f} pF >= {max_vsum_c_pf:.2f} pF"
-            )
-        bit_rc_list: list[tuple[float, float]] = []
-        missing_bits = False
-        for b in range(bits):
-            key = f"in_drv[{b}]"
-            if key not in pins_map:
-                violations.append(f"{spef_path}: missing {prefix}.{key} in SPEF")
-                missing_bits = True
-            else:
-                bit_rc_list.append(pins_map[key])
-        if missing_bits:
-            continue
-        for pin_name, (dr, dc) in [("term_drv", term_rc)] + [
-            (f"in_drv[{b}]", bit_rc_list[b]) for b in range(bits)
-        ]:
-            if dr >= resolved_max_drv_r:
-                violations.append(
-                    f"{spef_path}: adc ch{ch} {pin_name} R={dr:.2f} Ohm >= {resolved_max_drv_r:.1f} Ohm"
-                )
-            if dc >= max_drv_c_pf:
-                violations.append(
-                    f"{spef_path}: adc ch{ch} {pin_name} C={dc:.4f} pF >= {max_drv_c_pf:.2f} pF"
-                )
-        by_ch[ch] = AdcChannelParasitics(
-            in_rc=(in_r, in_c),
-            vsum_rc=vsum_rc,
-            term_rc=term_rc,
-            bit_rc=tuple(bit_rc_list),
-            in_net=in_name,
-        )
+        by_ch[ch] = AdcChannelParasitics(in_rc=(in_r, in_c), in_net=in_name)
     return AdcSpefCheckResult(spef_path=spef_path, channels=by_ch, violations=tuple(violations))
 
 
 def format_parasitics_summary(parasitics: dict[int, AdcChannelParasitics]) -> str:
-    """Format a compact one-line summary of per-channel ADC SPEF parasitics."""
+    """Format a compact one-line summary of per-channel external ADC SPEF parasitics."""
     parts: list[str] = []
     for ch, p in sorted(parasitics.items()):
         label = p.in_net or f"ua[{ch}]"
         in_r, in_c = p.in_rc
-        vs_r, vs_c = p.vsum_rc
-        if p.bit_rc:
-            rs = p.drv_res_ohms
-            parts.append(
-                f"{label}={in_r:.1f}Ohm/{in_c:.3f}pF "
-                f"(vsum={vs_r:.1f}Ohm/{vs_c:.3f}pF, drv={min(rs):.1f}..{max(rs):.1f}Ohm)"
-            )
-        else:
-            parts.append(f"{label}={in_r:.1f}Ohm/{in_c:.3f}pF")
+        parts.append(f"{label}={in_r:.1f}Ohm/{in_c:.3f}pF")
     return ", ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# AMS & Eurorack d_cosim SPICE wrappers (wrapping self-contained macro directly)
+# ---------------------------------------------------------------------------
 
 
 def _subckt_lines(
@@ -423,56 +1002,12 @@ def _subckt_lines(
     subckt: str,
     cell_name: str,
     in_rc: tuple[float, float] = (0.0, 0.0),
-    vsum_rc: tuple[float, float] = (0.0, 0.0),
-    term_rc: tuple[float, float] = (0.0, 0.0),
-    bit_rc: tuple[tuple[float, float], ...] = (),
 ) -> list[str]:
-    """Emit AMS `.subckt`: `term in[0..bits-1]` (already inverted `u_r2r` pins) -> drivers -> R-2R -> comparator."""
-    in_pins = " ".join(f"in{b}" for b in range(bits))
-    if bits == BITS_8:
-        lines = [
-            f".subckt {subckt} term {in_pins} cmp adc_in vsum vdd vss",
-            # u_r2r.in is already ~step; clkbuf_20 buffers directly into r2r_ladder_8bit_sum.
-            f"X_TERM term drv_term vdd vdd vss vss {gf180.CLKBUF_20_CELL}",
-            *[f"X_B{b} in{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}" for b in range(bits)],
-        ]
-    else:
-        lines = [
-            f".subckt {subckt} term {in_pins} cmp adc_in vsum vdd vss",
-            # Linear inversion restores polarity before real BSIM3v3 clkinv_12 drivers (u_r2r.in = ~step).
-            "E_PRE_TERM term_inv_s vdd term vss -1.0",
-            "R_PRE_TERM term_inv_s term_inv 100",
-            f"X_TERM term_inv drv_term vdd vdd vss vss {gf180.CLKINV_12_CELL}",
-            *[f"E_PRE_B{b} in_inv_s{b} vdd in{b} vss -1.0" for b in range(bits)],
-            *[f"R_PRE_B{b} in_inv_s{b} in_inv{b} 100" for b in range(bits)],
-            *[
-                f"X_B{b} in_inv{b} drv{b} vdd vdd vss vss {gf180.CLKINV_12_CELL}"
-                for b in range(bits)
-            ],
-        ]
+    """Emit AMS `.subckt` wrapping self-contained `sc_adc_ramp_1ch_{4,8}b` + external pad/route RC."""
+    step_pins = " ".join(f"step{b}" for b in range(bits))
+    step_msb = " ".join(f"step{b}" for b in range(bits - 1, -1, -1))
+    lines = [f".subckt {subckt} {step_pins} cmp adc_in sum_in vdd vss"]
 
-    term_r, term_c = term_rc
-    term_node = "drv_term"
-    if term_r > 0.0 or term_c > 0.0:
-        if term_r > 0.0:
-            lines.append(f"R_DRV_TERM drv_term r2r_term {term_r:.4f}")
-            term_node = "r2r_term"
-        if term_c > 0.0:
-            lines.append(f"C_DRV_TERM {term_node} vss {term_c:.6f}p")
-
-    r2r_in_nodes: list[str] = []
-    for b in range(bits):
-        br, bc = bit_rc[b] if b < len(bit_rc) else (0.0, 0.0)
-        node = f"drv{b}"
-        if br > 0.0 or bc > 0.0:
-            if br > 0.0:
-                lines.append(f"R_DRV{b} drv{b} r2r_in{b} {br:.4f}")
-                node = f"r2r_in{b}"
-            if bc > 0.0:
-                lines.append(f"C_DRV{b} {node} vss {bc:.6f}p")
-        r2r_in_nodes.append(node)
-
-    # Pad capacitance + optional analog mux / post-PnR top-level route on sum_in.
     in_r, in_c = in_rc
     sum_in_node = "adc_in"
     if TT_MUX_R_OHM > 0:
@@ -486,56 +1021,26 @@ def _subckt_lines(
     if in_c > 0.0:
         lines.append(f"C_IN_ROUTE {sum_in_node} vss {in_c:.6f}p")
 
-    r2r_pins_msb = " ".join(r2r_in_nodes[b] for b in range(bits - 1, -1, -1))
-    lines.append(f"XR2R vss {term_node} {r2r_pins_msb} vsum {sum_in_node} {cell_name}")
-
-    vsum_r, vsum_c = vsum_rc
-    cmp_in_node = "vsum"
-    if vsum_r > 0.0:
-        lines.append(f"R_VSUM vsum vsum_cmp {vsum_r:.4f}")
-        cmp_in_node = "vsum_cmp"
-    if vsum_c > 0.0:
-        lines.append(f"C_VSUM {cmp_in_node} vss {vsum_c:.6f}p")
-
-    lines.append(f"X_TIEL cmp_lo vdd vdd vss vss {gf180.TIEL_CELL}")
-    lines.append(
-        f"X_CMP {cmp_in_node} {cmp_in_node} cmp_lo cmp_raw vdd vdd vss vss {gf180.AOI21_1_CELL}"
-    )
-    if bits == BITS_8:
-        lines += [
-            f"X_INV_CMP cmp_raw cmp_mid vdd vdd vss vss {gf180.INV_1_CELL}",
-            f"X_POST cmp_mid cmp vdd vdd vss vss {BUF_2_CELL}",
-        ]
-    else:
-        lines.append(f"X_POST cmp_raw cmp vdd vdd vss vss {gf180.INV_1_CELL}")
+    lines.append(f"R_SUM_PROBE {sum_in_node} sum_in 1m")
+    lines.append(f"XADC vdd vss {step_msb} sum_in cmp {cell_name}")
     lines.append(f".ends {subckt}")
     return lines
 
 
 def export_ams_spice(
-    r2r_ng_spice: Path,
+    adc_ng_spice: Path,
     bits: int = BITS,
     subckt: str | None = None,
     cell_name: str | None = None,
     route_rc: dict[int, AdcChannelParasitics] | None = None,
 ) -> str:
-    """Return ngspice `.subckt` wrapper for 4-bit or 8-bit ADC AMS co-simulation."""
+    """Return ngspice `.subckt` wrapper for 4-bit or 8-bit self-contained ADC AMS co-simulation."""
     default_cell, default_subckt = _adc_defaults(bits)[:2]
     resolved_subckt = default_subckt if subckt is None else subckt
     resolved_cell = default_cell if cell_name is None else cell_name
-    if bits == BITS_8:
-        header = (
-            f"* cocotbext-ams ADC wrapper: 9x clkbuf_20 + {resolved_cell} "
-            "+ aoi21_1 + inv_1 + buf_2 + route/mux RC"
-        )
-    else:
-        header = (
-            f"* cocotbext-ams ADC wrapper: 5x clkinv_12 + {resolved_cell} "
-            "+ aoi21_1 + inv_1 + route/mux RC"
-        )
     lines = [
-        header,
-        f".include {r2r_ng_spice.resolve()}",
+        f"* cocotbext-ams ADC wrapper: self-contained {resolved_cell} + external pad/route RC",
+        f".include {adc_ng_spice.resolve()}",
         "",
         *_subckt_lines(bits=bits, subckt=resolved_subckt, cell_name=resolved_cell),
     ]
@@ -548,9 +1053,6 @@ def export_ams_spice(
                     subckt=f"{resolved_subckt}_ch{ch}",
                     cell_name=resolved_cell,
                     in_rc=p.in_rc,
-                    vsum_rc=p.vsum_rc,
-                    term_rc=p.term_rc,
-                    bit_rc=p.bit_rc,
                 )
             )
     lines.append("")
@@ -564,59 +1066,15 @@ def export_cosim_spice(
     cell_name: str | None = None,
     route_rc: dict[int, AdcChannelParasitics] | None = None,
 ) -> str:
-    """Return ngspice `.subckt` wrappers for full-chip padring co-sim (`vdd vss s(bits-1)..s0 adc_in cmp`)."""
+    """Return ngspice `.subckt` per-channel wrappers for full-chip padring co-sim (`_ch0..N-1`)."""
     default_cell = _adc_defaults(bits)[0]
-    resolved_subckt = (
-        ("sc_adc_ramp_1ch_8b" if bits == BITS_8 else "sc_adc_ramp_1ch_4b")
-        if subckt is None
-        else subckt
-    )
+    resolved_subckt = default_cell if subckt is None else subckt
     resolved_cell = default_cell if cell_name is None else cell_name
     parasitics = route_rc or {}
     s_pins = " ".join(f"s{b}" for b in range(bits - 1, -1, -1))
 
     def _ch_lines(name: str, p: AdcChannelParasitics | None) -> list[str]:
-        if bits == BITS_8:
-            lines = [
-                f".SUBCKT {name} vdd vss {s_pins} adc_in cmp",
-                f"X_TIEL lo vdd vdd vss vss {gf180.TIEL_CELL}",
-                f"X_TERM lo drv_term vdd vdd vss vss {gf180.CLKBUF_20_CELL}",
-                *[f"X_PRE{b} s{b} pre{b} vdd vdd vss vss {CLKINV_4_CELL}" for b in range(bits)],
-                *[
-                    f"X_B{b} pre{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}"
-                    for b in range(bits)
-                ],
-            ]
-        else:
-            lines = [
-                f".SUBCKT {name} vdd vss {s_pins} adc_in cmp",
-                f"X_TIEH hi vdd vdd vss vss {gf180.TIEH_CELL}",
-                f"X_TERM hi drv_term vdd vdd vss vss {gf180.CLKINV_12_CELL}",
-                *[
-                    f"X_I{b} s{b} drv{b} vdd vdd vss vss {gf180.CLKINV_12_CELL}"
-                    for b in range(bits)
-                ],
-            ]
-        term_r, term_c = p.term_rc if p is not None else (0.0, 0.0)
-        term_node = "drv_term"
-        if term_r > 0.0:
-            lines.append(f"R_DRV_TERM drv_term r2r_term {term_r:.4f}")
-            term_node = "r2r_term"
-        if term_c > 0.0:
-            lines.append(f"C_DRV_TERM {term_node} vss {term_c:.6f}p")
-
-        r2r_in_nodes: list[str] = []
-        bit_rc = p.bit_rc if p is not None else ()
-        for b in range(bits):
-            br, bc = bit_rc[b] if b < len(bit_rc) else (0.0, 0.0)
-            node = f"drv{b}"
-            if br > 0.0:
-                lines.append(f"R_DRV{b} drv{b} r2r_in{b} {br:.4f}")
-                node = f"r2r_in{b}"
-            if bc > 0.0:
-                lines.append(f"C_DRV{b} {node} vss {bc:.6f}p")
-            r2r_in_nodes.append(node)
-
+        lines = [f".SUBCKT {name} vdd vss {s_pins} adc_in cmp"]
         in_r, in_c = p.in_rc if p is not None else (0.0, 0.0)
         sum_in_node = "adc_in"
         if in_r > 0.0:
@@ -624,48 +1082,13 @@ def export_cosim_spice(
             sum_in_node = "sum_in_int"
         if in_c > 0.0:
             lines.append(f"C_IN_ROUTE {sum_in_node} vss {in_c:.6f}p")
-
-        r2r_pins_msb = " ".join(r2r_in_nodes[b] for b in range(bits - 1, -1, -1))
-        lines.append(f"XR2R vss {term_node} {r2r_pins_msb} vsum {sum_in_node} {resolved_cell}")
-
-        vsum_r, vsum_c = p.vsum_rc if p is not None else (0.0, 0.0)
-        cmp_in_node = "vsum"
-        if vsum_r > 0.0:
-            lines.append(f"R_VSUM vsum vsum_cmp {vsum_r:.4f}")
-            cmp_in_node = "vsum_cmp"
-        if vsum_c > 0.0:
-            lines.append(f"C_VSUM {cmp_in_node} vss {vsum_c:.6f}p")
-
-        lines.append(
-            f"X_TIEL_C cmp_lo vdd vdd vss vss {gf180.TIEL_CELL}"
-            if bits == BITS_8
-            else f"X_TIEL cmp_lo vdd vdd vss vss {gf180.TIEL_CELL}"
-        )
-        lines.append(
-            f"X_CMP {cmp_in_node} {cmp_in_node} cmp_lo cmp_raw vdd vdd vss vss {gf180.AOI21_1_CELL}"
-        )
-        if bits == BITS_8:
-            lines += [
-                f"X_INV_CMP cmp_raw cmp_mid vdd vdd vss vss {gf180.INV_1_CELL}",
-                f"X_POST cmp_mid cmp vdd vdd vss vss {BUF_2_CELL}",
-            ]
-        else:
-            lines.append(f"X_POST cmp_raw cmp vdd vdd vss vss {gf180.INV_1_CELL}")
+        lines.append(f"XADC vdd vss {s_pins} {sum_in_node} cmp {resolved_cell}")
         lines.append(f".ENDS {name}")
         return lines
 
-    if bits == BITS_8:
-        header = (
-            f"* Eurorack padring 8-bit ADC wrappers: {bits}x {CLKINV_4_CELL} + "
-            f"{bits + 1}x {gf180.CLKBUF_20_CELL} + {resolved_cell} + "
-            "aoi21_1 + inv_1 + buf_2 (+ optional SPEF RC)"
-        )
-    else:
-        header = (
-            f"* Eurorack padring ADC wrappers: {bits + 1}x {gf180.CLKINV_12_CELL} + "
-            f"{resolved_cell} + aoi21_1 + inv_1 (+ optional SPEF RC)"
-        )
-    out_lines = [header, *_ch_lines(resolved_subckt, None)]
+    out_lines = [
+        f"* Eurorack padring {bits}-bit ADC wrappers: self-contained {resolved_cell} (+ optional SPEF RC)"
+    ]
     for ch in range(channels):
         out_lines.append("")
         out_lines.extend(_ch_lines(f"{resolved_subckt}_ch{ch}", parasitics.get(ch)))
@@ -675,21 +1098,21 @@ def export_cosim_spice(
 
 def prepare_ams_spice(
     out_dir: Path,
-    r2r_spice: Path,
+    adc_spice: Path,
     route_rc: dict[int, AdcChannelParasitics] | None = None,
     tech=gf180,
     *,
     bits: int = BITS,
 ) -> Path:
-    """Emit ngspice-ready `r2r_ladder_{4,8}bit_sum` + AMS subckt wrapper in `out_dir`."""
+    """Emit ngspice-ready `sc_adc_ramp_1ch_{4,8}b` + AMS subckt wrapper in `out_dir`."""
     cell_name, ams_subckt = _adc_defaults(bits)[:2]
     out_dir.mkdir(parents=True, exist_ok=True)
-    r2r_ng = out_dir / f"{cell_name}_ngspice.cir"
-    r2r_ng.write_text(analog.spice_to_ngspice(r2r_spice, tech=tech))
+    adc_ng = out_dir / f"{cell_name}_ngspice.cir"
+    adc_ng.write_text(analog.spice_to_ngspice(adc_spice, tech=tech))
     wrapper = out_dir / f"{ams_subckt}.spice"
     wrapper.write_text(
         export_ams_spice(
-            r2r_ng,
+            adc_ng,
             bits=bits,
             subckt=ams_subckt,
             cell_name=cell_name,
@@ -713,10 +1136,9 @@ def trip_sweep_netlist(
     n_steps = (1 << BITS) - 1
     inst_lines: list[str] = []
     for step in range(n_steps):
-        inv_code = ((1 << BITS) - 1) ^ step
-        bits_str = " ".join("vhi" if (inv_code >> b) & 1 else "vlo" for b in range(BITS))
+        bits_str = " ".join("vhi" if (step >> b) & 1 else "vlo" for b in range(BITS))
         inst_lines.append(
-            f"XADC_{step} vlo {bits_str} cmp_{step} adc_in vsum_{step} vdd vss {subckt}"
+            f"XADC_{step} {bits_str} cmp_{step} adc_in sum_in_{step} vdd vss {subckt}"
         )
     save_line = ".save v(adc_in) " + " ".join(f"v(cmp_{k})" for k in range(n_steps))
     return [
@@ -737,7 +1159,7 @@ def trip_sweep_netlist(
 
 
 def measure_trip_points(
-    r2r_spice: Path,
+    adc_spice: Path,
     vdd: float = 3.3,
     corner: str = "typical",
     rcorner: str = "res_typical",
@@ -758,7 +1180,7 @@ def measure_trip_points(
         else AMS_SUBCKT
     )
     with tempfile.TemporaryDirectory(prefix="adc_trip_") as tmp:
-        wrapper = prepare_ams_spice(Path(tmp), r2r_spice, route_rc=route_rc, tech=tech)
+        wrapper = prepare_ams_spice(Path(tmp), adc_spice, route_rc=route_rc, tech=tech)
         lines = trip_sweep_netlist(
             wrapper,
             vdd=vdd,
@@ -827,7 +1249,7 @@ def ams_block(
     *,
     bits: int = BITS,
 ):
-    """Build a `cocotbext-ams` `AnalogBlock` binding a 4-bit or 8-bit `u_r2r` handle."""
+    """Build a `cocotbext-ams` `AnalogBlock` binding a self-contained `sc_adc_ramp_1ch_{4,8}b` handle."""
     from cocotbext.ams import AnalogBlock, DigitalPin
 
     resolved_subckt = _adc_defaults(bits)[1] if subckt is None else subckt
@@ -836,12 +1258,11 @@ def ams_block(
         spice_file=wrapper_spice,
         subcircuit=resolved_subckt,
         digital_pins={
-            "term": DigitalPin(direction="input", width=1, vdd=vdd, vss=0.0),
-            "in": DigitalPin(direction="input", width=bits, vdd=vdd, vss=0.0),
+            "step": DigitalPin(direction="input", width=bits, vdd=vdd, vss=0.0),
             "cmp": DigitalPin(direction="output", width=1, vdd=vdd, vss=0.0),
         },
         analog_inputs={"adc_in": initial_vin},
-        analog_outputs=["vsum"],
+        analog_outputs=["sum_in"],
         vdd=vdd,
         vss=0.0,
         tran_step=tran_step,
@@ -855,66 +1276,98 @@ def ams_block(
     )
 
 
-def _extract_sc_subckts(sc_spice_text: str, target_cells: Iterable[str]) -> str:
-    """Extract only `target_cells` `.subckt ... .ends` definitions for faster ngspice startup."""
-    targets = {c.lower() for c in target_cells}
-    out_lines: list[str] = []
-    keep = False
-    found: set[str] = set()
-    for line in sc_spice_text.splitlines():
+# ---------------------------------------------------------------------------
+# 8-bit self-contained ADC ngspice PVT, transient & Monte Carlo verification
+# ---------------------------------------------------------------------------
+
+
+def _find_vsum_node(ng_spice_text: str, tech=gf180) -> str:
+    """Locate the internal summing node connected to `adc_in` via `ppolyf_u_1k_6p0`.
+
+    Traverses non-`R_FLT` parasitic metal `R` edges starting from `adc_in` (BFS) so Magic
+    `extresist` netlists where `adc_in` is separated from the summing resistor by parasitic
+    routing resistors (e.g. `R117 adc_in adc_in.t0 15.64`) resolve the summing node reliably.
+    """
+    res_pat = re.escape(tech.RES_MODEL)
+    par_adj: dict[str, set[str]] = {}
+    poly_res: list[tuple[str, str]] = []
+    for line in analog._unfold_spice_lines(ng_spice_text):
         stripped = line.strip()
-        lower = stripped.lower()
-        if lower.startswith(".subckt "):
-            parts = stripped.split()
-            name = parts[1].lower() if len(parts) >= 2 else ""
-            if name in targets:
-                keep = True
-                found.add(name)
-                out_lines.append(line)
-            else:
-                keep = False
-        elif keep:
-            out_lines.append(line)
-            if lower.startswith(".ends"):
-                keep = False
-                out_lines.append("")
-    missing = sorted(targets - found)
-    assert not missing, f"Missing expected stdcell subcircuits in PDK SPICE: {missing}"
-    return "\n".join(out_lines) + "\n"
+        if not stripped or stripped.startswith(("*", ".", "+")):
+            continue
+        if re.match(r"^[XR]\S+", stripped, re.I) and re.search(rf"\b{res_pat}\b", stripped, re.I):
+            toks = stripped.split()
+            if len(toks) >= 5:
+                poly_res.append((toks[1], toks[2]))
+            continue
+        if re.match(r"^R(?!_FLT\d+\b)\S+\s+\S+\s+\S+\s+", stripped, re.I):
+            toks = stripped.split()
+            if len(toks) >= 4:
+                n1_l, n2_l = toks[1].lower(), toks[2].lower()
+                par_adj.setdefault(n1_l, set()).add(n2_l)
+                par_adj.setdefault(n2_l, set()).add(n1_l)
+
+    adc_in_nodes = {"adc_in"}
+    queue = ["adc_in"]
+    while queue:
+        cur = queue.pop()
+        for nxt in par_adj.get(cur, ()):
+            if nxt not in adc_in_nodes:
+                adc_in_nodes.add(nxt)
+                queue.append(nxt)
+
+    for n1, n2 in poly_res:
+        n1_in = n1.lower() in adc_in_nodes
+        n2_in = n2.lower() in adc_in_nodes
+        if n1_in and not n2_in:
+            return n2
+        if n2_in and not n1_in:
+            return n1
+    raise RuntimeError(
+        f"Could not locate summing node connected to `adc_in` via {tech.RES_MODEL} in ADC netlist"
+    )
 
 
-def _vm_3stg_deck(vdd: float) -> str:
-    vlo = 0.30 * vdd
-    vhi = 0.70 * vdd
+def _vm_8b_insitu_deck(vdd: float, vsum_node: str, *, cell_name: str = CELL_NAME_8B) -> str:
+    """Measure in-situ 3-stage comparator threshold `V_M = v(xadc.<vsum>)` on sealed macro."""
+    # Hold step = 8'h7F (0111_1111) so v_dac ~= VDD/2; bracket [0.20*VDD, 0.80*VDD] covers all
+    # PVT extremes (sf/fs V_M in [0.36*VDD, 0.58*VDD]) in ~64 DC points (4.5x faster on RC PEX).
+    vlo = 0.20 * vdd
+    vhi = 0.80 * vdd
+    step_c = 0.03 * vdd
+    pad_m = 0.035 * vdd
+    step_m = 0.003 * vdd
+    pad_f = 0.0036 * vdd
+    step_f = 0.0002 * vdd
+    s_pins = "vlo vhi vhi vhi vhi vhi vhi vhi"
     return "\n".join(
         [
-            "* Standalone 16-FET 3-stage comparator threshold V_M (tiel -> aoi21_1 -> inv_1 -> buf_2)",
+            "* In-situ 3-stage comparator threshold V_M on sealed sc_adc_ramp_1ch_8b",
             ".include env.spice",
             f"VDD vdd 0 {vdd}",
             "VSS vss 0 0.0",
-            "VSUM_T vsum_t 0 0.0",
-            f"X_TIEL_C cmp_lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_CMP vsum_t vsum_t cmp_lo cmp_raw vdd vdd vss vss {gf180.AOI21_1_CELL}",
-            f"X_INV_CMP cmp_raw cmp_mid vdd vdd vss vss {gf180.INV_1_CELL}",
-            f"X_POST cmp_mid cmp_out vdd vdd vss vss {BUF_2_CELL}",
-            ".options klu reltol=1e-4 vntol=1e-5 abstol=1e-10",
+            f"VHI vhi 0 {vdd}",
+            "VLO vlo 0 0.0",
+            "VADC adc_in 0 0.0",
+            f"XADC vdd vss {s_pins} adc_in cmp_out {cell_name}",
+            ".options klu reltol=1e-3 vntol=1e-4 abstol=1e-9",
             ".control",
             f"let vmid_v = {vdd} / 2",
             "set vmid = $&vmid_v",
-            f"dc VSUM_T {vlo:.3f} {vhi:.3f} 0.050",
-            "meas dc vm0 FIND v(vsum_t) WHEN v(cmp_out)=$vmid",
-            "let vlo_f = vm0 - 0.055",
-            "let vhi_f = vm0 + 0.055",
+            f"dc VADC {vlo:.3f} {vhi:.3f} {step_c:.4f}",
+            "meas dc vin0 FIND v(adc_in) WHEN v(cmp_out)=$vmid",
+            f"let vlo_f = vin0 - {pad_m:.4f}",
+            f"let vhi_f = vin0 + {pad_m:.4f}",
             "set vlo_s = $&vlo_f",
             "set vhi_s = $&vhi_f",
-            "dc VSUM_T $vlo_s $vhi_s 0.005",
-            "meas dc vm1 FIND v(vsum_t) WHEN v(cmp_out)=$vmid",
-            "let vlo_ff = vm1 - 0.015",
-            "let vhi_ff = vm1 + 0.015",
+            f"dc VADC $vlo_s $vhi_s {step_m:.4f}",
+            "meas dc vin1 FIND v(adc_in) WHEN v(cmp_out)=$vmid",
+            f"let vlo_ff = vin1 - {pad_f:.4f}",
+            f"let vhi_ff = vin1 + {pad_f:.4f}",
             "set vlo_ss = $&vlo_ff",
             "set vhi_ss = $&vhi_ff",
-            "dc VSUM_T $vlo_ss $vhi_ss 0.0005",
-            "meas dc vm FIND v(vsum_t) WHEN v(cmp_out)=$vmid",
+            f"dc VADC $vlo_ss $vhi_ss {step_f:.4f}",
+            f"meas dc vm FIND v(xadc.{vsum_node}) WHEN v(cmp_out)=$vmid",
             "echo $&vm > vm.dat",
             "quit",
             ".endc",
@@ -924,19 +1377,22 @@ def _vm_3stg_deck(vdd: float) -> str:
     )
 
 
-def _alpha_8b_deck(vdd: float, *, cell_name: str = CELL_NAME_8B) -> str:
-    """1-point DC op deck measuring exact summing gain `alpha = d(vsum)/d(adc_in)`."""
+def _alpha_8b_deck(vdd: float, vsum_node: str, *, cell_name: str = CELL_NAME_8B) -> str:
+    """1-point DC op deck measuring exact summing gain `alpha = d(vsum)/d(adc_in)` on sealed macro."""
+    s_pins = "vlo vhi vhi vhi vhi vhi vhi vhi"
     return "\n".join(
         [
-            "* 1-point op summing gain alpha = d(vsum)/d(adc_in)",
+            "* 1-point op summing gain alpha = d(vsum)/d(adc_in) on sealed sc_adc_ramp_1ch_8b",
             ".include env.spice",
             f"VDD vdd 0 {vdd}",
             "VSS vss 0 0.0",
-            f"XR2R_G1 vss vss vss vdd vdd vdd vdd vdd vdd vdd vsum_g1 vdd {cell_name}",
-            f"XR2R_G0 vss vss vss vdd vdd vdd vdd vdd vdd vdd vsum_g0 vss {cell_name}",
+            f"VHI vhi 0 {vdd}",
+            "VLO vlo 0 0.0",
+            f"XADC_G1 vdd vss {s_pins} vdd cmp_g1 {cell_name}",
+            f"XADC_G0 vdd vss {s_pins} vss cmp_g0 {cell_name}",
             ".control",
             "op",
-            f"let alpha_v = (v(vsum_g1) - v(vsum_g0)) / {vdd}",
+            f"let alpha_v = (v(xadc_g1.{vsum_node}) - v(xadc_g0.{vsum_node})) / {vdd}",
             "echo $&alpha_v > alpha.dat",
             "quit",
             ".endc",
@@ -949,41 +1405,36 @@ def _alpha_8b_deck(vdd: float, *, cell_name: str = CELL_NAME_8B) -> str:
 def _openloop_8b_deck(
     vdd: float,
     vm_v: float,
+    vsum_node: str,
     *,
     cell_name: str = CELL_NAME_8B,
     reltol: float = 3e-3,
     vntol: float = 5e-4,
     abstol: float = 1e-8,
 ) -> str:
-    """Open-loop 255-code 8-bit ADC deck driven at V_est(k) ~= V_trip(k) (zero feedback stalls)."""
+    """Open-loop 255-code 8-bit ADC deck driven at V_est(k) ~= V_trip(k) on sealed macro."""
     b_lines = [
-        f"B_D{b} d{b} 0 V = (floor(floor(v(vcode)+0.5)/{1 << b}) "
-        f"- 2*floor(floor(v(vcode)+0.5)/{1 << (b + 1)})) > 0.5 ? 0.0 : v(vdd)"
+        f"B_S{b} s{b} 0 V = (floor(floor(v(vcode)+0.5)/{1 << b}) "
+        f"- 2*floor(floor(v(vcode)+0.5)/{1 << (b + 1)})) > 0.5 ? v(vdd) : 0.0"
         for b in range(BITS_8)
     ]
-    buf_lines = [
-        f"X_B{b} d{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}" for b in range(BITS_8)
-    ]
-    drv_msb = " ".join(f"drv{b}" for b in range(BITS_8 - 1, -1, -1))
+    s_msb = " ".join(f"s{b}" for b in range(BITS_8 - 1, -1, -1))
     v_offset = 2.0 * vm_v - vdd
     return "\n".join(
         [
-            "* Open-loop operating-point linearized 255-code 8-bit summing ADC sweep",
+            "* Open-loop operating-point linearized 255-code sweep on sealed sc_adc_ramp_1ch_8b",
             ".include env.spice",
             f"VDD vdd 0 {vdd}",
             "VSS vss 0 0.0",
             "VCODE vcode 0 0.0",
             *b_lines,
-            f"X_TIEL lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_TERM lo drv_term vdd vdd vss vss {gf180.CLKBUF_20_CELL}",
-            *buf_lines,
             f"B_VIN adc_in 0 V = {v_offset:.9f} + {vdd} * v(vcode) / 255.0",
-            f"XR2R vss drv_term {drv_msb} vsum adc_in {cell_name}",
+            f"XADC vdd vss {s_msb} adc_in cmp_out {cell_name}",
             f".options klu reltol={reltol} vntol={vntol} abstol={abstol}",
             ".control",
             "set wr_singlescale",
             "dc VCODE 0 254 1",
-            "wrdata out.dat v(vsum) v(adc_in)",
+            f"wrdata out.dat v(xadc.{vsum_node}) v(adc_in)",
             "quit",
             ".endc",
             ".end",
@@ -995,54 +1446,36 @@ def _openloop_8b_deck(
 def _servo_8b_deck(
     vdd: float,
     vm_v: float,
+    vsum_node: str,
     *,
     cell_name: str = CELL_NAME_8B,
-    include_pre_inv: bool = True,
     reltol: float = 1e-4,
     vntol: float = 1e-5,
     abstol: float = 1e-10,
 ) -> str:
-    if include_pre_inv:
-        b_lines = [
-            f"B_S{b} s{b} 0 V = (floor(floor(v(vcode)+0.5)/{1 << b}) "
-            f"- 2*floor(floor(v(vcode)+0.5)/{1 << (b + 1)})) > 0.5 ? v(vdd) : 0.0"
-            for b in range(BITS_8)
-        ]
-        pre_lines = [f"X_PRE{b} s{b} pre{b} vdd vdd vss vss {CLKINV_4_CELL}" for b in range(BITS_8)]
-        buf_lines = [
-            f"X_B{b} pre{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}" for b in range(BITS_8)
-        ]
-    else:
-        b_lines = [
-            f"B_D{b} d{b} 0 V = (floor(floor(v(vcode)+0.5)/{1 << b}) "
-            f"- 2*floor(floor(v(vcode)+0.5)/{1 << (b + 1)})) > 0.5 ? 0.0 : v(vdd)"
-            for b in range(BITS_8)
-        ]
-        pre_lines = []
-        buf_lines = [
-            f"X_B{b} d{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}" for b in range(BITS_8)
-        ]
-    drv_msb = " ".join(f"drv{b}" for b in range(BITS_8 - 1, -1, -1))
+    """Exact 256-code linear vsum-servo sweep on sealed `sc_adc_ramp_1ch_8b`."""
+    b_lines = [
+        f"B_S{b} s{b} 0 V = (floor(floor(v(vcode)+0.5)/{1 << b}) "
+        f"- 2*floor(floor(v(vcode)+0.5)/{1 << (b + 1)})) > 0.5 ? v(vdd) : 0.0"
+        for b in range(BITS_8)
+    ]
+    s_msb = " ".join(f"s{b}" for b in range(BITS_8 - 1, -1, -1))
     return "\n".join(
         [
-            "* Exact 256-code linear vsum-servo sweep on 8-bit summing ADC",
+            "* Exact 256-code linear vsum-servo sweep on sealed sc_adc_ramp_1ch_8b",
             ".include env.spice",
             f"VDD vdd 0 {vdd}",
             "VSS vss 0 0.0",
             f"VREF vref 0 {vm_v:.9f}",
             "VCODE vcode 0 0.0",
             *b_lines,
-            f"X_TIEL lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_TERM lo drv_term vdd vdd vss vss {gf180.CLKBUF_20_CELL}",
-            *pre_lines,
-            *buf_lines,
-            f"XR2R vss drv_term {drv_msb} vsum adc_in {cell_name}",
-            "E_SERVO adc_in 0 vref vsum 1e5",
+            f"XADC vdd vss {s_msb} adc_in cmp_out {cell_name}",
+            f"E_SERVO adc_in 0 vref xadc.{vsum_node} 1e5",
             f".options klu reltol={reltol} vntol={vntol} abstol={abstol}",
             ".control",
             "set wr_singlescale",
             "dc VCODE 0 255 1",
-            "wrdata out.dat v(adc_in) v(vsum)",
+            f"wrdata out.dat v(adc_in) v(xadc.{vsum_node})",
             "quit",
             ".endc",
             ".end",
@@ -1052,26 +1485,14 @@ def _servo_8b_deck(
 
 
 def _standby_8b_deck(vdd: float, *, cell_name: str = CELL_NAME_8B) -> str:
-    pre_lines = [f"X_PRE{b} vdd pre{b} vdd vdd vss vss {CLKINV_4_CELL}" for b in range(BITS_8)]
-    buf_lines = [
-        f"X_B{b} pre{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}" for b in range(BITS_8)
-    ]
-    drv_msb = " ".join(f"drv{b}" for b in range(BITS_8 - 1, -1, -1))
+    s_all_hi = " ".join(["vdd"] * BITS_8)
     return "\n".join(
         [
-            "* Full 8-bit ADC channel standby leakage at step=8'hFF, adc_in=0V",
+            "* Full 8-bit ADC macro standby leakage at step=8'hFF, adc_in=0V",
             ".include env.spice",
             f"VDD vdd 0 {vdd}",
             "VSS vss 0 0.0",
-            f"X_TIEL lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_TERM lo drv_term vdd vdd vss vss {gf180.CLKBUF_20_CELL}",
-            *pre_lines,
-            *buf_lines,
-            f"XR2R vss drv_term {drv_msb} vsum vss {cell_name}",
-            f"X_TIEL_C cmp_lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_CMP vsum vsum cmp_lo cmp_raw vdd vdd vss vss {gf180.AOI21_1_CELL}",
-            f"X_INV_CMP cmp_raw cmp_mid vdd vdd vss vss {gf180.INV_1_CELL}",
-            f"X_POST cmp_mid cmp_out vdd vdd vss vss {BUF_2_CELL}",
+            f"XADC vdd vss {s_all_hi} vss cmp_out {cell_name}",
             ".options klu reltol=1e-4 vntol=1e-5 abstol=1e-12",
             ".control",
             "op",
@@ -1091,39 +1512,21 @@ def _tran_8b_deck(
     vin: float,
     *,
     cell_name: str = CELL_NAME_8B,
-    c_vsum_pf: float = 0.5,
 ) -> str:
-    # Step 127 (0111_1111) -> 128 (1000_0000) at t=500ns with 2ns edges.
-    # Synchronous s7/s6..0 transitions through clkinv_4 -> clkbuf_20 produce ~2.1-2.7 ns
-    # settling (via clkinv_4 NMOS/PMOS skew), whereas pure RC-limited / worst-case skew
-    # settling is 10-22 ns (>135x margin inside the 3,125 ns 320 kHz ramp step).
     step_pulses = [
         f"VS7 s7 0 PULSE(0.0 {vdd} 500n 2n 2n 5u 10u)",
         *[f"VS{b} s{b} 0 PULSE({vdd} 0.0 500n 2n 2n 5u 10u)" for b in range(6, -1, -1)],
     ]
-    pre_lines = [f"X_PRE{b} s{b} pre{b} vdd vdd vss vss {CLKINV_4_CELL}" for b in range(BITS_8)]
-    buf_lines = [
-        f"X_B{b} pre{b} drv{b} vdd vdd vss vss {gf180.CLKBUF_20_CELL}" for b in range(BITS_8)
-    ]
-    drv_msb = " ".join(f"drv{b}" for b in range(BITS_8 - 1, -1, -1))
+    s_msb = " ".join(f"s{b}" for b in range(BITS_8 - 1, -1, -1))
     return "\n".join(
         [
-            "* Worst-case 8-bit major-carry (127->128) -0.5 LSB transient settling (3-stage comparator)",
+            "* Worst-case 8-bit major-carry (127->128) -0.5 LSB transient settling on sealed macro",
             ".include env.spice",
             f"VDD vdd 0 {vdd}",
             "VSS vss 0 0.0",
             f"VADC adc_in 0 {vin:.9f}",
             *step_pulses,
-            f"X_TIEL lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_TERM lo drv_term vdd vdd vss vss {gf180.CLKBUF_20_CELL}",
-            *pre_lines,
-            *buf_lines,
-            f"XR2R vss drv_term {drv_msb} vsum adc_in {cell_name}",
-            f"CVSUM vsum vss {c_vsum_pf}p",
-            f"X_TIEL_C cmp_lo vdd vdd vss vss {gf180.TIEL_CELL}",
-            f"X_CMP vsum vsum cmp_lo cmp_raw vdd vdd vss vss {gf180.AOI21_1_CELL}",
-            f"X_INV_CMP cmp_raw cmp_mid vdd vdd vss vss {gf180.INV_1_CELL}",
-            f"X_POST cmp_mid cmp_out vdd vdd vss vss {BUF_2_CELL}",
+            f"XADC vdd vss {s_msb} adc_in cmp_out {cell_name}",
             ".options klu method=gear reltol=1e-4",
             ".control",
             "tran 5n 2500n",
@@ -1141,7 +1544,7 @@ def _tran_8b_deck(
     )
 
 
-def _run_ngspice_batch(td: Path, deck_name: str, expected_out: str, timeout: int = 300) -> Path:
+def _run_ngspice_batch(td: Path, deck_name: str, expected_out: str, timeout: int = 600) -> Path:
     res = subprocess.run(
         ["ngspice", "-b", deck_name],
         cwd=td,
@@ -1161,7 +1564,7 @@ def _run_ngspice_batch(td: Path, deck_name: str, expected_out: str, timeout: int
 
 def _setup_8b_sim_dir(
     td: Path,
-    r2r_text: str,
+    adc_text: str,
     sc_text: str,
     corner: str,
     rcorner: str,
@@ -1170,12 +1573,12 @@ def _setup_8b_sim_dir(
     extra_env_lines: tuple[str, ...] = (),
 ) -> None:
     (td / ".spiceinit").write_text("\n".join(gf180.NGSPICE_INIT_COMMANDS) + "\n", encoding="utf-8")
-    (td / "r2r.cir").write_text(r2r_text, encoding="utf-8")
+    (td / "adc8.cir").write_text(adc_text, encoding="utf-8")
     (td / "sc.spice").write_text(sc_text, encoding="utf-8")
     env_text = analog.ngspice_env(
         corner,
         rcorner,
-        includes=[td / "r2r.cir"],
+        includes=[td / "adc8.cir"],
         vdd=vdd,
         temp=temp,
         sc_spice_override=td / "sc.spice",
@@ -1185,7 +1588,7 @@ def _setup_8b_sim_dir(
 
 
 def _run_adc_8b_dc(
-    r2r_text: str,
+    adc_text: str,
     sc_text: str,
     corner: str,
     rcorner: str,
@@ -1193,43 +1596,49 @@ def _run_adc_8b_dc(
     temp: float,
     *,
     measure_standby: bool = False,
-    include_pre_inv: bool = True,
-    reltol: float = 1e-4,
-    vntol: float = 1e-5,
-    abstol: float = 1e-10,
+    reltol: float = 3e-3,
+    vntol: float = 5e-4,
+    abstol: float = 1e-8,
     extra_env_lines: tuple[str, ...] = (),
 ) -> tuple[list[float], float, float | None]:
+    vsum_node = _find_vsum_node(adc_text)
     with tempfile.TemporaryDirectory(prefix="adc8b_dc_") as tmp:
         td = Path(tmp)
         _setup_8b_sim_dir(
-            td, r2r_text, sc_text, corner, rcorner, vdd, temp, extra_env_lines=extra_env_lines
+            td, adc_text, sc_text, corner, rcorner, vdd, temp, extra_env_lines=extra_env_lines
         )
 
-        # Deck 1: standalone 16-FET 3-stage comparator threshold V_M.
-        (td / "vm.spice").write_text(_vm_3stg_deck(vdd), encoding="utf-8")
+        # Deck 1: in-situ 3-stage comparator threshold V_M on sealed macro.
+        (td / "vm.spice").write_text(_vm_8b_insitu_deck(vdd, vsum_node), encoding="utf-8")
         vm_path = _run_ngspice_batch(td, "vm.spice", "vm.dat")
         vm_v = float(vm_path.read_text(encoding="utf-8").strip().split()[0])
 
-        # Deck 2: 256-code linear vsum-servo sweep using measured 3-stage V_M.
-        (td / "servo.spice").write_text(
-            _servo_8b_deck(
+        # Deck 2: exact 1-point summing gain alpha = d(vsum)/d(adc_in).
+        (td / "alpha.spice").write_text(_alpha_8b_deck(vdd, vsum_node), encoding="utf-8")
+        alpha_path = _run_ngspice_batch(td, "alpha.spice", "alpha.dat")
+        alpha = float(alpha_path.read_text(encoding="utf-8").strip().split()[0])
+
+        # Deck 3: stall-free 255-code open-loop operating-point linearized sweep
+        # (matches closed-loop E_SERVO to <= 0.0002 LSB while avoiding RC-mesh feedback stalls).
+        (td / "lad.spice").write_text(
+            _openloop_8b_deck(
                 vdd,
                 vm_v,
-                include_pre_inv=include_pre_inv,
+                vsum_node,
                 reltol=reltol,
                 vntol=vntol,
                 abstol=abstol,
             ),
             encoding="utf-8",
         )
-        out_path = _run_ngspice_batch(td, "servo.spice", "out.dat")
-        trips_all: list[float] = []
+        out_path = _run_ngspice_batch(td, "lad.spice", "out.dat")
+        trips: list[float] = []
         for line in out_path.read_text(encoding="utf-8").splitlines():
             parts = line.split()
-            if len(parts) >= 2:
-                trips_all.append(float(parts[1]))
-        assert len(trips_all) == 256, f"Expected 256 sweep points, got {len(trips_all)}"
-        trips = trips_all[:255]
+            if len(parts) >= 3:
+                vsum, v_est = float(parts[1]), float(parts[2])
+                trips.append(v_est + (vm_v - vsum) / alpha)
+        assert len(trips) == 255, f"Expected 255 sweep points, got {len(trips)}"
 
         i_off_na: float | None = None
         if measure_standby:
@@ -1246,7 +1655,7 @@ def _run_adc_8b_dc(
 
 
 def _run_adc_8b_mc_dc(
-    r2r_text: str,
+    adc_text: str,
     sc_text: str,
     corner: str,
     rcorner: str,
@@ -1255,21 +1664,22 @@ def _run_adc_8b_mc_dc(
     *,
     extra_env_lines: tuple[str, ...] = (),
 ) -> tuple[list[float], float]:
-    """Fast stall-free 2-deck 8-bit MC solver: 3-stage V_M + alpha, then open-loop V_est(k)."""
+    """Fast stall-free 3-deck 8-bit MC solver on sealed macro: in-situ V_M + alpha + open-loop."""
+    vsum_node = _find_vsum_node(adc_text)
     with tempfile.TemporaryDirectory(prefix="adc8b_mc_") as tmp:
         td = Path(tmp)
         _setup_8b_sim_dir(
-            td, r2r_text, sc_text, corner, rcorner, vdd, temp, extra_env_lines=extra_env_lines
+            td, adc_text, sc_text, corner, rcorner, vdd, temp, extra_env_lines=extra_env_lines
         )
-        (td / "vm.spice").write_text(_vm_3stg_deck(vdd), encoding="utf-8")
+        (td / "vm.spice").write_text(_vm_8b_insitu_deck(vdd, vsum_node), encoding="utf-8")
         vm_path = _run_ngspice_batch(td, "vm.spice", "vm.dat")
         vm_v = float(vm_path.read_text(encoding="utf-8").strip().split()[0])
 
-        (td / "alpha.spice").write_text(_alpha_8b_deck(vdd), encoding="utf-8")
+        (td / "alpha.spice").write_text(_alpha_8b_deck(vdd, vsum_node), encoding="utf-8")
         alpha_path = _run_ngspice_batch(td, "alpha.spice", "alpha.dat")
         alpha = float(alpha_path.read_text(encoding="utf-8").strip().split()[0])
 
-        (td / "lad.spice").write_text(_openloop_8b_deck(vdd, vm_v), encoding="utf-8")
+        (td / "lad.spice").write_text(_openloop_8b_deck(vdd, vm_v, vsum_node), encoding="utf-8")
         out_path = _run_ngspice_batch(td, "lad.spice", "out.dat")
         trips_all: list[float] = []
         for line in out_path.read_text(encoding="utf-8").splitlines():
@@ -1286,14 +1696,15 @@ def simulate_adc_8b_transient(
     corner_results: list[AdcCornerResult] | None = None,
     *,
     corners: tuple[tuple[str, str, float, float], ...] = TRAN_CORNERS_8B,
-    c_vsum_pf: float = 0.5,
 ) -> list[AdcTranResult]:
-    """Run worst-case major-carry `127 -> 128` `-0.5 LSB` transient settling checks (3-stage cmp)."""
+    """Run worst-case major-carry `127 -> 128` `-0.5 LSB` transient settling checks on sealed macro."""
     if not corners:
         return []
-    r2r_text = analog.spice_to_ngspice(spice)
+    adc_text = analog.spice_to_ngspice(spice)
     _, _, sc_spice_path = gf180.ngspice_pdk_files()
-    sc_subset = _extract_sc_subckts(sc_spice_path.read_text(encoding="utf-8"), ADC_8B_TARGET_CELLS)
+    sc_subset = gf180.extract_sc_subckts(
+        sc_spice_path.read_text(encoding="utf-8"), ADC_8B_TARGET_CELLS
+    )
     by_key = (
         {(r.corner, r.rcorner, r.vdd, r.temp): r for r in corner_results}
         if corner_results is not None
@@ -1306,14 +1717,12 @@ def simulate_adc_8b_transient(
         if dc_res is not None:
             trips = list(dc_res.trips)
         else:
-            trips, _, _ = _run_adc_8b_dc(r2r_text, sc_subset, corner, rcorner, vdd, temp)
+            trips, _, _ = _run_adc_8b_dc(adc_text, sc_subset, corner, rcorner, vdd, temp)
         vin = 0.5 * (trips[127] + trips[128])
         with tempfile.TemporaryDirectory(prefix="adc8b_tran_") as tmp:
             td = Path(tmp)
-            _setup_8b_sim_dir(td, r2r_text, sc_subset, corner, rcorner, vdd, temp)
-            (td / "tran.spice").write_text(
-                _tran_8b_deck(vdd, vin, c_vsum_pf=c_vsum_pf), encoding="utf-8"
-            )
+            _setup_8b_sim_dir(td, adc_text, sc_subset, corner, rcorner, vdd, temp)
+            (td / "tran.spice").write_text(_tran_8b_deck(vdd, vin), encoding="utf-8")
             tran_path = _run_ngspice_batch(td, "tran.spice", "tran.dat")
             parts = tran_path.read_text(encoding="utf-8").strip().split()
             t_cross = float(parts[0])
@@ -1349,16 +1758,16 @@ def simulate_adc_corners(
         return []
 
     if bits == BITS_8:
-        r2r_text = analog.spice_to_ngspice(spice)
+        adc_text = analog.spice_to_ngspice(spice)
         _, _, sc_spice_path = gf180.ngspice_pdk_files()
-        sc_subset = _extract_sc_subckts(
+        sc_subset = gf180.extract_sc_subckts(
             sc_spice_path.read_text(encoding="utf-8"), ADC_8B_TARGET_CELLS
         )
 
         def _run_corner_8b(spec: tuple[str, str, float, float, float, float]) -> AdcCornerResult:
             corner, rcorner, vdd, temp, max_dnl, max_inl = spec
             trips, vm_v, i_off_na = _run_adc_8b_dc(
-                r2r_text,
+                adc_text,
                 sc_subset,
                 corner,
                 rcorner,
@@ -1383,25 +1792,40 @@ def simulate_adc_corners(
         with ThreadPoolExecutor(max_workers=min(len(resolved_corners), os.cpu_count() or 4)) as ex:
             return list(ex.map(_run_corner_8b, resolved_corners))
 
-    def _run_corner(spec: tuple[str, str, float, float, float, float]) -> AdcCornerResult:
-        corner, rcorner, vdd, temp, max_dnl, max_inl = spec
-        (trips,) = analog.run_ngspice(
-            ADC_DIR / "adc_ramp.spice", spice, corner, rcorner, vdd=vdd, temp=temp
-        )
-        return AdcCornerResult(
-            corner=corner,
-            rcorner=rcorner,
-            vdd=vdd,
-            temp=temp,
-            trips=tuple(trips),
-            linearity=analog.measure_linearity(trips),
-            max_dnl_limit=max_dnl,
-            max_inl_limit=max_inl,
-            bits=BITS,
-        )
+    _, _, sc_spice_path = gf180.ngspice_pdk_files()
+    sc_subset_4b = gf180.extract_sc_subckts(
+        sc_spice_path.read_text(encoding="utf-8"),
+        (*ADC_4B_TARGET_CELLS, f"{gf180.SC_LIB}__buf_1"),
+    )
+    with tempfile.TemporaryDirectory(prefix="adc4b_sc_") as sc_tmp:
+        sc_slim = Path(sc_tmp) / "sc_4b.spice"
+        sc_slim.write_text(sc_subset_4b, encoding="utf-8")
 
-    with ThreadPoolExecutor(max_workers=min(len(resolved_corners), os.cpu_count() or 4)) as ex:
-        return list(ex.map(_run_corner, resolved_corners))
+        def _run_corner(spec: tuple[str, str, float, float, float, float]) -> AdcCornerResult:
+            corner, rcorner, vdd, temp, max_dnl, max_inl = spec
+            (trips,) = analog.run_ngspice(
+                ADC_DIR / "adc_ramp.spice",
+                spice,
+                corner,
+                rcorner,
+                vdd=vdd,
+                temp=temp,
+                sc_spice_override=sc_slim,
+            )
+            return AdcCornerResult(
+                corner=corner,
+                rcorner=rcorner,
+                vdd=vdd,
+                temp=temp,
+                trips=tuple(trips),
+                linearity=analog.measure_linearity(trips),
+                max_dnl_limit=max_dnl,
+                max_inl_limit=max_inl,
+                bits=BITS,
+            )
+
+        with ThreadPoolExecutor(max_workers=min(len(resolved_corners), os.cpu_count() or 4)) as ex:
+            return list(ex.map(_run_corner, resolved_corners))
 
 
 def simulate_adc_mc(
@@ -1417,13 +1841,13 @@ def simulate_adc_mc(
 ) -> analog.MonteCarloSummary:
     """Run `trials` Monte Carlo ADC sweeps with local Pelgrom + FET mismatch.
 
-    Defaults to pure local mismatch on `typical`/`res_typical` (since global PVT skew is covered by
-    the multi-corner sweep); set `include_global=True` to also sample `statistical`/`res_statistical`
-    global process corners. Supports both 4-bit (default `vdd=3.3`) and 8-bit (default `vdd=5.0`).
+    Handles both flattened Magic `.pex.spice` (where every transistor sits directly inside
+    `sc_adc_ramp_1ch_{4,8}b` and receives independent `delvto` mismatch) and hierarchical schematic
+    `.spice` (where transistors live inside `ADC_{4,8}B_TARGET_CELLS` in `gf180mcu_fd_sc_mcu7t5v0.spice`).
     """
     if trials < 1:
         raise ValueError(f"Expected trials >= 1 for Monte Carlo sweep, got {trials}")
-    _adc_defaults(bits)
+    cell_name = _adc_defaults(bits)[0]
     resolved_vdd = (5.0 if bits == BITS_8 else 3.3) if vdd is None else vdd
     base_netlist = analog.spice_to_ngspice(spice)
     _, _, sc_spice_path = gf180.ngspice_pdk_files()
@@ -1432,20 +1856,28 @@ def simulate_adc_mc(
     rcorner = "res_statistical" if include_global else "res_typical"
 
     if bits == BITS_8:
-        sc_subset = _extract_sc_subckts(sc_base_text, ADC_8B_TARGET_CELLS)
+        sc_subset = gf180.extract_sc_subckts(sc_base_text, ADC_8B_TARGET_CELLS)
 
         def _run_trial_8b(trial_idx: int) -> tuple[analog.LinearityResult, float]:
             rng = random.Random(seed + trial_idx * 1009)
-            perturbed_r2r, n_res = analog.inject_resistor_mismatch(
+            perturbed_adc, n_res = analog.inject_resistor_mismatch(
                 base_netlist, rng, ar_pct_um=ar_pct_um
             )
             assert n_res > 0, (
                 f"Expected >=1 {gf180.RES_MODEL} resistors in {spice}, perturbed {n_res}"
             )
-            perturbed_sc, n_fet = analog.inject_fet_mismatch(sc_subset, ADC_8B_TARGET_CELLS, rng)
-            assert n_fet > 0, f"Expected >=1 MOSFETs in 8-bit ADC cells ({sc_spice_path})"
+            perturbed_adc, n_fet_macro = analog.inject_fet_mismatch(
+                perturbed_adc, (cell_name,), rng
+            )
+            if n_fet_macro > 0:
+                perturbed_sc = sc_subset
+            else:
+                perturbed_sc, n_fet_sc = analog.inject_fet_mismatch(
+                    sc_subset, ADC_8B_TARGET_CELLS, rng
+                )
+                assert n_fet_sc > 0, f"Expected >=1 MOSFETs in 8-bit ADC cells ({sc_spice_path})"
             trips, _ = _run_adc_8b_mc_dc(
-                perturbed_r2r,
+                perturbed_adc,
                 perturbed_sc,
                 corner,
                 rcorner,
@@ -1461,26 +1893,30 @@ def simulate_adc_mc(
         with ThreadPoolExecutor(max_workers=min(trials, os.cpu_count() or 4)) as ex:
             pairs = list(ex.map(_run_trial_8b, range(trials)))
     else:
-        target_cells = (
-            gf180.CLKINV_12_CELL,
-            gf180.AOI21_1_CELL,
-            gf180.INV_1_CELL,
-            gf180.TIEL_CELL,
-        )
 
         def _run_trial_4b(trial_idx: int) -> tuple[analog.LinearityResult, float]:
             rng = random.Random(seed + trial_idx * 1009)
-            perturbed_r2r, n_res = analog.inject_resistor_mismatch(
+            perturbed_adc, n_res = analog.inject_resistor_mismatch(
                 base_netlist, rng, ar_pct_um=ar_pct_um
             )
             assert n_res > 0, (
                 f"Expected >=1 {gf180.RES_MODEL} resistors in {spice}, perturbed {n_res}"
             )
-            perturbed_sc, n_fet = analog.inject_fet_mismatch(sc_base_text, target_cells, rng)
-            assert n_fet > 0, f"Expected >=1 MOSFETs in ADC cells ({sc_spice_path})"
+            perturbed_adc, n_fet_macro = analog.inject_fet_mismatch(
+                perturbed_adc, (cell_name,), rng
+            )
+            if n_fet_macro > 0:
+                sc_override_text = None
+            else:
+                sc_override_text, n_fet_sc = analog.inject_fet_mismatch(
+                    sc_base_text, ADC_4B_TARGET_CELLS, rng
+                )
+                assert n_fet_sc > 0, f"Expected >=1 MOSFETs in 4-bit ADC cells ({sc_spice_path})"
             with tempfile.TemporaryDirectory() as sc_tmp:
-                sc_override = Path(sc_tmp) / "sc_mc.spice"
-                sc_override.write_text(perturbed_sc, encoding="utf-8")
+                sc_override: Path | None = None
+                if sc_override_text is not None:
+                    sc_override = Path(sc_tmp) / "sc_mc.spice"
+                    sc_override.write_text(sc_override_text, encoding="utf-8")
                 (trips,) = analog.run_ngspice(
                     ADC_DIR / "adc_ramp.spice",
                     spice,
@@ -1488,7 +1924,7 @@ def simulate_adc_mc(
                     rcorner,
                     vdd=resolved_vdd,
                     temp=temp,
-                    spice_text_override=perturbed_r2r,
+                    spice_text_override=perturbed_adc,
                     sc_spice_override=sc_override,
                     extra_env_lines=(f".options seed={seed + trial_idx + 1}",),
                 )
@@ -1519,7 +1955,7 @@ def extract_adc_pex(
     *,
     bits: int = BITS,
 ) -> analog.PexResult:
-    """Extract polygon-level Magic PEX (`r2r_ladder_{4,8}bit_sum.pex.spice`) from `gds`."""
+    """Extract single-cell Magic PEX (`sc_adc_ramp_1ch_{4,8}b.pex.spice`: FETs + R-2R + C)."""
     cell_name, _, _, _, _, default_pins = _adc_defaults(bits)
     pex_dir = out_dir / ("pex_8b" if bits == BITS_8 else "pex")
     pex_spice = out_dir / f"{cell_name}.pex.spice"
@@ -1577,22 +2013,53 @@ def _report_adc_8b_transients(results: list[AdcTranResult], label_prefix: str) -
 
 
 def build(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
-    """Build passive 4-bit or 8-bit summing R-2R ADC macro (GDS/LEF/LIB/SPICE) and render PNG."""
+    """Build self-contained 4-bit or 8-bit ramp ADC macro (GDS/LEF/LIB/SPICE) and render PNG."""
     resolved_dir = out_dir or (REPO_ROOT / "gen/adc")
-    s, adc, pins = build_adc(bits=bits)
-    gds, _, _, _ = analog.emit_macro(s, adc, pins, resolved_dir)
+    spice_text, cell, pins = build_adc(bits=bits, require_pdk=True)
+    gds, _, _, _ = analog.emit_macro(None, cell, pins, resolved_dir, spice_text=spice_text)
 
-    png = analog.render_gds(gds, resolved_dir / f"{adc.name}.png", width=1600, height=900)
+    png = analog.render_gds(gds, resolved_dir / f"{cell.name}.png", width=1600, height=900)
     print(f"[adc] Rendered {png}")
     print(
-        f"{adc.name}: {adc.info['width']:.2f} x {adc.info['height']:.2f} um "
-        f"({adc.info['area']:.2f} um^2)"
+        f"{cell.name}: {cell.info['width']:.2f} x {cell.info['height']:.2f} um "
+        f"({cell.info['area']:.2f} um^2)"
     )
     return resolved_dir
 
 
+def compare_adc_corners(
+    pex_results: list[AdcCornerResult],
+    klayout_results: list[AdcCornerResult],
+    *,
+    max_delta_inl_lsb: float = analog.MAX_DUAL_EXTRACTOR_DELTA_INL_LSB,
+) -> list[tuple[AdcCornerResult, analog.DualExtractorInlDelta]]:
+    """Pair Magic PEX and KLayout-extracted ADC corners and compute per-step ΔINL."""
+    if len(pex_results) != len(klayout_results):
+        raise ValueError(
+            f"ADC corner count mismatch: pex={len(pex_results)} vs klayout={len(klayout_results)}"
+        )
+    by_key = {(r.corner, r.rcorner, r.vdd, r.temp): r for r in klayout_results}
+    paired: list[tuple[AdcCornerResult, analog.DualExtractorInlDelta]] = []
+    for pex_r in pex_results:
+        key = (pex_r.corner, pex_r.rcorner, pex_r.vdd, pex_r.temp)
+        kl_r = by_key.get(key)
+        if kl_r is None:
+            raise ValueError(f"Missing KLayout reference corner {key} for ADC ΔINL comparison")
+        paired.append(
+            (
+                pex_r,
+                analog.compare_inl(
+                    pex_r.trips,
+                    kl_r.trips,
+                    max_delta_inl_lsb=max_delta_inl_lsb,
+                ),
+            )
+        )
+    return paired
+
+
 def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
-    """Verify built 4-bit or 8-bit summing R-2R ADC macro (DRC/LVS, PVT ngspice, Magic PEX)."""
+    """Verify built self-contained 4-bit or 8-bit ramp ADC macro (DRC/LVS, Magic extresist PEX, Netgen, PVT/ΔINL)."""
     cell_name, _, _, _, _, pins = _adc_defaults(bits)
     tool_checks = tools.check_native_tools(("klayout", "magic"))
     bad_tools = [c for c in tool_checks if not c.ok]
@@ -1610,6 +2077,7 @@ def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
 
     drc_dir = resolved_dir / ("drc_8b" if bits == BITS_8 else "drc")
     lvs_dir = resolved_dir / ("lvs_8b" if bits == BITS_8 else "lvs")
+    netgen_dir = resolved_dir / ("netgen_8b" if bits == BITS_8 else "netgen")
 
     drc = analog.run_klayout_drc(gds, drc_dir)
     assert drc.clean, f"KLayout DRC failed on {gds}:\n{drc.log}"
@@ -1621,24 +2089,58 @@ def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
         f"LVS extracted pin mismatch on {cell_name}: "
         f"extracted={sorted(lvs.ext_pins)} vs expected={sorted(lvs.expected_pins)}"
     )
-    print(f"  [Analog check | {cell_name}] KLayout LVS (component-graph schematic vs GDS) matched.")
+    assert lvs.cir_path is not None and lvs.cir_path.is_file(), (
+        f"KLayout LVS did not emit extracted netlist for {cell_name}"
+    )
+    print(f"  [Analog check | {cell_name}] KLayout LVS (transistor+resistor vs GDS) matched.")
 
-    prefix = "ADC8 check" if bits == BITS_8 else "ADC check"
-    sch_results = simulate_adc_corners(spice, bits=bits)
-    _report_adc_corners(sch_results, label_prefix=prefix)
-    if bits == BITS_8:
-        _report_adc_8b_transients(
-            simulate_adc_8b_transient(spice, sch_results), label_prefix="ADC8 tran"
-        )
+    klayout_spice = resolved_dir / f"{cell_name}.klayout.spice"
+    klayout_spice.write_text(
+        analog.normalize_klayout_lvs_spice(
+            lvs.cir_path.read_text(encoding="utf-8"), cell_name, pins
+        ),
+        encoding="utf-8",
+    )
 
     pex = extract_adc_pex(gds, resolved_dir, pins=pins, bits=bits)
-    assert pex.ok, (
-        f"Magic PEX extraction on {cell_name} produced n_res={pex.n_res}, n_cap={pex.n_cap}"
+    assert pex.ok and pex.has_extresist and pex.lvs_spice_path is not None, (
+        f"Magic RC PEX extraction on {cell_name} incomplete: "
+        f"devices={pex.n_res}, n_par_res={pex.n_par_res}, n_cap={pex.n_cap}, "
+        f"lvs_spice_path={pex.lvs_spice_path}"
     )
     print(
         f"  [Magic PEX | {cell_name}] Extracted {pex.spice_path} "
-        f"(R={pex.n_res}, C={pex.n_cap}, bleed={pex.n_float_bleed})"
+        f"(devices={pex.n_res}, R_par={pex.n_par_res}, C={pex.n_cap}, bleed={pex.n_float_bleed})"
     )
+
+    netgen = analog.run_netgen_lvs(pex.lvs_spice_path, klayout_spice, cell_name, netgen_dir)
+    assert netgen.bulk_ok, (
+        f"Dual-extractor bulk terminal mismatch on {cell_name}: "
+        f"res_magic={sorted(set(netgen.magic_bulk_nodes))} vs "
+        f"res_klayout={sorted(set(netgen.klayout_bulk_nodes))}, "
+        f"nfet_magic={sorted(set(netgen.magic_nfet_bulks))}({len(netgen.magic_nfet_bulks)}) vs "
+        f"nfet_klayout={sorted(set(netgen.klayout_nfet_bulks))}({len(netgen.klayout_nfet_bulks)}), "
+        f"pfet_magic={sorted(set(netgen.magic_pfet_bulks))}({len(netgen.magic_pfet_bulks)}) vs "
+        f"pfet_klayout={sorted(set(netgen.klayout_pfet_bulks))}({len(netgen.klayout_pfet_bulks)})"
+    )
+    assert netgen.matched_uniquely, (
+        f"Netgen dual-extractor LVS (Magic vs KLayout) failed on {cell_name}:\n{netgen.report}"
+    )
+    print(
+        f"  [Dual-extractor | {cell_name}] Netgen LVS matched uniquely "
+        f"(Magic vs KLayout, res_bulk=VSS x{len(netgen.magic_bulk_nodes)}, "
+        f"nfet_bulk=VSS x{len(netgen.magic_nfet_bulks)}, "
+        f"pfet_bulk=VDD x{len(netgen.magic_pfet_bulks)})."
+    )
+
+    kl_prefix = "ADC8 KLayout" if bits == BITS_8 else "ADC KLayout"
+    kl_results = simulate_adc_corners(klayout_spice, bits=bits)
+    _report_adc_corners(kl_results, label_prefix=kl_prefix)
+    if bits == BITS_8:
+        _report_adc_8b_transients(
+            simulate_adc_8b_transient(klayout_spice, kl_results), label_prefix="ADC8 tran"
+        )
+
     pex_prefix = "ADC8 PEX check" if bits == BITS_8 else "ADC PEX check"
     pex_results = simulate_adc_corners(pex.spice_path, bits=bits)
     _report_adc_corners(pex_results, label_prefix=pex_prefix)
@@ -1646,11 +2148,29 @@ def verify(out_dir: Path | None = None, *, bits: int = BITS) -> Path:
         _report_adc_8b_transients(
             simulate_adc_8b_transient(pex.spice_path, pex_results), label_prefix="ADC8 PEX tran"
         )
+
+    steps = 1 << bits
+    for r, delta in compare_adc_corners(pex_results, kl_results):
+        label = f"{cell_name} {r.corner}/{r.rcorner} {r.vdd:.1f}V {r.temp:.0f}C"
+        assert delta.ok, (
+            f"{label}: dual-extractor ΔINL failed "
+            f"(max|INL_Magic_PEX - INL_KLayout|={delta.max_delta_inl:.4f} LSB "
+            f">= {delta.limit_lsb:.2f} LSB at step={delta.worst_code})"
+        )
+        print(
+            f"  [Dual-extractor | {r.corner:7s}/{r.rcorner:11s} {r.vdd:.1f}V {r.temp:4.0f}C] "
+            f"{steps}-step ΔINL OK: max|ΔINL|={delta.max_delta_inl:.4f} LSB "
+            f"(< {delta.limit_lsb:.2f} LSB, step={delta.worst_code}, "
+            f"KLayout={delta.ref_max_inl:.4f}, MagicPEX={delta.pex_max_inl:.4f})",
+            flush=True,
+        )
     return resolved_dir
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build & verify 4-bit or 8-bit Ramp ADC macro.")
+    ap = argparse.ArgumentParser(
+        description="Build & verify self-contained 4-bit or 8-bit Ramp ADC macro."
+    )
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "gen/adc")
     ap.add_argument(
         "--bits",
@@ -1674,7 +2194,7 @@ def main() -> None:
         "--check-spef",
         type=Path,
         default=None,
-        help="Verify post-PnR ua/adc_in, vsum, and in_drv/term_drv routing parasitics in SPEF",
+        help="Verify post-PnR ua/adc_in external routing parasitics in SPEF",
     )
     ap.add_argument(
         "--channels",

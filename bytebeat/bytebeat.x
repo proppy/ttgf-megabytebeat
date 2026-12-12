@@ -573,6 +573,96 @@ pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
     array_slice(all_samples(t, Params::unpack(packed_params)), u32:0, u8[N_TRACKS]:[u8:0, ...])
 }
 
+// Target-agnostic resolved bytebeat parameter bundle for all 24 tracks:
+//   - `base`: 4x 5-bit parameters for shift/multiplier formulas (0..15 from 4-bit, 0..31 from 8-bit)
+//   - Per-formula wide parameters (mask/modulus/pattern) for T0, T1, T3, T5, T6, T8, T17, T21.
+pub struct SynthParams {
+    base: Params,
+    t0_mask: u8,
+    t1_m0: u8,
+    t1_m1: u9,
+    t3_mask: u8,
+    t5_d8: u8,
+    t6_d8: u8,
+    t8_pat32: u32,
+    t17_d8: u8,
+    t21_d8: u8,
+}
+
+impl SynthParams {
+    pub fn from_4b(packed: u16) -> SynthParams {
+        let base = Params::unpack(packed);
+        let a = packed[0+:u4];
+        let c = packed[8+:u4];
+        let d = packed[12+:u4];
+        SynthParams {
+            base,
+            t0_mask: The42Melody::MASK_LUT[a],
+            t1_m0: FractalTrees::M0_LUT[a],
+            t1_m1: FractalTrees::M1_LUT[c],
+            t3_mask: ATuneToShare::MASK_LUT[c],
+            t5_d8: ((d as u8) << u8:2) | u8:3,
+            t6_d8: ((d as u8) << u8:2) | u8:2,
+            t8_pat32: packed ++ packed,
+            t17_d8: ((d as u8) << u8:3) | u8:3,
+            t21_d8: ((d as u8) << u8:2) | u8:1,
+        }
+    }
+
+    pub fn from_8b(params_8b: u32) -> SynthParams {
+        let p0 = params_8b[0+:u8];
+        let p2 = params_8b[16+:u8];
+        let p3 = params_8b[24+:u8];
+        SynthParams {
+            base: Params::unpack_8b_hi(params_8b),
+            t0_mask: p0,
+            t1_m0: p0,
+            t1_m1: (p2 as u9) + u9:2,
+            t3_mask: p2,
+            t5_d8: p3,
+            t6_d8: p3,
+            t8_pat32: params_8b,
+            t17_d8: p3,
+            t21_d8: p3,
+        }
+    }
+}
+
+// Evaluate all 24 tracks from a resolved `SynthParams` bundle (single shared datapath per track;
+// `opt_main` dead-code-eliminates tracks >= `N_TRACKS` after slicing).
+pub fn all_samples_with(t: u32, sp: SynthParams) -> u8[N_TRACKS_24] {
+    [
+        The42Melody::eval(t, sp.t0_mask, sp.base.c),
+        FractalTrees::eval(t, sp.t1_m0, sp.t1_m1),
+        UntitledDroid::sample(t, sp.base),
+        ATuneToShare::eval(t, sp.base.a, sp.base.b, sp.t3_mask),
+        SierpinskiHarmony::sample(t, sp.base),
+        ViznutOrig::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t5_d8),
+        LostInSpace::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t6_d8),
+        ViznutMelody::sample(t, sp.base),
+        RrrolaCa98::eval(t, sp.t8_pat32),
+        StreetSurfer::sample(t, sp.base),
+        ViznutXpansiveVarjo::sample(t, sp.base),
+        StimmerMelody::sample(t, sp.base),
+        Crowd::sample(t, sp.base),
+        Neurofunk::sample(t, sp.base),
+        AliensEncounterDrums::sample(t, sp.base),
+        ChildSwings::sample(t, sp.base),
+        StephthDrums::sample(t, sp.base),
+        Tejeez123::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t17_d8),
+        EightBitEcho::sample(t, sp.base),
+        HardLevel::sample(t, sp.base),
+        Tejeez1st::sample(t, sp.base),
+        Visy1st::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t21_d8),
+        DmmRamp::sample(t, sp.base),
+        DmmStaircase::sample(t, sp.base),
+    ]
+}
+
+pub fn samples_with<N_TRACKS: u32>(t: u32, sp: SynthParams) -> u8[N_TRACKS] {
+    array_slice(all_samples_with(t, sp), u32:0, u8[N_TRACKS]:[u8:0, ...])
+}
+
 // -----------------------------------------------------------------------------
 // Unit tests
 // -----------------------------------------------------------------------------
@@ -937,3 +1027,40 @@ fn narrowed_24_tracks_u5_params_test() {
         }(());
     }(());
 }
+
+#[test]
+fn synth_params_parity_test() {
+    let packed_cases = u16[4]:[u16:0x0000, u16:0x0a2a, u16:0x2315, u16:0xffff];
+    let t_cases = u32[4]:[u32:0, u32:42, u32:2048, u32:0x123456];
+    for (pi, _): (u32, ()) in u32:0..u32:4 {
+        let p16 = packed_cases[pi];
+        let sp4 = SynthParams::from_4b(p16);
+        for (ti, _): (u32, ()) in u32:0..u32:4 {
+            let t = t_cases[ti];
+            assert_eq(all_samples_with(t, sp4), all_samples(t, Params::unpack(p16)));
+            assert_eq(samples_with<u32:5>(t, sp4), samples<u32:5>(t, p16));
+        }(());
+    }(());
+
+    // 8-bit SynthParams::from_8b uses full 8-bit fields on all 8 wide-parameter tracks
+    // and top 5 bits on shift/multiplier tracks, with divide-by-zero safety on T1.
+    let t = u32:0x123456;
+    let p8 = u32:0x81_a0_37_2a;
+    let got8 = all_samples_with(t, SynthParams::from_8b(p8));
+    assert_eq(got8[0], The42Melody::eval(t, u8:0x2a, u5:20));
+    assert_eq(got8[1], FractalTrees::eval(t, u8:0x2a, u9:162));
+    assert_eq(got8[3], ATuneToShare::eval(t, u5:5, u5:6, u8:0xa0));
+    assert_eq(got8[5], ViznutOrig::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got8[6], LostInSpace::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got8[8], RrrolaCa98::eval(t, p8));
+    assert_eq(got8[17], Tejeez123::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got8[21], Visy1st::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    let p8_hi = all_samples(t, Params::unpack_8b_hi(p8));
+    assert_eq(got8[2], p8_hi[2]);
+    assert_eq(got8[4], p8_hi[4]);
+    assert_eq(got8[23], p8_hi[23]);
+
+    let got_zero = all_samples_with(t, SynthParams::from_8b(u32:0));
+    assert_eq(got_zero[1], FractalTrees::eval(t, u8:0, u9:2));
+}
+

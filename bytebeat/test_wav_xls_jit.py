@@ -7,6 +7,7 @@ pipeline via `lib/libxls.so` bundled in the `proppy/xls` release archive and ass
 parity against the Python reference model (`bytebeat/formulas.py`) across:
   - 24 tracks x 8,000 samples (1.000 s @ 8 kHz) at default `INIT_PARAMS` -> `gen/output/dslx/`
   - 24 tracks x 256 samples across 16 diverse `(a, b, c, d)` knob combinations
+  - 24 tracks deterministic CV-step parameter-transition sweep -> `gen/output/dslx/param_sweep/`
 """
 
 from __future__ import annotations
@@ -29,9 +30,16 @@ if str(REPO_ROOT) not in sys.path:
 
 from bytebeat.formulas import TRACK_NAMES_24, eval_tracks_24  # noqa: E402
 from stuff import find_xls_stdlib as _find_xls_stdlib, xls_version_key  # noqa: E402
-from stuff.wav import SAMPLE_RATE, write_wav  # noqa: E402
+from stuff.wav import (  # noqa: E402
+    DEFAULT_PARAM_SWEEP_DWELL,
+    PARAM_SWEEP_INIT,
+    SAMPLE_RATE,
+    param_sweep_schedule,
+    render_param_sweep_golden,
+    write_wav,
+)
 
-INIT_PARAMS = (0xA, 0x2, 0xA, 0x0)
+INIT_PARAMS = PARAM_SWEEP_INIT
 DEFAULT_JIT_WAV_SAMPLES = SAMPLE_RATE  # 1.000 s @ 8 kHz
 
 
@@ -221,81 +229,102 @@ class _XlsBytebeatJit:
             for vp in elems:
                 self._lib.xls_value_free(vp)
 
+    def _eval_one(
+        self,
+        t: int,
+        p_tup: ctypes.c_void_p,
+        tracks: list[bytearray],
+    ) -> None:
+        c_vp = ctypes.c_void_p
+        lib = self._lib
+        err = c_vp()
+        tv = c_vp()
+        self._check(
+            lib.xls_value_make_ubits(32, t & 0xFFFFFFFF, ctypes.byref(err), ctypes.byref(tv)),
+            err,
+        )
+        args = (c_vp * 2)(tv, p_tup)
+        traces, n_traces = c_vp(), ctypes.c_size_t()
+        asserts, n_asserts = c_vp(), ctypes.c_size_t()
+        res = c_vp()
+        try:
+            self._check(
+                lib.xls_function_jit_run(
+                    self._jit,
+                    2,
+                    args,
+                    ctypes.byref(err),
+                    ctypes.byref(traces),
+                    ctypes.byref(n_traces),
+                    ctypes.byref(asserts),
+                    ctypes.byref(n_asserts),
+                    ctypes.byref(res),
+                ),
+                err,
+            )
+        finally:
+            lib.xls_value_free(tv)
+            if traces.value:
+                lib.xls_trace_messages_free(traces, n_traces)
+            if asserts.value:
+                lib.xls_c_strs_free(asserts, n_asserts)
+        try:
+            for idx in range(24):
+                el, bits, u64 = c_vp(), c_vp(), ctypes.c_uint64()
+                self._check(
+                    lib.xls_value_get_element(res, idx, ctypes.byref(err), ctypes.byref(el)),
+                    err,
+                )
+                try:
+                    self._check(
+                        lib.xls_value_get_bits(el, ctypes.byref(err), ctypes.byref(bits)),
+                        err,
+                    )
+                    try:
+                        self._check(
+                            lib.xls_bits_to_uint64(bits, ctypes.byref(err), ctypes.byref(u64)),
+                            err,
+                        )
+                    finally:
+                        lib.xls_bits_free(bits)
+                finally:
+                    lib.xls_value_free(el)
+                tracks[idx].append(u64.value)
+        finally:
+            lib.xls_value_free(res)
+
     def eval_stream(
         self,
         t_values: range | list[int],
         params: tuple[int, int, int, int],
     ) -> list[bytearray]:
         """Evaluate all 24 tracks over `t_values` at `params` using the compiled LLVM IR-JIT."""
-        c_vp = ctypes.c_void_p
-        lib = self._lib
-        err = c_vp()
         p_tup = self._make_params_tuple(params)
         tracks = [bytearray() for _ in range(24)]
         try:
             for t in t_values:
-                tv = c_vp()
-                self._check(
-                    lib.xls_value_make_ubits(
-                        32, t & 0xFFFFFFFF, ctypes.byref(err), ctypes.byref(tv)
-                    ),
-                    err,
-                )
-                args = (c_vp * 2)(tv, p_tup)
-                traces, n_traces = c_vp(), ctypes.c_size_t()
-                asserts, n_asserts = c_vp(), ctypes.c_size_t()
-                res = c_vp()
-                try:
-                    self._check(
-                        lib.xls_function_jit_run(
-                            self._jit,
-                            2,
-                            args,
-                            ctypes.byref(err),
-                            ctypes.byref(traces),
-                            ctypes.byref(n_traces),
-                            ctypes.byref(asserts),
-                            ctypes.byref(n_asserts),
-                            ctypes.byref(res),
-                        ),
-                        err,
-                    )
-                finally:
-                    lib.xls_value_free(tv)
-                    if traces.value:
-                        lib.xls_trace_messages_free(traces, n_traces)
-                    if asserts.value:
-                        lib.xls_c_strs_free(asserts, n_asserts)
-                try:
-                    for idx in range(24):
-                        el, bits, u64 = c_vp(), c_vp(), ctypes.c_uint64()
-                        self._check(
-                            lib.xls_value_get_element(
-                                res, idx, ctypes.byref(err), ctypes.byref(el)
-                            ),
-                            err,
-                        )
-                        try:
-                            self._check(
-                                lib.xls_value_get_bits(el, ctypes.byref(err), ctypes.byref(bits)),
-                                err,
-                            )
-                            try:
-                                self._check(
-                                    lib.xls_bits_to_uint64(
-                                        bits, ctypes.byref(err), ctypes.byref(u64)
-                                    ),
-                                    err,
-                                )
-                            finally:
-                                lib.xls_bits_free(bits)
-                        finally:
-                            lib.xls_value_free(el)
-                        tracks[idx].append(u64.value)
-                finally:
-                    lib.xls_value_free(res)
+                self._eval_one(t, p_tup, tracks)
         finally:
-            lib.xls_value_free(p_tup)
+            self._lib.xls_value_free(p_tup)
+        return tracks
+
+    def eval_schedule(
+        self,
+        schedule: list[tuple[int, int, int, int]],
+    ) -> list[bytearray]:
+        """Evaluate all 24 tracks over a per-sample `(a, b, c, d)` parameter-transition schedule."""
+        cached_params: dict[tuple[int, int, int, int], ctypes.c_void_p] = {}
+        tracks = [bytearray() for _ in range(24)]
+        try:
+            for t, params in enumerate(schedule):
+                p_tup = cached_params.get(params)
+                if p_tup is None:
+                    p_tup = self._make_params_tuple(params)
+                    cached_params[params] = p_tup
+                self._eval_one(t, p_tup, tracks)
+        finally:
+            for p_tup in cached_params.values():
+                self._lib.xls_value_free(p_tup)
         return tracks
 
     def close(self) -> None:
@@ -376,4 +405,29 @@ def test_wav_xls_jit_knob_sweep(bytebeat_jit: _XlsBytebeatJit) -> None:
             got = [jit_tracks[idx][sample_i] for idx in range(24)]
             assert got == exp, (
                 f"[dslx-jit] mismatch at params={params} t={t}: got {got}, expected {exp}"
+            )
+
+
+def test_wav_xls_jit_param_sweep(bytebeat_jit: _XlsBytebeatJit) -> None:
+    """Export and golden-verify 24-track CV-step parameter-transition WAVs via XLS LLVM IR-JIT."""
+    dwell = int(os.environ.get("PARAM_SWEEP_DWELL", str(DEFAULT_PARAM_SWEEP_DWELL)))
+    schedule = param_sweep_schedule(frames_per_step=dwell)
+    jit_tracks = bytebeat_jit.eval_schedule(schedule)
+    golden = render_param_sweep_golden(schedule, 24, eval_tracks_24)
+    static_golden = render_param_sweep_golden([INIT_PARAMS] * len(schedule), 24, eval_tracks_24)
+
+    out_dir = OUTPUT_DIR / "dslx" / "param_sweep"
+    for idx in range(24):
+        stem = f"{idx:02d}_{TRACK_NAMES_24[idx]}"
+        golden_wav = out_dir / f"{stem}_golden.wav"
+        jit_wav = out_dir / f"{stem}_jit.wav"
+        write_wav(golden_wav, golden[idx])
+        write_wav(jit_wav, bytes(jit_tracks[idx]))
+        assert filecmp.cmp(jit_wav, golden_wav, shallow=False), (
+            f"[dslx-jit] param-sweep {jit_wav.name} differs from {golden_wav.name} "
+            f"({len(schedule)} samples)"
+        )
+        if idx < 23:
+            assert bytes(jit_tracks[idx]) != static_golden[idx], (
+                f"[dslx-jit] param-sweep track {stem} did not diverge from static INIT_PARAMS"
             )

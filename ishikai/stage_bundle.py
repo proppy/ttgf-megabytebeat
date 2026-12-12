@@ -7,7 +7,14 @@ import argparse
 import json
 import re
 import shutil
+import sys
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from stuff import chip  # noqa: E402
 
 REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("adc/adc_ramp.x", "adc_ramp.x"),
@@ -17,29 +24,29 @@ REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
     ("gen/ishikai/clk_div.v", "clk_div.v"),
     ("dac/dac.x", "dac.x"),
     ("stuff/input_sync.v", "input_sync.v"),
+    ("stuff/xls_fifo_wrapper.v", "xls_fifo_wrapper.v"),
+    ("ishikai/ishikai_megabytebeat.x", "ishikai_megabytebeat.x"),
     ("bytebeat/megabytebeat.x", "megabytebeat.x"),
     ("gen/ishikai/megabytebeat.ir", "megabytebeat.ir"),
     ("gen/ishikai/megabytebeat.opt.ir", "megabytebeat.opt.ir"),
     ("gen/ishikai/megabytebeat.v", "megabytebeat.v"),
-    ("adc/r2r_ladder_4bit_sum.v", "r2r_ladder_4bit_sum.v"),
     ("dac/r2r_ladder_8bit.v", "r2r_ladder_8bit.v"),
-    ("adc/r2r_ladder_8bit_sum.v", "r2r_ladder_8bit_sum.v"),
     ("adc/sc_adc_ramp_1ch_4b.v", "sc_adc_ramp_1ch_4b.v"),
     ("adc/sc_adc_ramp_1ch_8b.v", "sc_adc_ramp_1ch_8b.v"),
     ("dac/sc_r2r_dac_8bit.v", "sc_r2r_dac_8bit.v"),
 )
 
 REQUIRED_MACRO_FILES = (
-    "adc/r2r_ladder_4bit_sum.gds",
-    "adc/r2r_ladder_4bit_sum.lef",
-    "adc/r2r_ladder_4bit_sum.lib",
-    "adc/r2r_ladder_4bit_sum.spice",
-    "adc/r2r_ladder_4bit_sum.pex.spice",
-    "adc/r2r_ladder_8bit_sum.gds",
-    "adc/r2r_ladder_8bit_sum.lef",
-    "adc/r2r_ladder_8bit_sum.lib",
-    "adc/r2r_ladder_8bit_sum.spice",
-    "adc/r2r_ladder_8bit_sum.pex.spice",
+    "adc/sc_adc_ramp_1ch_4b.gds",
+    "adc/sc_adc_ramp_1ch_4b.lef",
+    "adc/sc_adc_ramp_1ch_4b.lib",
+    "adc/sc_adc_ramp_1ch_4b.spice",
+    "adc/sc_adc_ramp_1ch_4b.pex.spice",
+    "adc/sc_adc_ramp_1ch_8b.gds",
+    "adc/sc_adc_ramp_1ch_8b.lef",
+    "adc/sc_adc_ramp_1ch_8b.lib",
+    "adc/sc_adc_ramp_1ch_8b.spice",
+    "adc/sc_adc_ramp_1ch_8b.pex.spice",
     "dac/r2r_ladder_8bit.gds",
     "dac/r2r_ladder_8bit.lef",
     "dac/r2r_ladder_8bit.lib",
@@ -87,12 +94,26 @@ ANTENNA_METRIC_KEYS = (
     "route__antenna_violation_count",
 )
 
+# Calibrated static IR-drop signoff threshold: 5% of slow-corner VDD_BB (4.50 V -> 225 mV) per rail
+MAX_STATIC_IR_DROP_V = 0.225
+IR_DROP_NETS = ("VDD_BB", "VSS")
+
 
 def _get_antenna_violations(metrics: dict) -> int | None:
     for key in ANTENNA_METRIC_KEYS:
         if key in metrics and metrics[key] is not None:
             return metrics[key]
     return None
+
+
+def validate_ir_drop_metrics(
+    metrics: dict,
+    *,
+    nets: tuple[str, ...] = IR_DROP_NETS,
+    max_drop_v: float = MAX_STATIC_IR_DROP_V,
+) -> list[str]:
+    """Validate calibrated static IR-drop metrics for ISHI-KAI `VDD_BB`/`VSS`."""
+    return chip.validate_ir_drop_metrics(metrics, nets=nets, max_drop_v=max_drop_v)
 
 
 def rewrite_config_for_ishikai(config_text: str) -> str:
@@ -161,6 +182,13 @@ def stage_bundle(
     pdn_src = generated_pdn if generated_pdn.is_file() else (ishikai_dir / "pdn_cfg.tcl")
     shutil.copy2(pdn_src, out_dir / "pdn_cfg.tcl")
     config_text = resolved_cfg.read_text(encoding="utf-8")
+    # Stage any VSRC_LOC_FILES `.loc` files referenced alongside resolved_cfg
+    for rel in re.findall(r"dir::([^\s,'\"\]]+\.loc)", config_text):
+        src_loc = (resolved_cfg.parent / rel).resolve()
+        if not src_loc.is_file():
+            raise FileNotFoundError(f"Missing VSRC_LOC_FILES entry: {src_loc}")
+        dst_loc = out_dir / Path(rel).name
+        shutil.copy2(src_loc, dst_loc)
     (out_dir / "config.yaml").write_text(
         rewrite_config_for_ishikai(config_text),
         encoding="utf-8",
@@ -202,10 +230,12 @@ def validate_bundle(bundle_dir: Path) -> dict:
         raise RuntimeError(f"Bundle is missing required views: {', '.join(missing)}")
 
     # Verify staged config.yaml is self-contained (every dir:: ref exists inside bundle_dir
-    # and programmatic macro + FIRM stdcell placements are baked in).
+    # and programmatic macro + FIRM stdcell placements + VSRC_LOC_FILES are baked in).
     cfg_text = (bundle_dir / "config.yaml").read_text(encoding="utf-8")
     if "instances:" not in cfg_text:
         raise RuntimeError("Staged bundle config.yaml is missing 'instances:'")
+    if "VSRC_LOC_FILES:" not in cfg_text:
+        raise RuntimeError("Staged bundle config.yaml is missing 'VSRC_LOC_FILES:'")
     pdn_text = (
         (bundle_dir / "pdn_cfg.tcl").read_text(encoding="utf-8")
         if (bundle_dir / "pdn_cfg.tcl").is_file()
@@ -223,6 +253,31 @@ def validate_bundle(bundle_dir: Path) -> dict:
     ]
     if broken_refs:
         raise RuntimeError(f"Staged config.yaml has broken dir:: refs: {', '.join(broken_refs)}")
+
+    vh_text = (final_dir / "vh" / "megabytebeat_macro.vh").read_text(encoding="utf-8")
+    missing_ports = [
+        port
+        for port in (
+            "clk",
+            "rst_n",
+            "ena",
+            "step_in",
+            "step_mode",
+            "t_reset",
+            "grain_up",
+            "grain_down",
+            "side",
+            "adc_mode",
+            "ua",
+            "vdd_bb_hi_s",
+            "vss_lo_s",
+        )
+        if not re.search(rf"\b{port}\b", vh_text)
+    ]
+    if missing_ports:
+        raise RuntimeError(
+            f"Staged megabytebeat_macro.vh missing expected ports: {', '.join(missing_ports)}"
+        )
 
     metrics = json.loads((final_dir / "metrics.json").read_text(encoding="utf-8"))
     failures = []
@@ -248,6 +303,18 @@ def validate_bundle(bundle_dir: Path) -> dict:
         ]
         if not vals or max(vals) != 0:
             failures.append(f"{prefix}={max(vals) if vals else None} (expected 0)")
+
+    failures.extend(validate_ir_drop_metrics(metrics))
+
+    min_decap_pf = chip.calibrated_pdn_profile("ishikai")["min_decap_pf"]
+    _, decap_pf = chip.parse_netlist_fillcap_decap_pf(
+        final_dir / "pnl" / "megabytebeat_macro.pnl.v"
+    )
+    metrics["ishikai__onchip_decap_pf"] = round(decap_pf, 2)
+    if decap_pf < min_decap_pf:
+        failures.append(
+            f"onchip_decap_pf={decap_pf:.2f} pF (expected >= {min_decap_pf:.1f} pF from fillcap_*)"
+        )
 
     if failures:
         raise RuntimeError("Signoff metric gate failed: " + "; ".join(failures))
@@ -285,6 +352,25 @@ def _format_corner_violation(metrics: dict, metric_prefix: str) -> str:
     return f"`{worst}`"
 
 
+def _format_ir_drop_summary(metrics: dict) -> str:
+    """Format calibrated static IR drop for VDD_BB and VSS in mV."""
+    parts = []
+    for net in IR_DROP_NETS:
+        worst_v = chip.get_net_ir_drop_worst(metrics, net)
+        avg_v = chip.get_net_ir_drop_avg(metrics, net)
+        if worst_v is not None and avg_v is not None:
+            parts.append(f"{net}: `{worst_v * 1e3:.2f}` mV worst / `{avg_v * 1e3:.2f}` mV avg")
+        elif worst_v is not None:
+            parts.append(f"{net}: `{worst_v * 1e3:.2f}` mV worst")
+    if parts:
+        return "; ".join(parts)
+    worst = metrics.get("ir__drop__worst")
+    avg = metrics.get("ir__drop__avg")
+    if worst is not None and avg is not None:
+        return f"`{float(worst) * 1e3:.2f}` mV worst / `{float(avg) * 1e3:.2f}` mV avg"
+    return "`?`"
+
+
 def format_summary(metrics: dict) -> str:
     """Render a compact Markdown summary of macro signoff metrics."""
     util_pct = float(metrics.get("design__instance__utilization", 0.0)) * 100.0
@@ -294,6 +380,9 @@ def format_summary(metrics: dict) -> str:
     antenna_val = _get_antenna_violations(metrics)
     slew_str = _format_corner_violation(metrics, "design__max_slew_violation__count")
     cap_str = _format_corner_violation(metrics, "design__max_cap_violation__count")
+    ir_str = _format_ir_drop_summary(metrics)
+    decap_pf = metrics.get("ishikai__onchip_decap_pf")
+    decap_str = f"`{float(decap_pf):.1f}` pF (`fillcap_*`)" if decap_pf is not None else "`?`"
     lines = [
         "### ISHI会 `megabytebeat_macro` Signoff Summary",
         "",
@@ -307,6 +396,8 @@ def format_summary(metrics: dict) -> str:
         f"| STA Setup WS / Hold WS | `{setup_ws}` ns / `{hold_ws}` ns |",
         f"| Max Slew Violations (worst corner) | {slew_str} |",
         f"| Max Cap Violations (worst corner) | {cap_str} |",
+        f"| Static IR Drop (calibrated VSRC) | {ir_str} |",
+        f"| On-Chip Decap (`fillcap_*`) | {decap_str} |",
         "",
     ]
     return "\n".join(lines)

@@ -7,6 +7,7 @@ dependencies = [
     "cocotb>=2.0.0",
     "cocotbext-ams @ git+https://github.com/proppy/cocotbext-ams.git@5d103964f23e0f88988ce89d00c6e98d1808da0d",
     "docopt==0.6.2",
+    "kepler-formal==1.0.0",
     "kfactory>=2.4.4,<2.5",
     "librelane==3.0.17",
     "networkx>=3.0",

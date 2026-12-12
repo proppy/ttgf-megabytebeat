@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Programmatic LibreLane placement & config generator for Tiny Tapeout and ISHI-KAI.
 
-Derives passive `r2r_ladder_4bit_sum` (4-bit ADC), `r2r_ladder_8bit_sum` (8-bit ADC), and
-`r2r_ladder_8bit` (DAC) macro anchors plus disjoint, tapcell-free `clkbuf_20` driver and
-comparator placements directly from XLS-generated Verilog and target pin/floorplan geometry,
+Derives self-contained `sc_adc_ramp_1ch_4b` (4-bit ADC), `sc_adc_ramp_1ch_8b` (8-bit ADC), and
+passive `r2r_ladder_8bit` (DAC) macro anchors plus disjoint, tapcell-free East DAC `clkbuf_20`
+driver placements directly from XLS-generated Verilog and target pin/floorplan geometry,
 eliminating hand-maintained coordinates from `ttgf/config.json` and `ishikai/config.yaml`.
 """
 
@@ -32,29 +32,18 @@ ENDCAP_W = 1.12  # gf180mcu_fd_sc_mcu7t5v0__endcap (2 sites)
 TAP_W = 1.12  # gf180mcu_fd_sc_mcu7t5v0__filltie (2 sites)
 TAP_PITCH = 39.20  # 70 sites
 CLKBUF20_W = 34.72  # gf180mcu_fd_sc_mcu7t5v0__clkbuf_20 (62 sites)
-AOI21_1_W = 4.48  # gf180mcu_fd_sc_mcu7t5v0__aoi21_1 (8 sites)
-INV_1_W = 2.24  # gf180mcu_fd_sc_mcu7t5v0__inv_1 (4 sites, 8-bit u_inv_cmp)
-INV_4_W = 5.60  # gf180mcu_fd_sc_mcu7t5v0__inv_4 (10 sites, max resize headroom for 4-bit u_post)
-BUF_4_W = 7.84  # gf180mcu_fd_sc_mcu7t5v0__buf_4 (14 sites, max resize headroom for 8-bit u_post)
-ADC_CMP_PAIR_W = round(AOI21_1_W + INV_4_W, 2)  # 10.08 um (18 sites)
-ADC8_CMP_TRIO_W = round(AOI21_1_W + INV_1_W + BUF_4_W, 2)  # 14.56 um (26 sites)
 
-ADC_CELL_NAME = "r2r_ladder_4bit_sum"
-ADC_MACRO_W = 28.00
-ADC_MACRO_H = 15.12
-ADC_OUT_PIN_X = 17.24
-ADC_OUT_PIN_Y = 13.16
-ADC_SUM_IN_PIN_X = 25.36
-ADC_SUM_IN_PIN_Y = 13.16
+ADC_CELL_NAME = "sc_adc_ramp_1ch_4b"
+ADC_MACRO_W = 50.40
+ADC_MACRO_H = 24.64
+ADC_IN_PIN_X = 46.92
+ADC_IN_PIN_Y = 18.20
 
-ADC8_CELL_NAME = "r2r_ladder_8bit_sum"
-ADC8_MACRO_W = 70.00
-ADC8_MACRO_H = 26.32
-ADC8_IN_PIN_X = 2.62
-ADC8_OUT_PIN_X = 45.20
-ADC8_OUT_PIN_Y = 24.36
-ADC8_SUM_IN_PIN_X = 67.32
-ADC8_SUM_IN_PIN_Y = 24.36
+ADC8_CELL_NAME = "sc_adc_ramp_1ch_8b"
+ADC8_MACRO_W = 116.48
+ADC8_MACRO_H = 40.32
+ADC8_IN_PIN_X = 113.52
+ADC8_IN_PIN_Y = 33.88
 
 DAC_CELL_NAME = "r2r_ladder_8bit"
 DAC_MACRO_W = 70.00
@@ -103,7 +92,13 @@ def _xls_inst_key(name: str) -> list[int | str]:
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", norm)]
 
 
-def _find_macro_instances(verilog_path: Path, core_inst: str, cell_name: str) -> list[str]:
+def _find_macro_instances(
+    verilog_path: Path,
+    core_inst: str,
+    cell_name: str,
+    *,
+    suffix: str = "",
+) -> list[str]:
     """Walk Verilog module hierarchy from `megabytebeat` to find all `cell_name` instances."""
     text = verilog_path.read_text(encoding="utf-8")
     modules: dict[str, str] = {
@@ -116,7 +111,7 @@ def _find_macro_instances(verilog_path: Path, core_inst: str, cell_name: str) ->
     def _walk(mod_name: str, prefix: str) -> None:
         body = modules.get(mod_name, "")
         for inst in re.findall(rf"\b{re.escape(cell_name)}\s+(\w+)\s*\(", body):
-            found.append((inst, f"{prefix}.{inst}.u_r2r"))
+            found.append((inst, f"{prefix}.{inst}{suffix}"))
         for sub_mod in modules:
             if sub_mod == mod_name:
                 continue
@@ -128,18 +123,18 @@ def _find_macro_instances(verilog_path: Path, core_inst: str, cell_name: str) ->
 
 
 def find_adc_macro_instances(verilog_path: Path, core_inst: str) -> list[str]:
-    """Discover XLS #[extern_verilog] `sc_adc_ramp_1ch_4b` instance paths in channel order."""
+    """Discover XLS #[extern_verilog] `sc_adc_ramp_1ch_4b` macro instance paths in channel order."""
     return _find_macro_instances(verilog_path, core_inst, "sc_adc_ramp_1ch_4b")
 
 
 def find_adc8_macro_instances(verilog_path: Path, adc8_inst: str = "u_adc_ramp_8b") -> list[str]:
-    """Discover XLS #[extern_verilog] `sc_adc_ramp_1ch_8b` instance paths in channel order."""
+    """Discover XLS #[extern_verilog] `sc_adc_ramp_1ch_8b` macro instance paths in channel order."""
     return _find_macro_instances(verilog_path, adc8_inst, "sc_adc_ramp_1ch_8b")
 
 
 def find_dac_macro_instances(verilog_path: Path, core_inst: str) -> list[str]:
-    """Discover XLS #[extern_verilog] `sc_r2r_dac_8bit` instance paths in natural channel order."""
-    paths = _find_macro_instances(verilog_path, core_inst, "sc_r2r_dac_8bit")
+    """Discover XLS #[extern_verilog] `sc_r2r_dac_8bit` passive `u_r2r` paths in channel order."""
+    paths = _find_macro_instances(verilog_path, core_inst, "sc_r2r_dac_8bit", suffix=".u_r2r")
     if not paths:
         raise RuntimeError(f"No sc_r2r_dac_8bit instances found in {verilog_path}")
     return paths
@@ -151,7 +146,7 @@ def _build_macro_specs(
     adc8_verilog_path: Path | None = None,
     adc8_inst: str = "u_adc_ramp_8b",
 ) -> list[_AnalogMacroSpec]:
-    """Return passive 4b ADC (`ua[0..3]`), DAC (`ua[4..11]`), and 8b ADC (`ua[12..15]`) specs."""
+    """Return 4b ADC (`ua[0..3]`), DAC (`ua[4..11]`), and 8b ADC (`ua[12..15]`) macro specs."""
     adc_paths = find_adc_macro_instances(verilog_path, core_inst=core_inst)
     dac_paths = find_dac_macro_instances(verilog_path, core_inst=core_inst)
     if adc8_verilog_path is not None:
@@ -168,8 +163,8 @@ def _build_macro_specs(
                 ua_idx=idx,
                 w=ADC_MACRO_W,
                 h=ADC_MACRO_H,
-                pin_x=ADC_SUM_IN_PIN_X,
-                pin_y=ADC_SUM_IN_PIN_Y,
+                pin_x=ADC_IN_PIN_X,
+                pin_y=ADC_IN_PIN_Y,
             )
         )
     offset = len(adc_paths)
@@ -194,8 +189,8 @@ def _build_macro_specs(
                 ua_idx=offset8 + idx,
                 w=ADC8_MACRO_W,
                 h=ADC8_MACRO_H,
-                pin_x=ADC8_SUM_IN_PIN_X,
-                pin_y=ADC8_SUM_IN_PIN_Y,
+                pin_x=ADC8_IN_PIN_X,
+                pin_y=ADC8_IN_PIN_Y,
             )
         )
     return specs
@@ -406,233 +401,6 @@ def _plan_dac_driver_placements(
     return ordered
 
 
-def _plan_adc_cmp_post_placements(
-    adc_paths: list[str],
-    adc_coords: list[tuple[float, float]],
-    rows: list[tuple[float, bool, float]],
-    core_x0: float,
-    core_x1: float,
-    macro_obstacles: list[tuple[float, float, float, float]] | None = None,
-    reserved_placements: list[tuple[float, float, float]] | None = None,
-    row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Pin each ADC's `(u_cmp, u_post)` pair side-by-side in a tapcell-free bay near `vsum`."""
-    obstacles = macro_obstacles or []
-    reserved = reserved_placements or []
-
-    row_info: list[tuple[float, bool]] = []
-    row_blocked: dict[float, list[tuple[float, float]]] = {}
-    for row_y, is_fs, tap0 in rows:
-        ry = round(row_y, 2)
-        if ry in row_blocked:
-            continue
-        if row_blocked_map is not None:
-            if ry not in row_blocked_map:
-                continue
-            blocked: list[tuple[float, float]] = list(row_blocked_map[ry])
-        else:
-            blocked = []
-            tx = tap0
-            while tx + TAP_W <= core_x1 + 1e-6:
-                if tx >= core_x0 - 1e-6:
-                    blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
-                tx = round(tx + TAP_PITCH, 2)
-        row_info.append((ry, is_fs))
-        for ox0, oy0, ox1, oy1 in obstacles:
-            if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
-                blocked.append(
-                    (
-                        max(core_x0, _snap_down(ox0 - ENDCAP_W, SITE_W)),
-                        min(core_x1, _snap_up(ox1 + ENDCAP_W, SITE_W)),
-                    )
-                )
-        for r_y, rx0, rx1 in reserved:
-            if abs(r_y - ry) <= 1e-6:
-                blocked.append(
-                    (
-                        max(core_x0, _snap_down(rx0, SITE_W)),
-                        min(core_x1, _snap_up(rx1, SITE_W)),
-                    )
-                )
-        row_blocked[ry] = blocked
-
-    def _free_bays(ry: float) -> list[tuple[float, float]]:
-        intervals = sorted(row_blocked[ry])
-        merged: list[tuple[float, float]] = []
-        for a, b in intervals:
-            if a >= b:
-                continue
-            if merged and a <= merged[-1][1] + 1e-6:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-            else:
-                merged.append((a, b))
-        bays: list[tuple[float, float]] = []
-        cursor = core_x0
-        for a, b in merged:
-            bx0, bx1 = round(cursor, 2), round(min(a, core_x1), 2)
-            if bx1 - bx0 >= ADC_CMP_PAIR_W - 1e-6:
-                bays.append((bx0, bx1))
-            cursor = max(cursor, b)
-        if core_x1 - cursor >= ADC_CMP_PAIR_W - 1e-6:
-            bays.append((round(cursor, 2), round(core_x1, 2)))
-        return bays
-
-    ordered: dict[str, dict[str, Any]] = {}
-    for adc_path, (mx, my) in zip(adc_paths, adc_coords, strict=True):
-        prefix = adc_path.removesuffix(".u_r2r")
-        px = mx + ADC_OUT_PIN_X
-        py = my + ADC_OUT_PIN_Y
-        min_ry = my + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO
-        best: tuple[float, float, float, float, float, bool] | None = None
-        for ry, is_fs in row_info:
-            if ry <= min_ry - 1e-6:
-                continue
-            for bx0, bx1 in _free_bays(ry):
-                x_min = _snap_up(bx0, SITE_W)
-                x_max = _snap_down(bx1 - ADC_CMP_PAIR_W, SITE_W)
-                if x_min > x_max + 1e-6:
-                    continue
-                x_ideal = _snap_nearest(px - 0.5 * AOI21_1_W, SITE_W)
-                x = round(min(max(x_ideal, x_min), x_max), 2)
-                if x < bx0 - 1e-6 or round(x + ADC_CMP_PAIR_W, 2) > bx1 + 1e-6:
-                    continue
-                dx = abs((x + 0.5 * AOI21_1_W) - px)
-                dy = abs((ry + 0.5 * ROW_H) - py)
-                cand = (round(dx + dy, 4), round(dy, 4), round(dx, 4), ry, x, is_fs)
-                if best is None or cand < best:
-                    best = cand
-        if best is None:
-            raise RuntimeError(f"No tapcell-free bay for {prefix}.u_cmp/{prefix}.u_post")
-        _, _, _, ry, x, is_fs = best
-        row_blocked[ry].append((x, round(x + ADC_CMP_PAIR_W, 2)))
-        orient = "FS" if is_fs else "N"
-        ordered[f"{prefix}.u_cmp"] = {"location": [x, ry], "orientation": orient}
-        ordered[f"{prefix}.u_post"] = {
-            "location": [round(x + AOI21_1_W, 2), ry],
-            "orientation": orient,
-        }
-    return ordered
-
-
-def _plan_adc8_cmp_trio_placements(
-    adc8_paths: list[str],
-    adc8_coords: list[tuple[float, float]],
-    adc8_orients: list[str],
-    rows: list[tuple[float, bool, float]],
-    core_x0: float,
-    core_x1: float,
-    macro_obstacles: list[tuple[float, float, float, float]] | None = None,
-    reserved_placements: list[tuple[float, float, float]] | None = None,
-    row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Pin each 8-bit ADC `(u_cmp, u_inv_cmp, u_post)` trio abutting in a tapcell-free bay."""
-    obstacles = macro_obstacles or []
-    reserved = reserved_placements or []
-
-    row_info: list[tuple[float, bool]] = []
-    row_blocked: dict[float, list[tuple[float, float]]] = {}
-    for row_y, is_fs, tap0 in rows:
-        ry = round(row_y, 2)
-        if ry in row_blocked:
-            continue
-        if row_blocked_map is not None:
-            if ry not in row_blocked_map:
-                continue
-            blocked: list[tuple[float, float]] = list(row_blocked_map[ry])
-        else:
-            blocked = []
-            tx = tap0
-            while tx + TAP_W <= core_x1 + 1e-6:
-                if tx >= core_x0 - 1e-6:
-                    blocked.append((round(tx, 2), round(tx + TAP_W, 2)))
-                tx = round(tx + TAP_PITCH, 2)
-        row_info.append((ry, is_fs))
-        for ox0, oy0, ox1, oy1 in obstacles:
-            if ry < oy1 - 1e-6 and ry + ROW_H > oy0 + 1e-6:
-                blocked.append(
-                    (
-                        max(core_x0, _snap_down(ox0 - ENDCAP_W, SITE_W)),
-                        min(core_x1, _snap_up(ox1 + ENDCAP_W, SITE_W)),
-                    )
-                )
-        for r_y, rx0, rx1 in reserved:
-            if abs(r_y - ry) <= 1e-6:
-                blocked.append(
-                    (
-                        max(core_x0, _snap_down(rx0, SITE_W)),
-                        min(core_x1, _snap_up(rx1, SITE_W)),
-                    )
-                )
-        row_blocked[ry] = blocked
-
-    def _free_bays(ry: float) -> list[tuple[float, float]]:
-        intervals = sorted(row_blocked[ry])
-        merged: list[tuple[float, float]] = []
-        for a, b in intervals:
-            if a >= b:
-                continue
-            if merged and a <= merged[-1][1] + 1e-6:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-            else:
-                merged.append((a, b))
-        bays: list[tuple[float, float]] = []
-        cursor = core_x0
-        for a, b in merged:
-            bx0, bx1 = round(cursor, 2), round(min(a, core_x1), 2)
-            if bx1 - bx0 >= ADC8_CMP_TRIO_W - 1e-6:
-                bays.append((bx0, bx1))
-            cursor = max(cursor, b)
-        if core_x1 - cursor >= ADC8_CMP_TRIO_W - 1e-6:
-            bays.append((round(cursor, 2), round(core_x1, 2)))
-        return bays
-
-    ordered: dict[str, dict[str, Any]] = {}
-    for adc8_path, (mx, my), macro_orient in zip(
-        adc8_paths, adc8_coords, adc8_orients, strict=True
-    ):
-        prefix = adc8_path.removesuffix(".u_r2r")
-        out_x = (ADC8_MACRO_W - ADC8_OUT_PIN_X) if macro_orient == "FN" else ADC8_OUT_PIN_X
-        px = mx + out_x
-        py = my + ADC8_OUT_PIN_Y
-        min_ry = my + ADC8_MACRO_H + FP_MACRO_VERTICAL_HALO
-        max_ry = my + ADC8_MACRO_H + 35.0
-        best: tuple[float, float, float, float, float, bool] | None = None
-        for ry, is_fs in row_info:
-            if ry <= min_ry - 1e-6 or ry > max_ry + 1e-6:
-                continue
-            for bx0, bx1 in _free_bays(ry):
-                x_min = _snap_up(bx0, SITE_W)
-                x_max = _snap_down(bx1 - ADC8_CMP_TRIO_W, SITE_W)
-                if x_min > x_max + 1e-6:
-                    continue
-                x_ideal = _snap_nearest(px - 0.5 * AOI21_1_W, SITE_W)
-                x = round(min(max(x_ideal, x_min), x_max), 2)
-                if x < bx0 - 1e-6 or round(x + ADC8_CMP_TRIO_W, 2) > bx1 + 1e-6:
-                    continue
-                dx = abs((x + 0.5 * AOI21_1_W) - px)
-                dy = abs((ry + 0.5 * ROW_H) - py)
-                cand = (round(dx + dy, 4), round(dy, 4), round(dx, 4), ry, x, is_fs)
-                if best is None or cand < best:
-                    best = cand
-        if best is None:
-            raise RuntimeError(
-                f"No tapcell-free bay for {prefix}.u_cmp/{prefix}.u_inv_cmp/{prefix}.u_post"
-            )
-        _, _, _, ry, x, is_fs = best
-        row_blocked[ry].append((x, round(x + ADC8_CMP_TRIO_W, 2)))
-        orient = "FS" if is_fs else "N"
-        ordered[f"{prefix}.u_cmp"] = {"location": [x, ry], "orientation": orient}
-        ordered[f"{prefix}.u_inv_cmp"] = {
-            "location": [round(x + AOI21_1_W, 2), ry],
-            "orientation": orient,
-        }
-        ordered[f"{prefix}.u_post"] = {
-            "location": [round(x + AOI21_1_W + INV_1_W, 2), ry],
-            "orientation": orient,
-        }
-    return ordered
-
-
 def parse_tt_def_template(def_path: Path) -> dict[str, Any]:
     """Parse DBU, die area, ROW grid, and `ua[k]` pin X coordinates from `tt_analog_2x2.def`."""
     txt = def_path.read_text(encoding="utf-8")
@@ -659,6 +427,12 @@ def parse_tt_def_template(def_path: Path) -> dict[str, Any]:
     site_w = int(m_row.group(5)) / dbu
     row_x1 = round(row_x0 + row_sites * site_w, 2)
 
+    row_ys = [
+        int(m.group(1)) / dbu
+        for m in re.finditer(r"ROW\s+ROW_\d+\s+\S+\s+-?\d+\s+(-?\d+)\s+\S+", txt)
+    ]
+    row_y1 = round(max(row_ys) + ROW_H, 2) if row_ys else round(row_y0 + ROW_H, 2)
+
     ua_pins: dict[int, tuple[float, float]] = {}
     for m_pin in re.finditer(
         r"-\s+ua\[(\d+)\]\s+\+.*?\+\s+PLACED\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)",
@@ -674,6 +448,7 @@ def parse_tt_def_template(def_path: Path) -> dict[str, Any]:
         "row_x0": row_x0,
         "row_x1": row_x1,
         "row_y0": row_y0,
+        "row_y1": row_y1,
         "row0_is_fs": row0_is_fs,
         "ua_pins": ua_pins,
     }
@@ -813,36 +588,6 @@ def plan_tinytapeout_placements(
         core_x1=core_x1,
         macro_obstacles=obstacles,
     )
-    adc_specs = [spec for spec in specs if spec.cell == ADC_CELL_NAME]
-    if adc_specs:
-        # Normal rows above the ADC macro-boundary row (y = 27.44) and below DAC driver rows
-        first_adc_y = _snap_up(macro_y + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-        adc_rows: list[tuple[float, bool, float]] = []
-        ry = first_adc_y
-        while ry < first_drv_y - 1e-6:
-            row_idx = int(round((ry - tmpl["row_y0"]) / ROW_H))
-            is_fs = (row_idx % 2 == 1) ^ tmpl["row0_is_fs"]
-            tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
-            adc_rows.append((ry, is_fs, tap0))
-            ry = round(ry + ROW_H, 2)
-        reserved_drv = [
-            (
-                float(info["location"][1]),
-                float(info["location"][0]),
-                round(float(info["location"][0]) + CLKBUF20_W, 2),
-            )
-            for info in drv_placements.values()
-        ]
-        adc_placements = _plan_adc_cmp_post_placements(
-            [spec.path for spec in adc_specs],
-            [coords_by_path[spec.path] for spec in adc_specs],
-            rows=adc_rows,
-            core_x0=core_x0,
-            core_x1=core_x1,
-            macro_obstacles=obstacles,
-            reserved_placements=reserved_drv,
-        )
-        drv_placements.update(adc_placements)
     return macros_by_cell, drv_placements
 
 
@@ -906,16 +651,10 @@ def _validate_ishikai_macros(
             )
 
 
-def _stdcell_max_width(inst_name: str, adc8_post_names: set[str]) -> float:
-    """Return worst-case physical width (including resize headroom) for a pinned stdcell."""
+def _stdcell_max_width(inst_name: str) -> float:
+    """Return worst-case physical width for a pinned DAC `clkbuf_20` driver stdcell."""
     if inst_name.endswith((".u_term", ".u_buf")):
         return CLKBUF20_W
-    if inst_name.endswith(".u_cmp"):
-        return AOI21_1_W
-    if inst_name.endswith(".u_inv_cmp"):
-        return INV_1_W
-    if inst_name.endswith(".u_post"):
-        return BUF_4_W if inst_name in adc8_post_names else INV_4_W
     raise RuntimeError(f"Unrecognized manually placed stdcell instance: {inst_name}")
 
 
@@ -932,9 +671,6 @@ def _validate_ishikai_stdcells(
     row_blocked_map: dict[float, list[tuple[float, float]]] | None = None,
 ) -> None:
     """Fail closed on any stdcell OOB, off-grid, wrong parity, tapcell, macro, or pairwise overlap."""
-    adc8_post_names = {
-        k.removesuffix(".u_inv_cmp") + ".u_post" for k in drv_placements if k.endswith(".u_inv_cmp")
-    }
     bdy_rows = boundary_rows or set()
     std_boxes: list[tuple[str, float, float, float, float]] = []
     for name, info in drv_placements.items():
@@ -942,7 +678,7 @@ def _validate_ishikai_stdcells(
         y = float(info["location"][1])
         ry = round(y, 2)
         orient = str(info["orientation"])
-        w = _stdcell_max_width(name, adc8_post_names)
+        w = _stdcell_max_width(name)
         x1 = round(x + w, 2)
         y1 = round(y + ROW_H, 2)
 
@@ -1019,7 +755,7 @@ def plan_ishikai_placements(
     adc8_verilog_path: Path | None = None,
     adc8_inst: str = "u_adc_ramp_8b",
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]:
-    """Compute ISHI-KAI 960x960 macro ADC+DAC R-2R ladder, driver & comparator placements."""
+    """Compute ISHI-KAI 960x960 macro self-contained ADC & passive DAC + driver placements."""
     resolved_adc8 = adc8_verilog_path
     if resolved_adc8 is None:
         sibling = verilog_path.with_name("adc_ramp_8b.v")
@@ -1066,12 +802,12 @@ def plan_ishikai_placements(
         )
 
     # Vertical placement constraints:
-    # - snap macro Y to even ROW_H (2 * 3.92 = 7.84 um) for uniform row parity above every ladder
-    # - keep >= 10 rows above bottom core edge and >= 7 clean rows above top 8b ladder (4 above 4b)
+    # - snap macro Y to even ROW_H (2 * 3.92 = 7.84 um) for uniform row parity
+    # - keep >= 10 rows above bottom core edge; leave 7 clean driver rows above top East DAC
     min_my = _snap_up(row_y0 + 10 * ROW_H, 2 * ROW_H)  # 70.56
     max_dac_my = _snap_down(row_y1 - 2 * ROW_H - 14 * ROW_H, 2 * ROW_H)  # 862.40
+    max_adc8_my = _snap_down(row_y1 - 2 * ROW_H - 12 * ROW_H, 2 * ROW_H)  # 870.24
     max_adc_my = _snap_down(row_y1 - 2 * ROW_H - 8 * ROW_H, 2 * ROW_H)  # 885.92
-    cells_8b = (DAC_CELL_NAME, ADC8_CELL_NAME)
 
     coords_by_path: dict[str, tuple[float, float]] = {}
     for side in ("W", "E"):
@@ -1081,14 +817,17 @@ def plan_ishikai_placements(
         )
         if not side_specs:
             continue
-        max_ys = [max_dac_my if s.cell in cells_8b else max_adc_my for s in side_specs]
+        max_ys = [
+            max_dac_my
+            if s.cell == DAC_CELL_NAME
+            else (max_adc8_my if s.cell == ADC8_CELL_NAME else max_adc_my)
+            for s in side_specs
+        ]
         pitches: list[float] = []
-        for lower, upper in zip(side_specs[:-1], side_specs[1:], strict=True):
-            if lower.cell in cells_8b:
+        for lower, _upper in zip(side_specs[:-1], side_specs[1:], strict=True):
+            if lower.cell == DAC_CELL_NAME:
                 pitch_rows = 20
-            elif upper.cell in cells_8b:
-                # 4b below 8b: keep lower's top double-tap boundary & cmp rows disjoint from
-                # upper's below-ladder clkbuf_20 driver rows.
+            elif lower.cell == ADC8_CELL_NAME:
                 pitch_rows = 14
             else:
                 pitch_rows = 10
@@ -1110,9 +849,12 @@ def plan_ishikai_placements(
         if ys[0] < min_my - 1e-6 or any(
             y > max_y + 1e-6 for y, max_y in zip(ys, max_ys, strict=True)
         ):
-            raise RuntimeError(f"Cannot pack {len(side_specs)} ladders on side {side}: {ys}")
+            raise RuntimeError(f"Cannot pack {len(side_specs)} macros on side {side}: {ys}")
         for s, my in zip(side_specs, ys, strict=True):
-            mx = round(row_x0 + 30.24, 2) if side == "W" else round(row_x1 - s.w - 38.64, 2)
+            # West ADCs at x = row_x0 + 11.20 (41.44 um): cleanly straddle Metal4 PDN stripe pair 0
+            # ([46.32..56.32]; 8-bit ADCs also straddle stripe pair 1 [106.32..116.32]) while
+            # placing FN-flipped `adc_in` ~45 um from West `ua[0..3,12..15]` pins.
+            mx = round(row_x0 + 11.20, 2) if side == "W" else round(row_x1 - s.w - 38.64, 2)
             coords_by_path[s.path] = (mx, my)
 
     _validate_ishikai_macros(specs, coords_by_path, ua_pins, core_x0, core_x1, row_y0, row_y1)
@@ -1121,7 +863,11 @@ def plan_ishikai_placements(
     macros_by_cell: dict[str, dict[str, dict[str, Any]]] = {}
     for spec in specs:
         mx, my = coords_by_path[spec.path]
-        orient = "FN" if (spec.cell == ADC8_CELL_NAME and ua_pins[spec.ua_idx][0] == "W") else "N"
+        orient = (
+            "FN"
+            if (spec.cell in (ADC_CELL_NAME, ADC8_CELL_NAME) and ua_pins[spec.ua_idx][0] == "W")
+            else "N"
+        )
         orient_by_path[spec.path] = orient
         macros_by_cell.setdefault(spec.cell, {})[spec.path] = {
             "location": [mx, my],
@@ -1148,14 +894,14 @@ def plan_ishikai_placements(
         macro_boxes=macro_boxes,
     )
 
-    # Build tapcell-free driver row lists per side: 7 candidate rows above and 4 below each
-    # 8-bit ladder's boundary rows, filtered against global double-density boundary rows.
-    specs_8b = [spec for spec in specs if spec.cell in cells_8b]
+    # Build tapcell-free driver row lists for passive East DAC ladders only
+    # (ADC drivers and comparators are hardened inside `sc_adc_ramp_1ch_{4,8}b`).
+    dac_specs = [spec for spec in specs if spec.cell == DAC_CELL_NAME]
     side_rows: dict[str, list[tuple[float, bool, float]]] = {"W": [], "E": []}
     side_seen_ys: dict[str, set[float]] = {"W": set(), "E": set()}
     bottom_boundary_y = round(row_y0 + ROW_H, 2)  # skip ROW_0 (double-density taps)
     top_boundary_y = round(row_y1 - ROW_H, 2)  # ROW_228 (925.12, double-density taps)
-    for spec in specs_8b:
+    for spec in dac_specs:
         side = ua_pins[spec.ua_idx][0]
         _, my = coords_by_path[spec.path]
         first_above_y = _snap_up(my + spec.h + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
@@ -1197,23 +943,17 @@ def plan_ishikai_placements(
     drv_placements: dict[str, dict[str, Any]] = {}
     placed_drv_obstacles: list[tuple[float, float, float, float]] = []
     for side in ("W", "E"):
-        side_specs_8b = [spec for spec in specs_8b if ua_pins[spec.ua_idx][0] == side]
-        if not side_specs_8b:
+        side_dac_specs = [spec for spec in dac_specs if ua_pins[spec.ua_idx][0] == side]
+        if not side_dac_specs:
             continue
-        side_in_pin_xs = [
-            round(ADC8_MACRO_W - ADC8_IN_PIN_X, 2)
-            if orient_by_path[spec.path] == "FN"
-            else (ADC8_IN_PIN_X if spec.cell == ADC8_CELL_NAME else DAC_IN_PIN_X)
-            for spec in side_specs_8b
-        ]
         side_drv = _plan_dac_driver_placements(
-            [spec.path for spec in side_specs_8b],
-            [coords_by_path[spec.path] for spec in side_specs_8b],
+            [spec.path for spec in side_dac_specs],
+            [coords_by_path[spec.path] for spec in side_dac_specs],
             rows=side_rows[side],
             core_x0=core_x0,
             core_x1=core_x1,
             macro_obstacles=[*obstacles, *placed_drv_obstacles],
-            in_pin_xs=side_in_pin_xs,
+            in_pin_xs=[DAC_IN_PIN_X] * len(side_dac_specs),
             row_blocked_map=row_blocked_map,
         )
         drv_placements.update(side_drv)
@@ -1225,80 +965,6 @@ def plan_ishikai_placements(
                 round(float(info["location"][1]) + ROW_H, 2),
             )
             for info in side_drv.values()
-        )
-    drv_reserved = [
-        (
-            float(info["location"][1]),
-            float(info["location"][0]),
-            round(float(info["location"][0]) + CLKBUF20_W, 2),
-        )
-        for info in drv_placements.values()
-    ]
-    adc4_cmp_reserved: list[tuple[float, float, float]] = []
-    adc_specs = [spec for spec in specs if spec.cell == ADC_CELL_NAME]
-    if adc_specs:
-        cmp_rows: list[tuple[float, bool, float]] = []
-        for spec in adc_specs:
-            _, my = coords_by_path[spec.path]
-            first_above_y = _snap_up(my + ADC_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-            for r in range(3):
-                ry = round(first_above_y + r * ROW_H, 2)
-                if ry >= top_boundary_y - 1e-6 or ry in boundary_rows:
-                    continue
-                row_idx = int(round((ry - row_y0) / ROW_H))
-                is_fs = row_idx % 2 == 1
-                tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
-                cmp_rows.append((ry, is_fs, tap0))
-        adc4_placements = _plan_adc_cmp_post_placements(
-            [spec.path for spec in adc_specs],
-            [coords_by_path[spec.path] for spec in adc_specs],
-            rows=cmp_rows,
-            core_x0=core_x0,
-            core_x1=core_x1,
-            macro_obstacles=obstacles,
-            reserved_placements=drv_reserved,
-            row_blocked_map=row_blocked_map,
-        )
-        drv_placements.update(adc4_placements)
-        adc4_cmp_reserved = [
-            (
-                float(info["location"][1]),
-                float(info["location"][0]),
-                round(
-                    float(info["location"][0])
-                    + (INV_4_W if name.endswith(".u_post") else AOI21_1_W),
-                    2,
-                ),
-            )
-            for name, info in adc4_placements.items()
-        ]
-
-    adc8_specs = [spec for spec in specs if spec.cell == ADC8_CELL_NAME]
-    if adc8_specs:
-        adc8_cmp_rows: list[tuple[float, bool, float]] = []
-        for spec in adc8_specs:
-            _, my = coords_by_path[spec.path]
-            first_above_y = _snap_up(my + ADC8_MACRO_H + FP_MACRO_VERTICAL_HALO, ROW_H) + ROW_H
-            for r in range(4):
-                ry = round(first_above_y + r * ROW_H, 2)
-                if ry >= top_boundary_y - 1e-6 or ry in boundary_rows:
-                    continue
-                row_idx = int(round((ry - row_y0) / ROW_H))
-                is_fs = row_idx % 2 == 1
-                tap0 = round(row_x0 + (TAP_PITCH if is_fs else TAP_PITCH / 2.0), 2)
-                adc8_cmp_rows.append((ry, is_fs, tap0))
-        drv_placements.update(
-            _plan_adc8_cmp_trio_placements(
-                [spec.path for spec in adc8_specs],
-                [coords_by_path[spec.path] for spec in adc8_specs],
-                [orient_by_path[spec.path] for spec in adc8_specs],
-                rows=adc8_cmp_rows,
-                core_x0=core_x0,
-                core_x1=core_x1,
-                macro_obstacles=obstacles,
-                reserved_placements=[*drv_reserved, *adc4_cmp_reserved],
-                row_blocked_map=row_blocked_map,
-            )
         )
     macro_bdy_obstacles = [
         (
@@ -1342,7 +1008,7 @@ def _emit_ishikai_pdn_cfg(
     out_pdn_path: Path,
     drv_placements: dict[str, dict[str, Any]],
 ) -> Path:
-    """Emit `pdn_cfg.tcl` that also locks pinned analog stdcells as `FIRM` after tapcell insertion.
+    """Emit `pdn_cfg.tcl` that also locks pinned DAC `clkbuf_20` stdcells as `FIRM` after tapcell insertion.
 
     Running in `OpenROAD.GeneratePDN` (after `CutRows` + `TapEndcapInsertion`, before
     `GlobalPlacement`) avoids `ODB-0386` uncut-row warnings while preventing `NegotiationLegalizer`
@@ -1355,7 +1021,7 @@ def _emit_ishikai_pdn_cfg(
         entries.append(f"    {{{inst} {x} {y} {ori}}}")
 
     tcl_block = (
-        "\n# Pin pre-validated analog driver/comparator stdcells as FIRM\n"
+        "\n# Pin pre-validated DAC clkbuf_20 driver stdcells as FIRM\n"
         "# (after CutRows & TapEndcapInsertion, before GlobalPlacement / DetailedPlacement)\n"
         "set _blk [ord::get_db_block]\n"
         "set _dbu [$_blk getDefUnits]\n"
@@ -1396,6 +1062,249 @@ def _rewrite_dir_refs(obj: Any, src_dir: Path, dst_dir: Path) -> Any:
     return obj
 
 
+# GF180MCU PDK defaults for single-layer Metal4 vertical PDN stripes (Tiny Tapeout 2x2 tile)
+TT_PDN_VOFFSET = 16.32  # um from row_x0 to first VPWR stripe center
+TT_PDN_VWIDTH = 1.60  # um Metal4 stripe width
+TT_PDN_VSPACING = 1.70  # um Metal4 VPWR-to-VGND edge spacing (center delta = 3.30 um)
+TT_PDN_RAIL_HALF_W = (
+    0.30  # um half-width of Metal1 followpin rail (stripe ends at y0-0.30..y1+0.30)
+)
+
+
+def corner_voltage(cfg: dict[str, Any], default: float = 5.0) -> float:
+    """Derive OpenROAD IRDropReport supply voltage matching `DEFAULT_CORNER` operating conditions."""
+    corner = str(cfg.get("DEFAULT_CORNER") or "")
+    m = re.search(r"(\d+)v(\d+)$", corner)
+    if m:
+        return float(f"{m.group(1)}.{m.group(2)}")
+    if cfg.get("VDD_PIN_VOLTAGE") is not None:
+        return float(cfg["VDD_PIN_VOLTAGE"])
+    return default
+
+
+def format_vsrc_loc(points: list[tuple[float, float, float, float]]) -> str:
+    """Format `(x_um, y_um, size_um, voltage_V)` entries into strict OpenROAD PSM CSV `.loc` text."""
+    if not points:
+        raise ValueError("VSRC location list must be non-empty")
+    return "\n".join(f"{x:.3f},{y:.3f},{sz:.3f},{v:.3f}" for x, y, sz, v in points) + "\n"
+
+
+def plan_ishikai_vsrc_locations(
+    base_cfg: dict[str, Any],
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Compute realistic Metal5 perimeter core-ring strap feeds for ISHI-KAI (`VDD_BB`, `VSS`).
+
+    Places voltage sources strictly on the macro's perimeter power ring (South/North Metal5 core
+    ring straps and West/East Metal5 stripe-to-ring endpoints — zero interior sources) so
+    `OpenROAD.IRDropReport` solves current flow across the full Metal5/Metal4/Metal1 PDN mesh.
+    """
+    ca_x0, ca_y0, ca_x1, ca_y1 = (float(v) for v in base_cfg["CORE_AREA"])
+    row_x0 = _snap_up(ca_x0, SITE_W)
+    row_y0 = _snap_up(ca_y0, ROW_H)
+    row_x1 = _snap_down(ca_x1, SITE_W)
+    row_y1 = _snap_down(ca_y1, ROW_H)
+
+    vwidth = float(base_cfg.get("PDN_CORE_RING_VWIDTH", 8.0))
+    hwidth = float(base_cfg.get("PDN_CORE_RING_HWIDTH", 8.0))
+    vspacing = float(base_cfg.get("PDN_CORE_RING_VSPACING", 2.0))
+    hspacing = float(base_cfg.get("PDN_CORE_RING_HSPACING", 2.0))
+    voffset = float(base_cfg.get("PDN_CORE_RING_VOFFSET", 4.0))
+    hoffset = float(base_cfg.get("PDN_CORE_RING_HOFFSET", 4.0))
+
+    vdd_net = str((base_cfg.get("VDD_NETS") or ["VDD_BB"])[0])
+    gnd_net = str((base_cfg.get("GND_NETS") or ["VSS"])[0])
+    vdd_v = corner_voltage(base_cfg, default=4.5)
+
+    def _ring_perimeter_points(
+        ring_idx: int, voltage: float
+    ) -> list[tuple[float, float, float, float]]:
+        # ring_idx=0: inner ring (VDD_BB, -starts_with POWER); ring_idx=1: outer ring (VSS)
+        dx = voffset + ring_idx * (vwidth + vspacing) + 0.5 * vwidth
+        dy = hoffset + ring_idx * (hwidth + hspacing) + 0.5 * hwidth
+        x_w = round(row_x0 - dx, 2)
+        x_e = round(row_x1 + dx, 2)
+        y_s = round(row_y0 - dy, 2)
+        y_n = round(row_y1 + dy, 2)
+        pts: list[tuple[float, float, float, float]] = []
+        # South & North Metal5 core-ring strap entry points (corners + quarter/mid spans)
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+            x = round(x_w + frac * (x_e - x_w), 2)
+            pts.append((x, y_s, hwidth, voltage))
+            pts.append((x, y_n, hwidth, voltage))
+        # West & East perimeter Metal5 stripe-to-ring endpoints (25%, 50%, 75% macro height)
+        for frac in (0.25, 0.5, 0.75):
+            y = round(y_s + frac * (y_n - y_s), 2)
+            pts.append((x_w, y, vwidth, voltage))
+            pts.append((x_e, y, vwidth, voltage))
+        return pts
+
+    return {
+        vdd_net: _ring_perimeter_points(0, vdd_v),
+        gnd_net: _ring_perimeter_points(1, 0.0),
+    }
+
+
+def plan_tinytapeout_vsrc_locations(
+    base_cfg: dict[str, Any],
+    def_template_path: Path,
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Compute realistic top & bottom Metal4 stripe entry points for TTGF26c (`VPWR`, `VGND`).
+
+    Tiny Tapeout tiles feed single-layer vertical Metal4 `VPWR`/`VGND` stripes from horizontal
+    top/bottom tile rails. Placing `VSRC` boxes strictly at the bottom (`y_bot`) and top (`y_top`)
+    stripe endpoints models real current transport along the full vertical Metal4 stripe span.
+    """
+    tmpl = parse_tt_def_template(def_template_path)
+    row_x0 = float(tmpl["row_x0"])
+    row_x1 = float(tmpl["row_x1"])
+    y_bot = round(float(tmpl["row_y0"]) - TT_PDN_RAIL_HALF_W, 2)
+    y_top = round(float(tmpl["row_y1"]) + TT_PDN_RAIL_HALF_W, 2)
+
+    vpitch = float(base_cfg.get("PDN_VPITCH", base_cfg.get("FP_PDN_VPITCH", 38.87)))
+    voffset = float(base_cfg.get("PDN_VOFFSET", base_cfg.get("FP_PDN_VOFFSET", TT_PDN_VOFFSET)))
+    vwidth = float(base_cfg.get("PDN_VWIDTH", base_cfg.get("FP_PDN_VWIDTH", TT_PDN_VWIDTH)))
+    vspacing = float(base_cfg.get("PDN_VSPACING", base_cfg.get("FP_PDN_VSPACING", TT_PDN_VSPACING)))
+    pair_dx = round(vwidth + vspacing, 2)
+    # Keep box width strictly clear of adjacent rail (pair_dx = 3.30 um -> 2.0 um box leaves 1.30 um gap)
+    box_size = round(min(2.0, vwidth + 0.4), 2)
+
+    vdd_net = str(base_cfg.get("VDD_PIN") or "VPWR")
+    gnd_net = str(base_cfg.get("GND_PIN") or "VGND")
+    vdd_v = corner_voltage(base_cfg, default=3.0)
+
+    vdd_pts: list[tuple[float, float, float, float]] = []
+    gnd_pts: list[tuple[float, float, float, float]] = []
+    k = 0
+    while True:
+        x_vdd = round(row_x0 + voffset + k * vpitch, 2)
+        x_gnd = round(x_vdd + pair_dx, 2)
+        if x_gnd + 0.5 * vwidth > row_x1 + 1e-6:
+            break
+        vdd_pts.append((x_vdd, y_bot, box_size, vdd_v))
+        vdd_pts.append((x_vdd, y_top, box_size, vdd_v))
+        gnd_pts.append((x_gnd, y_bot, box_size, 0.0))
+        gnd_pts.append((x_gnd, y_top, box_size, 0.0))
+        k += 1
+
+    if not vdd_pts:
+        raise RuntimeError(
+            f"No Metal4 PDN stripes fit inside [{row_x0}, {row_x1}] (vpitch={vpitch})"
+        )
+    return {vdd_net: vdd_pts, gnd_net: gnd_pts}
+
+
+def _emit_vsrc_files(
+    out_dir: Path,
+    vsrc_by_net: dict[str, list[tuple[float, float, float, float]]],
+) -> dict[str, str]:
+    """Write per-net `.loc` files into `out_dir` and return LibreLane `VSRC_LOC_FILES` map."""
+    vsrc_cfg: dict[str, str] = {}
+    for net, points in vsrc_by_net.items():
+        slug = re.sub(r"[^a-z0-9]+", "_", net.lower()).strip("_")
+        loc_path = out_dir / f"vsrc_{slug}.loc"
+        loc_path.write_text(format_vsrc_loc(points), encoding="utf-8")
+        vsrc_cfg[net] = f"dir::{loc_path.name}"
+    return vsrc_cfg
+
+
+# Measured GF180MCU 7T 5V0 `fillcap_4` MOS decap (ngspice BSIM3v3: 5.18 fF @ 5.0 V, 5.22 fF @ 3.3 V)
+FILLCAP_4_CAP_FF = 5.18
+FILLCAP_UNIT_WEIGHTS: dict[str, int] = {
+    "fillcap_4": 1,
+    "fillcap_8": 2,
+    "fillcap_16": 4,
+    "fillcap_32": 8,
+    "fillcap_64": 16,
+}
+
+
+def parse_netlist_fillcap_decap_pf(
+    netlist_path: Path,
+    *,
+    cap_per_unit_ff: float = FILLCAP_4_CAP_FF,
+) -> tuple[dict[str, int], float]:
+    """Count GF180MCU `fillcap_{4,8,16,32,64}` cells in a `.pnl.v`/`.def` and return `(counts, c_pf)`."""
+    text = netlist_path.read_text(encoding="utf-8", errors="replace")
+    counts: dict[str, int] = {name: 0 for name in FILLCAP_UNIT_WEIGHTS}
+    for m in re.finditer(r"\bgf180mcu_fd_sc_mcu7t5v0__(fillcap_(?:4|8|16|32|64))\b", text):
+        counts[m.group(1)] += 1
+    total_units = sum(counts[name] * weight for name, weight in FILLCAP_UNIT_WEIGHTS.items())
+    return counts, (total_units * cap_per_unit_ff) * 1e-3
+
+
+def calibrated_pdn_profile(target: str) -> dict[str, float]:
+    """Return calibrated PDN RLC + simultaneous-switching profile for `ishikai` or `tinytapeout`."""
+    if target == "ishikai":
+        return {
+            "vdd_v": 5.0,
+            "r_per_rail_ohm": 0.25,  # 0.15 Ohm bondwire/padring + 0.10 Ohm M5/M4 macro mesh
+            "l_per_rail_nh": 2.0,  # QFN/wirebond package inductance per supply rail
+            "default_decap_pf": 225.0,  # ~43,388 fillcap_4-equiv units in 960x960 um macro
+            "min_decap_pf": 150.0,
+            "n_clkbuf20_gclk": 64.0,  # 8x 8-bit DACs updating simultaneously on gclk (32 kHz)
+            "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on gclk (32 kHz)
+            "n_clkbuf20_adc8": 32.0,  # 4x 8-bit ADCs stepping simultaneously on gclk_adc (320 kHz)
+            "adc_sample_period_ns": 3125.0,  # 320 kHz 8-bit ramp period
+        }
+    if target == "tinytapeout":
+        return {
+            "vdd_v": 3.3,
+            "r_per_rail_ohm": 0.50,  # single-layer M4 vertical stripes + tile rail + bondwire
+            "l_per_rail_nh": 2.0,
+            "default_decap_pf": 28.0,  # ~5,325 fillcap_4-equiv units in 2x2 TTGF26c tile
+            "min_decap_pf": 20.0,
+            "n_clkbuf20_gclk": 16.0,  # 2x 8-bit DACs updating simultaneously on clk (32 kHz)
+            "n_clkinv12_gclk": 16.0,  # 4x 4-bit ADCs stepping simultaneously on clk (32 kHz)
+            "adc_sample_period_ns": 31250.0,  # 32 kHz 4-bit ramp period
+        }
+    raise ValueError(f"Unsupported PDN profile target: {target}")
+
+
+def get_net_ir_drop_worst(metrics: dict[str, Any], net: str) -> float | None:
+    """Return worst-case static IR drop (V) for `net` across OpenROAD PSM metric keys."""
+    direct = metrics.get(f"design_powergrid__drop__worst__net:{net}")
+    if direct is not None:
+        return float(direct)
+    prefix = f"design_powergrid__drop__worst__net:{net}__corner:"
+    vals = [float(v) for k, v in metrics.items() if k.startswith(prefix) and v is not None]
+    if vals:
+        return max(vals)
+    return None
+
+
+def get_net_ir_drop_avg(metrics: dict[str, Any], net: str) -> float | None:
+    """Return average static IR drop (V) for `net` across OpenROAD PSM metric keys."""
+    direct = metrics.get(f"design_powergrid__drop__average__net:{net}")
+    if direct is not None:
+        return float(direct)
+    prefix = f"design_powergrid__drop__average__net:{net}__corner:"
+    vals = [float(v) for k, v in metrics.items() if k.startswith(prefix) and v is not None]
+    if vals:
+        return max(vals)
+    return None
+
+
+def validate_ir_drop_metrics(
+    metrics: dict[str, Any],
+    *,
+    nets: tuple[str, ...],
+    max_drop_v: float,
+) -> list[str]:
+    """Return signoff failure messages if calibrated static IR-drop metrics are missing or exceed limit."""
+    failures: list[str] = []
+    worst_ir = metrics.get("ir__drop__worst")
+    if worst_ir is None or float(worst_ir) <= 0.0 or float(worst_ir) > max_drop_v:
+        failures.append(f"ir__drop__worst={worst_ir} (expected 0 < drop <= {max_drop_v:.3f} V)")
+    for net in nets:
+        drop_v = get_net_ir_drop_worst(metrics, net)
+        if drop_v is None or drop_v <= 0.0 or drop_v > max_drop_v:
+            failures.append(
+                f"design_powergrid__drop__worst__net:{net}={drop_v} "
+                f"(expected 0 < drop <= {max_drop_v:.3f} V)"
+            )
+    return failures
+
+
 def generate_config(
     target: str,
     verilog_path: Path,
@@ -1425,6 +1334,7 @@ def generate_config(
             def_template_path=def_path,
             core_inst=core_inst,
         )
+        vsrc_by_net = plan_tinytapeout_vsrc_locations(base_cfg=base_cfg, def_template_path=def_path)
     elif target == "ishikai":
         base_path = (base_config_path or (ISHIKAI_DIR / "config.yaml")).resolve()
         pin_cfg = (pin_order_path or (ISHIKAI_DIR / "pin_order.cfg")).resolve()
@@ -1438,6 +1348,7 @@ def generate_config(
             adc8_verilog_path=adc8_verilog_path,
             adc8_inst=adc8_inst,
         )
+        vsrc_by_net = plan_ishikai_vsrc_locations(base_cfg=base_cfg)
     else:
         raise ValueError(f"Unsupported target: {target}")
 
@@ -1453,6 +1364,7 @@ def generate_config(
     macros_cfg = cfg.setdefault("MACROS", {})
     for cell_name, insts in macros_by_cell.items():
         macros_cfg.setdefault(cell_name, {})["instances"] = insts
+    cfg["VSRC_LOC_FILES"] = _emit_vsrc_files(out_path.parent, vsrc_by_net)
     if target == "ishikai":
         base_pdn_ref = base_cfg.get("PDN_CFG", "dir::pdn_cfg.tcl")
         base_pdn_path = (
@@ -1480,23 +1392,9 @@ def generate_config(
 
     counts = ", ".join(f"{len(insts)}x {cell}" for cell, insts in macros_by_cell.items())
     n_clkbuf = sum(1 for k in drv_placements if k.endswith((".u_term", ".u_buf")))
-    n_adc_cmp = sum(1 for k in drv_placements if k.endswith(".u_cmp"))
-    n_adc_inv = sum(1 for k in drv_placements if k.endswith(".u_inv_cmp"))
-    n_adc_post = sum(1 for k in drv_placements if k.endswith(".u_post"))
-    placement_summary = f"{n_clkbuf}x clkbuf_20 drivers"
-    if n_adc_inv:
-        n_4b_cmp = n_adc_cmp - n_adc_inv
-        n_4b_post = n_adc_post - n_adc_inv
-        if n_4b_cmp and n_4b_post == n_4b_cmp:
-            placement_summary += f", {n_4b_cmp}x 4b ADC u_cmp/u_post pairs"
-        elif n_4b_cmp:
-            placement_summary += f", {n_4b_cmp}x 4b ADC u_cmp"
-        placement_summary += f", {n_adc_inv}x 8b ADC u_cmp/u_inv_cmp/u_post trios"
-    elif n_adc_cmp and n_adc_post == n_adc_cmp:
-        placement_summary += f", {n_adc_cmp}x ADC u_cmp/u_post pairs"
-    elif n_adc_cmp:
-        placement_summary += f", {n_adc_cmp}x ADC u_cmp"
-    print(f"[chip] Generated {target} config -> {out_path} ({counts}, {placement_summary})")
+    print(
+        f"[chip] Generated {target} config -> {out_path} ({counts}, {n_clkbuf}x clkbuf_20 drivers)"
+    )
     for cell_name, insts in macros_by_cell.items():
         for name, info in insts.items():
             print(

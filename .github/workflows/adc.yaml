@@ -57,7 +57,7 @@ jobs:
       - name: Setup analog toolchain & GF180MCU PDK
         uses: ./.github/actions/setup-analog-env
 
-      - name: Verify ${{ matrix.bits }}-bit Ramp ADC (DRC, LVS, Magic PEX, PVT ngspice, render)
+      - name: Verify ${{ matrix.bits }}-bit Ramp ADC (DRC, LVS, Magic extresist PEX, Netgen dual-extractor, PVT/ΔINL ngspice, render)
         run: uv run python -m adc --bits ${{ matrix.bits }}
 
       - name: Verify ${{ matrix.bits }}-bit Ramp ADC Monte Carlo local mismatch (3.3 V & 5.0 V, N=50)

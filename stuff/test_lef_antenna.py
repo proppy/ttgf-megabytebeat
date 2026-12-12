@@ -27,6 +27,8 @@ class LefPin:
 
     name: str
     direction: str
+    use: str
+    shape: str | None
     gate_areas: tuple[str, ...]
     diff_areas: tuple[str, ...]
     layer: str
@@ -60,19 +62,25 @@ def _parse_lef_pins(lef_text: str) -> dict[str, LefPin]:
         assert m_dir, f"Expected DIRECTION line first in PIN {pin_name}, got: {body[0]!r}"
         direction = m_dir.group(1)
 
-        # 2. USE SIGNAL ;
-        assert body[1] == "    USE SIGNAL ;", (
-            f"Expected '    USE SIGNAL ;' after DIRECTION in PIN {pin_name}, got: {body[1]!r}"
+        # 2. USE <SIGNAL|POWER|GROUND> ;
+        m_use = re.fullmatch(r"    USE (SIGNAL|POWER|GROUND) ;", body[1])
+        assert m_use, (
+            f"Expected USE SIGNAL/POWER/GROUND after DIRECTION in PIN {pin_name}, got: {body[1]!r}"
         )
+        use = m_use.group(1)
 
-        # 3. Antenna property lines directly after USE SIGNAL ; and before PORT
+        # 3. Optional SHAPE / antenna property lines directly after USE and before PORT
         idx = 2
+        shape: str | None = None
         gate_areas: list[str] = []
         diff_areas: list[str] = []
         while idx < len(body) and body[idx] != "    PORT":
+            m_shape = re.fullmatch(r"    SHAPE (\S+) ;", body[idx])
             m_gate = re.fullmatch(r"    ANTENNAGATEAREA (\S+) ;", body[idx])
             m_diff = re.fullmatch(r"    ANTENNADIFFAREA (\S+) ;", body[idx])
-            if m_gate:
+            if m_shape:
+                shape = m_shape.group(1)
+            elif m_gate:
                 gate_areas.append(m_gate.group(1))
             elif m_diff:
                 diff_areas.append(m_diff.group(1))
@@ -105,6 +113,8 @@ def _parse_lef_pins(lef_text: str) -> dict[str, LefPin]:
         pins[pin_name] = LefPin(
             name=pin_name,
             direction=direction,
+            use=use,
+            shape=shape,
             gate_areas=tuple(gate_areas),
             diff_areas=tuple(diff_areas),
             layer=layer,
@@ -136,6 +146,7 @@ def test_dac_lef_antenna_properties() -> None:
     for name in expected_inputs:
         pin = pins[name]
         assert pin.direction == "INPUT"
+        assert pin.use == "SIGNAL"
         assert pin.gate_areas == ("0",)
         assert pin.diff_areas == ()
         assert pin.layer == "Metal2"
@@ -143,35 +154,56 @@ def test_dac_lef_antenna_properties() -> None:
     for name in expected_outputs:
         pin = pins[name]
         assert pin.direction == "OUTPUT"
+        assert pin.use == "SIGNAL"
         assert pin.gate_areas == ()
         assert pin.diff_areas == ("0",)
         assert pin.layer == "Metal2"
 
 
 def test_adc_lef_antenna_properties() -> None:
-    """Verify `r2r_ladder_4bit_sum` LEF emits zero gate/diff antenna areas on all 7 pins."""
+    """Verify `sc_adc_ramp_1ch_4b` LEF emits exact signal/PG pins and real foundry antenna areas."""
     _, cell, _ = adc.build_adc()
+    assert cell.name == "sc_adc_ramp_1ch_4b"
+    assert math.isclose(cell.info["width"], 50.40)
+    assert math.isclose(cell.info["height"], 24.64)
+
     lef_text = analog.export_lef(cell)
-    _assert_macro_envelope(lef_text, "r2r_ladder_4bit_sum")
+    _assert_macro_envelope(lef_text, "sc_adc_ramp_1ch_4b")
+    lines = lef_text.splitlines()
+    assert "  SIZE 50.400 BY 24.640 ;" in lines
+    assert "  SYMMETRY X Y ;" in lines
 
     pins = _parse_lef_pins(lef_text)
-    expected_inputs = {"term", *(f"in[{b}]" for b in range(4)), "sum_in"}
-    expected_outputs = {"out"}
-    assert set(pins) == expected_inputs | expected_outputs
+    expected_steps = {f"step[{b}]" for b in range(4)}
+    assert set(pins) == expected_steps | {"adc_in", "cmp", "VDD", "VSS"}
 
-    for name in expected_inputs:
+    for name in expected_steps:
         pin = pins[name]
         assert pin.direction == "INPUT"
-        assert pin.gate_areas == ("0",)
+        assert pin.use == "SIGNAL"
+        assert len(pin.gate_areas) == 1 and float(pin.gate_areas[0]) > 4.0
         assert pin.diff_areas == ()
         assert pin.layer == "Metal2"
 
-    for name in expected_outputs:
-        pin = pins[name]
-        assert pin.direction == "OUTPUT"
-        assert pin.gate_areas == ()
-        assert pin.diff_areas == ("0",)
-        assert pin.layer == "Metal2"
+    adc_in = pins["adc_in"]
+    assert adc_in.direction == "INPUT"
+    assert adc_in.use == "SIGNAL"
+    assert adc_in.gate_areas == ("0",)
+    assert adc_in.layer == "Metal2"
+
+    cmp_pin = pins["cmp"]
+    assert cmp_pin.direction == "OUTPUT"
+    assert cmp_pin.use == "SIGNAL"
+    assert len(cmp_pin.diff_areas) == 1 and float(cmp_pin.diff_areas[0]) > 0.5
+    assert cmp_pin.layer == "Metal2"
+
+    for pg_name, pg_use, n_stripes in (("VDD", "POWER", 3), ("VSS", "GROUND", 4)):
+        pg = pins[pg_name]
+        assert pg.direction == "INOUT"
+        assert pg.use == pg_use
+        assert pg.shape is None
+        assert pg.layer == "Metal3"
+        assert len(pg.rects) == n_stripes
 
 
 def test_inout_pin_emits_both_antenna_areas() -> None:
@@ -197,53 +229,64 @@ def test_inout_pin_emits_both_antenna_areas() -> None:
     assert set(pins) == {"io"}
     pin = pins["io"]
     assert pin.direction == "INOUT"
+    assert pin.use == "SIGNAL"
     assert pin.gate_areas == ("0",)
     assert pin.diff_areas == ("0",)
     assert pin.layer == "Metal2"
 
 
 def test_adc8_lef_antenna_properties() -> None:
-    """Verify `r2r_ladder_8bit_sum` LEF emits exact envelope and zero antenna areas on all 11 pins."""
+    """Verify `sc_adc_ramp_1ch_8b` LEF emits exact envelope, Metal3 PG stripes, and real antenna areas."""
     _, cell, _ = adc.build_adc(bits=8)
-    assert cell.name == "r2r_ladder_8bit_sum"
-    assert math.isclose(cell.info["width"], 70.0)
-    assert math.isclose(cell.info["height"], 26.32)
+    assert cell.name == "sc_adc_ramp_1ch_8b"
+    assert math.isclose(cell.info["width"], 116.48)
+    assert math.isclose(cell.info["height"], 40.32)
 
     lef_text = analog.export_lef(cell)
-    _assert_macro_envelope(lef_text, "r2r_ladder_8bit_sum")
+    _assert_macro_envelope(lef_text, "sc_adc_ramp_1ch_8b")
     lines = lef_text.splitlines()
-    assert "  SIZE 70.000 BY 26.320 ;" in lines
+    assert "  SIZE 116.480 BY 40.320 ;" in lines
     assert "  SYMMETRY X Y ;" in lines
 
     pins = _parse_lef_pins(lef_text)
-    expected_inputs = {"term", *(f"in[{b}]" for b in range(8)), "sum_in"}
-    expected_outputs = {"out"}
-    assert set(pins) == expected_inputs | expected_outputs
+    expected_steps = {f"step[{b}]" for b in range(8)}
+    assert set(pins) == expected_steps | {"adc_in", "cmp", "VDD", "VSS"}
 
-    for name in expected_inputs:
+    for name in expected_steps:
         pin = pins[name]
         assert pin.direction == "INPUT"
-        assert pin.gate_areas == ("0",)
+        assert pin.use == "SIGNAL"
+        assert len(pin.gate_areas) == 1 and float(pin.gate_areas[0]) > 1.0
         assert pin.diff_areas == ()
         assert pin.layer == "Metal2"
 
-    for name in expected_outputs:
-        pin = pins[name]
-        assert pin.direction == "OUTPUT"
-        assert pin.gate_areas == ()
-        assert pin.diff_areas == ("0",)
-        assert pin.layer == "Metal2"
+    adc_in = pins["adc_in"]
+    assert adc_in.direction == "INPUT"
+    assert adc_in.gate_areas == ("0",)
+    assert adc_in.layer == "Metal2"
+
+    cmp_pin = pins["cmp"]
+    assert cmp_pin.direction == "OUTPUT"
+    assert len(cmp_pin.diff_areas) == 1 and float(cmp_pin.diff_areas[0]) > 1.0
+    assert cmp_pin.layer == "Metal2"
+
+    for pg_name, pg_use, n_stripes in (("VDD", "POWER", 5), ("VSS", "GROUND", 6)):
+        pg = pins[pg_name]
+        assert pg.direction == "INOUT"
+        assert pg.use == pg_use
+        assert pg.shape is None
+        assert pg.layer == "Metal3"
+        assert len(pg.rects) == n_stripes
 
 
 def _write_mock_mixed_spef(
     path: Path,
     *,
-    omit_adc8_vsum_ch: int | None = None,
     omit_top_net: str | None = None,
-    adc4_drv_r: float = 10.0,
-    adc8_drv_r: float = 35.0,
+    adc4_in_r: float = 30.0,
+    adc8_in_r: float = 55.0,
 ) -> Path:
-    """Write a minimal IEEE 1481 SPEF with 5x 8b DAC + 4x 4b ADC + 4x 8b ADC nets."""
+    """Write a minimal IEEE 1481 SPEF with 5x 8b DAC + 4x 4b ADC + 4x 8b ADC top-level nets."""
     nets: list[tuple[str, float, float]] = []
 
     def _escape(name: str) -> str:
@@ -254,35 +297,18 @@ def _write_mock_mixed_spef(
 
     # Top-level analog pins ua[0..12]
     for ch in range(4):
-        nets.append((f"ua[{ch}]", 30.0 + ch, 0.012))
+        nets.append((f"ua[{ch}]", adc4_in_r + ch, 0.012))
     for ch in range(5):
         nets.append((f"ua[{4 + ch}]", 40.0 + ch, 0.015))
     for ch in range(4):
-        nets.append((f"ua[{9 + ch}]", 55.0 + ch, 0.016))
+        nets.append((f"ua[{9 + ch}]", adc8_in_r + ch, 0.016))
 
-    # 5x 8-bit DACs (in_drv[0..7] + term_drv, NO vsum)
+    # 5x 8-bit passive DACs (in_drv[0..7] + term_drv)
     for ch in range(5):
         pfx = f"u_megabytebeat.{_inst_name('r2r_dac', ch)}"
         nets.append((f"{pfx}.term_drv", 18.0 + ch, 0.010))
         for b in range(8):
             nets.append((f"{pfx}.in_drv[{b}]", 20.0 + ch, 0.011))
-
-    # 4x 4-bit ADCs (in_drv[0..3] + term_drv + vsum)
-    for ch in range(4):
-        pfx = f"u_megabytebeat.{_inst_name('adc_ramp', ch)}"
-        nets.append((f"{pfx}.term_drv", adc4_drv_r + ch, 0.009))
-        for b in range(4):
-            nets.append((f"{pfx}.in_drv[{b}]", adc4_drv_r + ch, 0.009))
-        nets.append((f"{pfx}.vsum", 15.0 + ch, 0.002))
-
-    # 4x 8-bit ADCs (in_drv[0..7] + term_drv + vsum)
-    for ch in range(4):
-        pfx = f"u_adc_ramp_8b.{_inst_name('adc_ramp_8b', ch)}"
-        nets.append((f"{pfx}.term_drv", adc8_drv_r + ch, 0.010))
-        for b in range(8):
-            nets.append((f"{pfx}.in_drv[{b}]", adc8_drv_r + ch, 0.010))
-        if omit_adc8_vsum_ch != ch:
-            nets.append((f"{pfx}.vsum", 18.0 + ch, 0.003))
 
     if omit_top_net is not None:
         nets = [item for item in nets if item[0] != omit_top_net]
@@ -309,7 +335,7 @@ def _write_mock_mixed_spef(
 
 
 def test_spef_disambiguation_dac8_adc4_adc8(tmp_path: Path) -> None:
-    """Verify DAC8, ADC4, and ADC8 SPEF checkers disambiguate cleanly via `vsum`."""
+    """Verify DAC8, ADC4, and ADC8 SPEF checkers validate all three analog banks cleanly."""
     spef = _write_mock_mixed_spef(tmp_path / "mixed.spef")
 
     dac_res = dac.check_dac_parasitics(spef, channels=5, out_nets=[f"ua[{i}]" for i in range(4, 9)])
@@ -325,8 +351,7 @@ def test_spef_disambiguation_dac8_adc4_adc8(tmp_path: Path) -> None:
     assert len(adc4_res.channels) == 4
     for ch in range(4):
         assert adc4_res.channels[ch].in_net == f"ua[{ch}]"
-        assert len(adc4_res.channels[ch].bit_rc) == 4
-        assert math.isclose(adc4_res.channels[ch].bit_rc[0][0], 10.0 + ch)
+        assert math.isclose(adc4_res.channels[ch].in_rc[0], 30.0 + ch)
 
     adc8_res = adc.check_adc_parasitics(
         spef, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
@@ -335,33 +360,19 @@ def test_spef_disambiguation_dac8_adc4_adc8(tmp_path: Path) -> None:
     assert len(adc8_res.channels) == 4
     for ch in range(4):
         assert adc8_res.channels[ch].in_net == f"ua[{9 + ch}]"
-        assert len(adc8_res.channels[ch].bit_rc) == 8
-        assert math.isclose(adc8_res.channels[ch].bit_rc[0][0], 35.0 + ch)
+        assert math.isclose(adc8_res.channels[ch].in_rc[0], 55.0 + ch)
 
 
 def test_spef_disambiguation_negative_and_thresholds(tmp_path: Path) -> None:
-    """Verify missing `vsum`, tighter 8-bit driver R budget (60 Ohm), and missing/bad `in_nets` fail."""
-    # Missing vsum on one 8-bit ADC breaks both ADC8 (found 3) and DAC8 (found 6).
-    spef_no_vsum = _write_mock_mixed_spef(tmp_path / "no_vsum.spef", omit_adc8_vsum_ch=2)
-    adc8_bad = adc.check_adc_parasitics(
-        spef_no_vsum, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
+    """Verify tighter 8-bit `adc_in` budget (200 Ohm vs 500 Ohm) and missing/bad `in_nets` fail."""
+    # 250 Ohm ua[*] routing R passes 4-bit ADC (< 500 Ohm) but fails 8-bit ADC (>= 200 Ohm).
+    spef_r250 = _write_mock_mixed_spef(tmp_path / "r250.spef", adc4_in_r=250.0, adc8_in_r=250.0)
+    assert adc.check_adc_parasitics(spef_r250, channels=4, bits=4).ok
+    adc8_r250 = adc.check_adc_parasitics(
+        spef_r250, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
     )
-    assert not adc8_bad.ok
-    assert any("found 3" in v for v in adc8_bad.violations)
-    dac_bad = dac.check_dac_parasitics(
-        spef_no_vsum, channels=5, out_nets=[f"ua[{i}]" for i in range(4, 9)]
-    )
-    assert not dac_bad.ok
-    assert any("found 6" in v for v in dac_bad.violations)
-
-    # 65 Ohm driver R passes 4-bit ADC (< 200 Ohm) but fails 8-bit ADC (>= 60 Ohm).
-    spef_r65 = _write_mock_mixed_spef(tmp_path / "r65.spef", adc4_drv_r=65.0, adc8_drv_r=65.0)
-    assert adc.check_adc_parasitics(spef_r65, channels=4, bits=4).ok
-    adc8_r65 = adc.check_adc_parasitics(
-        spef_r65, channels=4, bits=8, in_nets=[f"ua[{i}]" for i in range(9, 13)]
-    )
-    assert not adc8_r65.ok
-    assert any(">= 60.0 Ohm" in v for v in adc8_r65.violations)
+    assert not adc8_r250.ok
+    assert any(">= 200.0 Ohm" in v for v in adc8_r250.violations)
 
     # Missing ua[12] fails cleanly; mismatched in_nets count fails cleanly.
     spef_no_ua12 = _write_mock_mixed_spef(tmp_path / "no_ua12.spef", omit_top_net="ua[12]")
@@ -372,7 +383,7 @@ def test_spef_disambiguation_negative_and_thresholds(tmp_path: Path) -> None:
     assert any("ua[12]" in v for v in adc8_missing_in.violations)
 
     bad_len = adc.check_adc_parasitics(
-        spef_r65, channels=4, bits=8, in_nets=["ua[9]", "ua[10]", "ua[11]"]
+        spef_r250, channels=4, bits=8, in_nets=["ua[9]", "ua[10]", "ua[11]"]
     )
     assert not bad_len.ok
     assert any("in_nets length" in v for v in bad_len.violations)

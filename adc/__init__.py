@@ -8,11 +8,13 @@ from pathlib import Path
 
 from adc import macro
 from adc.macro import (
+    ADC_4B_TARGET_CELLS,
     ADC_8B_TARGET_CELLS,
     AMS_SUBCKT,
     BITS,
     BITS_8,
     BUF_2_CELL,
+    CANONICAL_PINS,
     CANONICAL_PINS_8B,
     CELL_NAME,
     CELL_NAME_8B,
@@ -30,6 +32,7 @@ from adc.macro import (
     build,
     build_adc,
     check_adc_parasitics,
+    compare_adc_corners,
     export_ams_spice,
     export_cosim_spice,
     find_spice,
@@ -46,12 +49,14 @@ from adc.macro import (
 ADC_DIR = Path(__file__).resolve().parent
 
 __all__ = [
+    "ADC_4B_TARGET_CELLS",
     "ADC_8B_TARGET_CELLS",
     "ADC_DIR",
     "AMS_SUBCKT",
     "BITS",
     "BITS_8",
     "BUF_2_CELL",
+    "CANONICAL_PINS",
     "CANONICAL_PINS_8B",
     "CELL_NAME",
     "CELL_NAME_8B",
@@ -69,6 +74,7 @@ __all__ = [
     "build",
     "build_adc",
     "check_adc_parasitics",
+    "compare_adc_corners",
     "export_ams_spice",
     "export_cosim_spice",
     "find_spice",

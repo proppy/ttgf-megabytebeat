@@ -62,6 +62,16 @@ inputs:
     required: false
     type: string
     default: ''
+  fifo-module:
+    description: Verilog FIFO wrapper module instantiated for internal proc channels (empty string materializes internal XLS FIFOs).
+    required: false
+    type: string
+    default: 'xls_fifo_wrapper'
+  default-fifo-config:
+    description: "optional textproto FifoConfigProto for channels without an explicit DSLX depth (e.g. 'depth: 0 bypass: true')."
+    required: false
+    type: string
+    default: ''
   dslx-search-path:
     description: colon-delimited DSLX module search path.
     required: false
@@ -88,7 +98,15 @@ runs:
     - name: convert DSLX to XLS ir
       run: |
         mkdir -p "$(dirname "${{ inputs.ir-path }}")" "$(dirname "${{ inputs.opt-ir-path }}")" "$(dirname "${{ inputs.verilog-path }}")"
-        ir_converter_main "--dslx_stdlib_path=${{ steps.setup-xls.outputs.stdlib-path }}" --dslx_path=${{ inputs.dslx-search-path }} --top=${{ inputs.dslx-top }} ${{ inputs.dslx-path }} > ${{ inputs.ir-path }}
+        IR_ARGS=(
+          "--dslx_stdlib_path=${{ steps.setup-xls.outputs.stdlib-path }}"
+          "--dslx_path=${{ inputs.dslx-search-path }}"
+          "--top=${{ inputs.dslx-top }}"
+        )
+        if [[ -n "${{ inputs.default-fifo-config }}" ]]; then
+          IR_ARGS+=("--default_fifo_config=${{ inputs.default-fifo-config }}")
+        fi
+        ir_converter_main "${IR_ARGS[@]}" ${{ inputs.dslx-path }} > ${{ inputs.ir-path }}
       shell: bash
     - name: optimize XLS IR
       run: |
@@ -106,9 +124,13 @@ runs:
           --clock_period_ps="${{ inputs.clock-period-ps }}"
           --delay_model="${{ inputs.delay-model }}"
           --reset="${{ inputs.verilog-reset-signal-name }}"
+          --fifo_module="${{ inputs.fifo-module }}"
           --output_schedule_path="${{ inputs.opt-ir-path }}.sched"
           --output_schedule_ir_path="${{ inputs.opt-ir-path }}.sched.ir"
         )
+        if [[ -z "${{ inputs.fifo-module }}" ]]; then
+          CODEGEN_ARGS+=(--materialize_internal_fifos=true)
+        fi
         if [[ -n "${{ inputs.ffi-fallback-delay-ps }}" ]]; then
           CODEGEN_ARGS+=(--ffi_fallback_delay_ps="${{ inputs.ffi-fallback-delay-ps }}")
         fi

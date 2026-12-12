@@ -24,15 +24,15 @@ from stuff.top_cocotb import (
     run_reset_and_standby,
     run_transport,
 )
-from stuff.wav_cocotb import run_wav
+from stuff.wav_cocotb import run_wav, run_wav_param_sweep
 
 pytestmark = pytest.mark.cocotb
 
 # Opaque-box convergence margins in `gclk` (32 kHz) ticks:
 # - Cold start: 2 gclk (input_sync) + 26 gclk (257 gclk_adc sweep) + 4 gclk (sample_tick) = 32 -> 40
-# - Mid-run CV change: 52 gclk (2x 256-step sweep) + 4 gclk (sample_tick) = 56 -> 60
+# - Mid-run CV change: 77 gclk (1 in-flight + 2 confirm sweeps for 1-LSB hysteresis) + 4 gclk = 81 -> 84
 _SETTLE_COLD_GCLK = 40
-_SETTLE_MIDRUN_GCLK = 60
+_SETTLE_MIDRUN_GCLK = 84
 
 
 @cocotb.test()
@@ -158,10 +158,16 @@ async def cocotb_ena_flush_clears_syncs(dut):
         dut.ena.value = 0
         dut.step_in.value = 0
         dut.step_mode.value = 0
+        dut.grain_up.value = 0
+        dut.grain_down.value = 0
         dut.side.value = 0
         for _ in range(4):
             await RisingEdge(dut.clk)
         await Timer(500, unit="ns")
+        assert int(dut.vdd_bb_hi_s.value) == 1
+        assert int(dut.vss_lo_s.value) == 0
+        assert h.adc.ladder_codes() == [0] * 4
+        assert h.adc8 is not None and h.adc8.ladder_codes() == [0] * 4
         assert h.dac.codes() == [0] * 8
 
         await FallingEdge(dut.clk)
@@ -173,18 +179,17 @@ async def cocotb_ena_flush_clears_syncs(dut):
 
 @cocotb.test()
 async def cocotb_sides_and_live_lut_sweep(dut):
-    """Verify all 4 `Side` banks (SIDE_A, SIDE_B, BONUS, DMM) and live ADC LUT sweeps."""
+    """Verify all 4 `Side` banks (all 24 tracks + DMM) across boundary CVs `(0,0,0,0)` & `(15,15,15,15)` and live sweeps."""
     async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
-        h.set_knobs((5, 1, 3, 2))
-        for side in (0, 1, 2, 3):
-            await h.run_ticks(4, side=side)
-
-        h.set_knobs((15, 0, 15, 0))
-        for side in (0, 1, 2, 3):
-            await h.run_ticks(4, side=side)
-
-        for side in (0, 1, 2, 3):
-            await h.run_ticks(4, side=side)
+        # Each 16-tick pass sweeps all 4 Side banks while latching the next CV vector at tick % 16 == 0:
+        # Pass 0: INIT_PARAMS active, latches (0, 0, 0, 0)
+        # Pass 1: (0, 0, 0, 0) active across all 24 tracks, latches (15, 15, 15, 15)
+        # Pass 2: (15, 15, 15, 15) active across all 24 tracks, latches (5, 1, 3, 2)
+        # Pass 3: (5, 1, 3, 2) active across all 24 tracks
+        for next_cv in ((0, 0, 0, 0), (15, 15, 15, 15), (5, 1, 3, 2), (5, 1, 3, 2)):
+            h.set_knobs(next_cv)
+            for side in (0, 1, 2, 3):
+                await h.run_ticks(4, side=side)
 
 
 @cocotb.test()
@@ -203,6 +208,111 @@ async def cocotb_step_in_dmm_staircase(dut):
         await h.run_ticks(8, step_mode=True, step_in=True, side=3)
         assert (h.t >> 8) == 2
         assert h.dac.codes() == [2] * 8
+
+
+@cocotb.test()
+async def cocotb_grain_size_all_lengths_and_loop(dut):
+    """Verify saturating `grain_down`/`grain_up` across all 8 lengths, 64-sample loop wrap & contiguous steps."""
+    async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
+        # Enter step_mode and pulse grain_down 4x (3 -> 2 -> 1 -> 0 -> saturates at 0 -> len=64).
+        await h.run_ticks(4, step_mode=True)
+        for _ in range(4):
+            await h.run_ticks(2, step_mode=True, grain_down=True)
+            await h.run_ticks(2, step_mode=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 0
+
+        # Loop a full 64-sample grain + wrap around to offset 0 (260 core ticks = 65 samples).
+        await h.run_ticks(260, step_mode=True)
+        assert h.grain_base == 0
+
+        # Step through all 8 grain sizes (0..7: 64, 96, 192, 256, 384, 768, 1280, 1792),
+        # issuing one contiguous `step_in` pulse at each size and verifying bit-exact DACs/PCM.
+        expected_base = 0
+        for sel_i, expected_len in enumerate((64, 96, 192, 256, 384, 768, 1280, 1792)):
+            assert h.grain_sel == sel_i
+            await h.run_ticks(2, step_mode=True, step_in=True)
+            await h.run_ticks(6, step_mode=True)
+            expected_base += expected_len
+            assert h.grain_base == expected_base
+            if sel_i < 7:
+                await h.run_ticks(2, step_mode=True, grain_up=True)
+                await h.run_ticks(2, step_mode=True)
+
+        # Extra grain_up pulses saturate cleanly at 7 (1792).
+        await h.run_ticks(4, step_mode=True, grain_up=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 7
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(6, step_mode=True)
+        assert h.grain_base == expected_base + 1792
+
+
+@cocotb.test()
+async def cocotb_grain_size_both_reset_shrink_and_flush(dut):
+    """Verify both-HIGH reset to 3, shrink wrap when `grain_off >= new_len`, `t_reset`, and `ena` flush."""
+    async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
+        # Advance 70 samples in default 256-sample grain (`grain_off == 70`).
+        await h.run_ticks(4, step_mode=True)
+        await h.run_ticks(280, step_mode=True)
+        assert h.grain_sel == 3 and h.grain_off >= 64
+
+        # Shrink 3x down to grain_sel=0 (len=64 <= grain_off): must immediately wrap grain_off to 0.
+        for _ in range(3):
+            await h.run_ticks(2, step_mode=True, grain_down=True)
+            await h.run_ticks(2, step_mode=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 0 and h.grain_off < 64
+
+        # t_reset clears (grain_base, grain_off) to (0, 0) while preserving grain_sel == 0.
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_base == 64
+        await h.run_ticks(4, step_mode=True, t_reset=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_base == 0 and h.grain_sel == 0
+
+        # Pressing BOTH grain_up && grain_down simultaneously snaps immediately to 3 (256).
+        await h.run_ticks(4, step_mode=True, grain_up=True, grain_down=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 3
+
+        # Staggered chord: hold grain_up (3 -> 4), then press grain_down while holding grain_up -> snaps to 3;
+        # release grain_up first while holding grain_down -> stays at 3 (no spurious decrement).
+        await h.run_ticks(4, step_mode=True, grain_up=True)
+        await h.run_ticks(4, step_mode=True, grain_up=True, grain_down=True)
+        await h.run_ticks(4, step_mode=True, grain_down=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 3
+
+        # Verify step_in now steps by +256 (default).
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(6, step_mode=True)
+        assert h.grain_base == 256
+
+        # Change grain_sel to 5, then drop ena -> re-enable resets grain_sel cleanly back to 3.
+        for _ in range(2):
+            await h.run_ticks(2, step_mode=True, grain_up=True)
+            await h.run_ticks(2, step_mode=True)
+        await h.run_ticks(4, step_mode=True)
+        assert h.grain_sel == 5
+
+        await h.adapter.set_ena(0)
+        dut.step_mode.value = 0
+        dut.step_in.value = 0
+        dut.grain_up.value = 0
+        dut.grain_down.value = 0
+        for _ in range(4):
+            await RisingEdge(dut.clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes() == [0] * 8
+
+        await h.adapter.set_ena(1)
+        h.reset_golden_state()
+        await h.run_ticks(4, step_mode=True)
+        await h.run_ticks(2, step_mode=True, step_in=True)
+        await h.run_ticks(6, step_mode=True)
+        assert h.grain_sel == 3 and h.grain_base == 256
 
 
 async def _wait_gclk_and_check_dacs(
@@ -261,24 +371,27 @@ async def cocotb_adc8b_mode00_clamps_8b_ladders(dut):
 
 @cocotb.test()
 async def cocotb_adc8b_mode01_synth_all_sides(dut):
-    """Verify `adc_mode=01` full 8-bit synth across Side A, Side B & Bonus (including T1 `m0=0` safety)."""
+    """Verify `adc_mode=01` full 8-bit synth across Side A/B/Bonus at nominal, all-zero & all-ones 8b CVs."""
     p4 = (15, 0, 15, 0)
     p8 = (0x2A, 0x37, 0xA0, 0x81)
     async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b01) as h:
         h.set_knobs(p4)
-        h.set_knobs_8b(p8)
-        for idx, side in enumerate((0, 1, 2)):
-            wait = _SETTLE_COLD_GCLK if idx == 0 else 4
-            await _wait_gclk_and_check_dacs(
-                h, wait, adc_mode=0b01, params_4b=p4, params_8b=p8, side=side, check_frames=2
-            )
-
-        # Boundary code p8=(0, 0, 0, 0) checks T1 divide-by-zero clamp on hardware.
-        p8_zero = (0, 0, 0, 0)
-        h.set_knobs_8b(p8_zero)
-        await _wait_gclk_and_check_dacs(
-            h, _SETTLE_MIDRUN_GCLK, adc_mode=0b01, params_4b=p4, params_8b=p8_zero, side=0
-        )
+        for vec_idx, vec_p8 in enumerate((p8, (0, 0, 0, 0), (255, 255, 255, 255))):
+            h.set_knobs_8b(vec_p8)
+            for side_idx, side in enumerate((0, 1, 2)):
+                if side_idx == 0:
+                    wait = _SETTLE_COLD_GCLK if vec_idx == 0 else _SETTLE_MIDRUN_GCLK
+                else:
+                    wait = 4
+                await _wait_gclk_and_check_dacs(
+                    h,
+                    wait,
+                    adc_mode=0b01,
+                    params_4b=p4,
+                    params_8b=vec_p8,
+                    side=side,
+                    check_frames=2,
+                )
 
 
 @cocotb.test()
@@ -349,8 +462,136 @@ async def cocotb_adc8b_dynamic_mode_switch_and_ena_flush(dut):
         assert h.adc8.ladder_codes() == [0] * 4
 
 
+@cocotb.test()
+async def cocotb_adc_hysteresis_4b(dut):
+    """Verify 4-bit ADC 1-LSB digital hysteresis suppresses boundary dither while tracking 0/1/14/15."""
+
+    async def _advance_to_step0(h: TransportHarness, *, max_ticks: int = 24) -> None:
+        for _ in range(max_ticks):
+            await RisingEdge(h.adapter.core_clk)
+            await Timer(500, unit="ns")
+            if h.adc.ladder_codes()[0] == 15:  # step_eff == 0
+                return
+        raise AssertionError("4-bit ADC ladder never reached step 0")
+
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b10) as h:
+        # Sweep 1 (cold start): commits boundary codes [0, 1, 14, 15] immediately.
+        h.set_knobs((0, 1, 14, 15))
+        await _advance_to_step0(
+            h
+        )  # end of Sweep 1 (step wraps 15 -> 0); set Sweep 2 before commit edge
+        h.set_knobs((1, 0, 15, 14))
+        # Sweep 1 commits on the next rising edge and updates pcm on sample_tick (+4 ticks).
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 1 << 4, 14 << 4, 15 << 4]
+
+        # Sweep 2 ([1, 0, 15, 14]): ch0 holds 0, ch1 snaps to rail 0, ch2 snaps to rail 15, ch3 holds 15.
+        await _advance_to_step0(h)
+        h.set_knobs((0, 1, 14, 15))  # Sweep 3 (opposite dither)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 0 << 4, 15 << 4, 15 << 4]
+
+        # Sweep 3 ([0, 1, 14, 15]): alternating rail dither stays rock-solid at [0, 0, 15, 15].
+        await _advance_to_step0(h)
+        h.set_knobs((1, 1, 14, 14))  # Sweep 4 (1st steady 1-LSB move for ch0/ch3, 2nd for ch1/ch2)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 0 << 4, 15 << 4, 15 << 4]
+
+        # Sweep 4: ch1/ch2 commit [1, 14]; ch0/ch3 arm pending (still [0, 15]).
+        await _advance_to_step0(h)
+        h.set_knobs((1, 1, 14, 14))  # Sweep 5 (2nd consecutive steady 1-LSB move for ch0/ch3)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [0 << 4, 1 << 4, 14 << 4, 15 << 4]
+
+        # Sweep 5: ch0 commits 1, ch3 commits 14 -> all 4 reach [1, 1, 14, 14].
+        await _advance_to_step0(h)
+        h.set_knobs((7, 8, 5, 10))  # Sweep 6 (large >=2 LSB step)
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [1 << 4, 1 << 4, 14 << 4, 14 << 4]
+
+        # Sweep 6: large step commits in 1 sweep; Sweep 7 mid-scale dither [8, 7, 6, 9] suppressed.
+        await _advance_to_step0(h)
+        h.set_knobs((8, 7, 6, 9))
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [7 << 4, 8 << 4, 5 << 4, 10 << 4]
+
+        await _advance_to_step0(h)
+        h.set_knobs((7, 8, 5, 10))
+        for _ in range(5):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        assert h.dac.codes()[:4] == [7 << 4, 8 << 4, 5 << 4, 10 << 4]
+
+
+@cocotb.test()
+async def cocotb_adc_hysteresis_8b(dut):
+    """Verify 8-bit ADC 1-LSB digital hysteresis suppresses 0/1/127/128/254/255 dither & tracks steady steps."""
+
+    async def _advance_8b_to_step0(h: TransportHarness, *, max_ticks: int = 300) -> None:
+        assert h.adc8 is not None
+        for _ in range(max_ticks):
+            await RisingEdge(dut.u_dut.gclk_adc)
+            await Timer(200, unit="ns")
+            if h.adc8.ladder_codes()[0] == 255:  # step_eff == 0
+                return
+        raise AssertionError("8-bit ADC ladder never reached step 0")
+
+    async def _wait_gclk_samples(h: TransportHarness, count: int = 6) -> list[int]:
+        for _ in range(count):
+            await RisingEdge(h.adapter.core_clk)
+        await Timer(500, unit="ns")
+        return h.dac.codes()[:4]
+
+    async with TransportHarness(dut, VARIANTS["ishikai"], adc_mode=0b11) as h:
+        h.set_knobs((10, 2, 10, 0))
+        h.set_knobs_8b((0, 127, 128, 255))
+
+        # Wait for 2-FF adc_mode_sync[0] to enable adc_ramp_8b and start Sweep 1 at step 0,
+        # then advance to the end of Sweep 1 (next step 0) and stage Sweep 2 (1-LSB dither).
+        await _advance_8b_to_step0(h)
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((1, 128, 127, 254))  # Sweep 2: 1-LSB move on all 4 channels (must hold!)
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 2: stage Sweep 3 back to [0, 127, 128, 255] -> alternating dither stays pinned!
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((0, 127, 128, 255))
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 3: stage Sweep 4 [1, 128, 127, 254] (1st steady 1-LSB sweep -> still holds!).
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((1, 128, 127, 254))
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 4: hold [1, 128, 127, 254] for Sweep 5 (2nd consecutive -> commits!).
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((1, 128, 127, 254))
+        assert await _wait_gclk_samples(h) == [0, 127, 128, 255]
+
+        # End of Sweep 5: stage Sweep 6 rail escape [0, 0, 255, 255]; observe Sweep 5 committed [1, 128, 127, 254].
+        await _advance_8b_to_step0(h)
+        h.set_knobs_8b((0, 0, 255, 255))
+        assert await _wait_gclk_samples(h) == [1, 128, 127, 254]
+
+        # End of Sweep 6: rail codes [0, 0, 255, 255] commit in 1 sweep.
+        await _advance_8b_to_step0(h)
+        assert await _wait_gclk_samples(h) == [0, 0, 255, 255]
+
+
 def test_ishikai_reset_and_standby() -> None:
-    """Verify `rst_n=0` and `ena=0` standby power-gating clamps for ISHI-KAI."""
+    """Verify `rst_n=0` clamp, `ena=0 -> 1` resume, and mid-run `rst_n=0 -> 1` recovery for ISHI-KAI."""
     run_reset_and_standby("ishikai")
 
 
@@ -360,7 +601,7 @@ def test_ishikai_end_to_end_mixed_signal() -> None:
 
 
 def test_ishikai_transport() -> None:
-    """Verify all 4 transport control tests (`step_mode`, `step_in`, `t_reset`) for ISHI-KAI."""
+    """Verify all 7 transport control & CDC corner-case tests for ISHI-KAI."""
     run_transport("ishikai")
 
 
@@ -387,6 +628,16 @@ def test_ishikai_sides_and_dmm() -> None:
     )
 
 
+def test_ishikai_grain_size() -> None:
+    """Verify ISHI-KAI `grain_up`/`grain_down` 8-step table, loop wrap, both-HIGH reset & flush."""
+    run_cocotb_test(
+        "ishikai",
+        test_module="ishikai.test_ishikai_cocotb",
+        test_filter="cocotb_grain_size_",
+        min_tests=2,
+    )
+
+
 def test_ishikai_adc8b() -> None:
     """Verify ISHI-KAI 4x 8-bit ramp ADCs and orthogonal `adc_mode[1:0]` (`00`/`01`/`10`/`11`) & flush."""
     run_cocotb_test(
@@ -397,6 +648,21 @@ def test_ishikai_adc8b() -> None:
     )
 
 
+def test_ishikai_adc_hysteresis() -> None:
+    """Verify ISHI-KAI 4-bit and 8-bit ADC 1-LSB digital hysteresis & boundary code tracking."""
+    run_cocotb_test(
+        "ishikai",
+        test_module="ishikai.test_ishikai_cocotb",
+        test_filter="cocotb_adc_hysteresis_",
+        min_tests=2,
+    )
+
+
 def test_ishikai_wav() -> None:
     """Render and golden-verify 24-track digital 8 kHz WAVs for ISHI-KAI."""
     run_wav("ishikai")
+
+
+def test_ishikai_wav_param_sweep() -> None:
+    """Render and golden-verify 24-track CV-step parameter-transition 8 kHz WAVs for ISHI-KAI."""
+    run_wav_param_sweep("ishikai")

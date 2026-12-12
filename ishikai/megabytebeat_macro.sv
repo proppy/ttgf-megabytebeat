@@ -24,10 +24,11 @@
 //   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s) drive all
 //     static control pins (PD, PU) of the megabytebeat digital I/O pads, guaranteeing
 //     ZERO GNSS-VDD cells on any megabytebeat net.
-//   * Async digital inputs (`step_in`, `step_mode`, `t_reset`, `side[1:0]`, `adc_mode[1:0]`) are
-//     2-FF synchronized on `gclk` (32.000 kHz -> zero dynamic switching while `ena == 0`). When
-//     their pads have internal pull-downs (`PD = vdd_bb_hi_s`), leaving them unconnected defaults
-//     to free-run playback on Side A (`side = 2'b00`) in 4-bit LUT baseline (`adc_mode = 2'b00`).
+//   * Async digital inputs (`step_in`, `step_mode`, `t_reset`, `grain_up`, `grain_down`,
+//     `side[1:0]`, `adc_mode[1:0]`) are 2-FF synchronized on `gclk` (32.000 kHz -> zero dynamic
+//     switching while `ena == 0`). When their pads have internal pull-downs (`PD = vdd_bb_hi_s`),
+//     leaving them unconnected defaults to free-run playback on Side A (`side = 2'b00`) in 4-bit
+//     LUT baseline (`adc_mode = 2'b00`) with default 256-sample grain size (`grain_sel = 3`).
 
 `default_nettype none
 
@@ -42,6 +43,8 @@ module megabytebeat_macro (
     input  wire        step_in,
     input  wire        step_mode,
     input  wire        t_reset,
+    input  wire        grain_up,
+    input  wire        grain_down,
     input  wire [1:0]  side,
     input  wire [1:0]  adc_mode,
     inout  wire [15:0] ua,
@@ -134,15 +137,20 @@ module megabytebeat_macro (
     wire analog_en = eff_rst_n;
 
     // 2-FF CDC synchronizers (`input_sync`, clocked on `gclk` = 32.000 kHz, tick_en=1) for
-    // async Eurorack transport, side selector & ADC mode — zero dynamic switching when `ena == 0`:
+    // async Eurorack transport, grain-size controls, side selector & ADC mode — zero dynamic
+    // switching when `ena == 0`:
     //   - step_in:       `sync_edge` emits a single-tick rising-edge pulse (`step_rising`)
     //   - step_mode:     static mode level (`sync_level`, 0 = free-run, 1 = external grain-step)
     //   - t_reset:       active-HIGH soft reset of `t` (`sync_level`)
+    //   - grain_up/down: `sync_edge` saturating increment/decrement of `grain_sel` (`0..7`),
+    //                    both high (`grain_up_lvl & grain_down_lvl`) snaps immediately to `3` (256)
     //   - side[1:0]:     static LP bank (`0=SIDE_A`, `1=SIDE_B`, `2=BONUS`, `3=DMM`)
     //   - adc_mode[1:0]: orthogonal 2-bit ADC mode (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=mirrored loopback)
     wire       step_sync_lvl, step_rising, step_sync_str;
     wire       step_mode_sync, mode_sync_edge, mode_sync_str;
     wire       t_rst_sync, trst_sync_edge, trst_sync_str;
+    wire       grain_up_lvl, grain_up_rising, grain_up_str;
+    wire       grain_down_lvl, grain_down_rising, grain_down_str;
     wire [1:0] side_sync;
     wire       side0_sync_edge, side0_sync_str;
     wire       side1_sync_edge, side1_sync_str;
@@ -176,6 +184,24 @@ module megabytebeat_macro (
         .sync_level     (t_rst_sync),
         .sync_edge      (trst_sync_edge),
         .sync_stretched (trst_sync_str)
+    );
+    input_sync #(.PULSE_STRETCH(1)) u_sync_grain_up (
+        .clk            (gclk),
+        .rst            (rst),
+        .tick_en        (1'b1),
+        .async_in       (grain_up),
+        .sync_level     (grain_up_lvl),
+        .sync_edge      (grain_up_rising),
+        .sync_stretched (grain_up_str)
+    );
+    input_sync #(.PULSE_STRETCH(1)) u_sync_grain_down (
+        .clk            (gclk),
+        .rst            (rst),
+        .tick_en        (1'b1),
+        .async_in       (grain_down),
+        .sync_level     (grain_down_lvl),
+        .sync_edge      (grain_down_rising),
+        .sync_stretched (grain_down_str)
     );
     input_sync #(.PULSE_STRETCH(0)) u_sync_side0 (
         .clk            (gclk),
@@ -213,6 +239,11 @@ module megabytebeat_macro (
         .sync_edge      (adc_mode1_edge),
         .sync_stretched (adc_mode1_str)
     );
+
+    // Encode synchronized grain controls into `GrainCmd : u2`:
+    //   2'b00 = HOLD, 2'b01 = UP, 2'b10 = DOWN, 2'b11 = RESET (both high or simultaneous rising).
+    wire       grain_both = (grain_up_lvl & grain_down_lvl) | (grain_up_rising & grain_down_rising);
+    wire [1:0] grain_cmd  = {grain_both | grain_down_rising, grain_both | grain_up_rising};
 
     // Standalone 4x 8-bit ramp ADC controller on clock-gated 320.000 kHz gclk_adc (8.000 MHz / 25):
     //   - 256-step sweep -> 0.800 ms (1.250 kHz) CV refresh on ua[15:12]
@@ -254,13 +285,9 @@ module megabytebeat_macro (
     wire         t_rst_rdy;
     wire         adc_rdy;
     wire         side_rdy;
-    wire         dac_ext_rdy;
     wire         adc_mode_rdy;
     wire         params_8b_rdy;
-    wire [7:0]   uo_unused;
-    wire         uo_vld;
-    wire [7:0]   uio_unused;
-    wire         uio_vld;
+    wire         grain_cmd_rdy;
 
     megabytebeat u_megabytebeat (
         .clk             (gclk),
@@ -283,37 +310,30 @@ module megabytebeat_macro (
         ._side_r         (side_sync),
         ._side_r_vld     (1'b1),
         ._side_r_rdy     (side_rdy),
-        // Unused: MegaBytebeatIshikai (DEBUG_MODE=false) folds these to zero gates.
-        ._dac_ext_r      (8'd0),
-        ._dac_ext_r_vld  (1'b0),
-        ._dac_ext_r_rdy  (dac_ext_rdy),
         ._adc_mode_r     (adc_mode_sync),
         ._adc_mode_r_vld (1'b1),
         ._adc_mode_r_rdy (adc_mode_rdy),
         ._params_8b_r    (params_8b),
         ._params_8b_r_vld(1'b1),
         ._params_8b_r_rdy(params_8b_rdy),
+        ._grain_cmd_r    (grain_cmd),
+        ._grain_cmd_r_vld(1'b1),
+        ._grain_cmd_r_rdy(grain_cmd_rdy),
         ._pcm_s          (pcm_bus),
         ._pcm_s_vld      (pcm_vld),
         ._pcm_s_rdy      (1'b1),
         ._dac_s          (ua[11:4]),
         ._dac_s_vld      (dac_vld),
-        ._dac_s_rdy      (1'b1),
-        ._uo_s           (uo_unused),
-        ._uo_s_vld       (uo_vld),
-        ._uo_s_rdy       (1'b1),
-        ._uio_s          (uio_unused),
-        ._uio_s_vld      (uio_vld),
-        ._uio_s_rdy      (1'b1)
+        ._dac_s_rdy      (1'b1)
     );
 
     wire _unused = &{
         pcm_bus, pcm_vld, dac_vld, en_rdy, step_rdy, step_mode_rdy, t_rst_rdy,
-        adc_rdy, side_rdy, dac_ext_rdy, adc_mode_rdy, params_8b_rdy,
-        uo_unused, uo_vld, uio_unused, uio_vld,
+        adc_rdy, side_rdy, adc_mode_rdy, params_8b_rdy, grain_cmd_rdy,
         div_en_rdy, div_tick_en_vld, div_tick_adc_vld,
         adc8_en_rdy, adc8_in_rdy, params_8b_vld,
         step_sync_lvl, step_sync_str, mode_sync_edge, mode_sync_str, trst_sync_edge, trst_sync_str,
+        grain_up_str, grain_down_str,
         side0_sync_edge, side0_sync_str, side1_sync_edge, side1_sync_str,
         adc_mode0_edge, adc_mode0_str, adc_mode1_edge, adc_mode1_str,
         1'b0
