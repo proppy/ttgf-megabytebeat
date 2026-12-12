@@ -1175,3 +1175,79 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
     assert tt["default_decap_pf"] == 23.0
     ish_cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
     assert ish_cfg["ERROR_ON_MAGIC_DRC"] is True
+
+
+def test_ishikai_render_wav_and_asset_sort_order(tmp_path: Path) -> None:
+    """Verify `track_NN_*.wav` naming sorts cleanly after macro/checksum assets and renders 24 WAVs."""
+    from ishikai import render as ishikai_render
+
+    out_dir = tmp_path / "wav"
+    rendered = ishikai_render.render_wav_previews(out_dir, duration_s=0.01)
+    assert len(rendered) == 24
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["sample_rate"] == 8000
+    assert len(manifest["tracks"]) == 24
+
+    tag = "ishikai-run3-rc2"
+    assets = [
+        f"megabytebeat_macro-{tag}.tar.gz",
+        f"megabytebeat_macro-{tag}_dieshot.png",
+        "SHA256SUMS.txt",
+        *(ishikai_render.track_filename(i) for i in range(24)),
+    ]
+    assert assets == sorted(assets, key=str.casefold)
+    for item in rendered:
+        wav_path = out_dir / str(item["filename"])
+        raw = wav_path.read_bytes()
+        assert raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+        assert len(raw) == 44 + int(item["samples"])
+
+
+def test_ishikai_render_dieshot_silicon_palette(tmp_path: Path) -> None:
+    """Verify `analog.render_gds(..., style='silicon')` renders a valid PNG without PDK `.lyp`."""
+    import klayout.db as kdb
+    from stuff import analog
+
+    gds_path = tmp_path / "mini_macro.gds"
+    ly = kdb.Layout()
+    ly.dbu = 0.001
+    top = ly.create_cell("mini_macro")
+    for layer, dt, *_ in analog.SILICON_LAYER_STACK:
+        lidx = ly.layer(layer, dt)
+        top.shapes(lidx).insert(kdb.DBox(0, 0, 20.0, 20.0))
+    ly.write(str(gds_path))
+
+    png_path = tmp_path / "mini_macro-dieshot.png"
+    out = analog.render_gds(
+        gds_path, png_path, width=256, height=256, margin_um=2.0, style="silicon"
+    )
+    assert out == png_path
+    assert png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert png_path.stat().st_size > 100
+
+
+def test_ishikai_and_release_workflow_render_wiring() -> None:
+    """Verify `ishikai.yaml` defines `dieshot` & `wav` jobs consumed by `release.yaml`."""
+    ishikai_wf = yaml.safe_load((REPO_ROOT / ".github/workflows/ishikai.yaml").read_text())
+    release_wf = yaml.safe_load((REPO_ROOT / ".github/workflows/release.yaml").read_text())
+    assert "dieshot" in ishikai_wf["jobs"]
+    assert "wav" in ishikai_wf["jobs"]
+    assert ishikai_wf["jobs"]["dieshot"]["needs"] == "macro"
+    assert "publish" in release_wf["jobs"]
+    release_text = (REPO_ROOT / ".github/workflows/release.yaml").read_text(encoding="utf-8")
+    for artifact in (
+        "ishikai-megabytebeat-macro",
+        "ishikai-signoff-reports",
+        "ishikai-dieshot",
+        "ishikai-wav-previews",
+    ):
+        assert artifact in release_text
+    from ishikai.render import parse_readme_liner_notes
+
+    banner, liner_meta = parse_readme_liner_notes(REPO_ROOT / "README.md")
+    assert "GF180MCU 5.0V AMS EDITION" in banner
+    assert "pressed by ISHI会" in banner
+    assert len(liner_meta) == 24
+    assert liner_meta[0] == ("the 42 melody", "people on irc (2011)")
+    assert liner_meta[13] == ("Neurofunk", "SthephanShi (2022)")
+    assert liner_meta[23] == ("DMM Staircase (`t[8+:u8]`)", "bring-up")

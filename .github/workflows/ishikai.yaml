@@ -478,3 +478,58 @@ jobs:
         uses: test-summary/action@v2.6
         with:
           paths: "gen/results*.xml"
+
+  dieshot:
+    needs: macro
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Download ISHI-KAI macro bundle artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-megabytebeat-macro
+          path: ishikai/bundle
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Render high-contrast GF180MCU silicon die shot PNG
+        run: |
+          uv run python -m ishikai.render dieshot \
+            --gds ishikai/bundle/final/gds/megabytebeat_macro.gds \
+            --out gen/render/megabytebeat_macro-dieshot.png \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISHI-KAI die shot artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-dieshot
+          path: gen/render/megabytebeat_macro-dieshot.png
+
+  wav:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Render 24 × 8 s 8 kHz bytebeat WAV previews (track_00..track_23)
+        run: |
+          python3 -m ishikai.render wav \
+            --out-dir gen/render/wav \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISHI-KAI WAV previews artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-wav-previews
+          path: gen/render/wav
+

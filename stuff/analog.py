@@ -2488,6 +2488,27 @@ def run_ngspice(
         return tuple(list(col) for col in zip(*rows))
 
 
+# Ordered bottom-to-top GF180MCU silicon die-shot palette:
+# (layer, datatype, fill_hex, frame_hex, dither_pattern, line_width, transparent, name)
+# Omits blanket wells, implants, dualgate, labels, and PR boundaries so the
+# analog resistor ladders (SAB/Poly2), active stdcell routing (M1-M3), and
+# semi-translucent copper/gold M4/M5 PDN ring & stripes pop cleanly.
+SILICON_LAYER_STACK: tuple[tuple[int, int, int, int, int, int, bool, str], ...] = (
+    (22, 0, 0x182536, 0x203147, 0, 0, False, "COMP"),
+    (30, 0, 0xB83B5E, 0xD44D73, 0, 0, False, "Poly2"),
+    (49, 0, 0xFF7B54, 0xFFA372, 0, 1, False, "SAB"),
+    (34, 0, 0x2B5C8F, 0x3B78B8, 0, 0, False, "Metal1"),
+    (36, 0, 0x2EC4B6, 0x45DFD0, 0, 0, False, "Metal2"),
+    (42, 0, 0x9B5DE5, 0xB57EF5, 0, 0, False, "Metal3"),
+    (46, 0, 0xD98A4E, 0xF4A261, 5, 1, True, "Metal4"),
+    (81, 0, 0xD4AF55, 0xE9C46A, 5, 1, True, "Metal5"),
+    (35, 0, 0x72EFDD, 0x72EFDD, 0, 0, False, "Via1"),
+    (38, 0, 0xD0A9F5, 0xD0A9F5, 0, 0, False, "Via2"),
+    (40, 0, 0xFFCFA3, 0xFFCFA3, 0, 0, False, "Via3"),
+    (41, 0, 0xFFF1C1, 0xFFF1C1, 0, 0, False, "Via4"),
+)
+
+
 def render_gds(
     gds_path: Path,
     png_path: Path,
@@ -2495,23 +2516,59 @@ def render_gds(
     height: int = 1200,
     margin_um: float = 2.0,
     lyp_path: Path = gf180.LYP_PATH,
+    *,
+    style: str = "pdk",
+    background_color: str = "#0c111d",
 ) -> Path:
-    """Render a GDSII layout to PNG using KLayout LayoutView and PDK layer properties."""
+    """Render a GDSII layout to PNG using KLayout LayoutView (`style='pdk'` or `'silicon'`)."""
+    import klayout.db as klayout_db
     import klayout.lay as lay
 
-    ly = kdb.Layout()
+    if style not in {"pdk", "silicon"}:
+        raise ValueError(f"Unsupported render_gds style {style!r}; expected 'pdk' or 'silicon'")
+
+    ly = klayout_db.Layout()
     ly.read(str(gds_path))
     top = max(ly.top_cells(), key=lambda c: c.dbbox().area())
 
     lv = lay.LayoutView()
+    if style == "silicon":
+        lv.set_config("background-color", background_color)
+        lv.set_config("grid-visible", "false")
+        lv.set_config("grid-show-ruler", "false")
+        lv.set_config("text-visible", "false")
+        lv.set_config("oversampling", "2")
     lv.load_layout(str(gds_path), False)
     lv.active_cellview().cell_name = top.name
-    if lyp_path.exists():
+    if style == "silicon":
+        lv.clear_layers()
+        for (
+            layer,
+            datatype,
+            fill,
+            frame,
+            dither,
+            line_width,
+            transparent,
+            name,
+        ) in SILICON_LAYER_STACK:
+            lp = lay.LayerPropertiesNode()
+            lp.source_layer = layer
+            lp.source_datatype = datatype
+            lp.fill_color = fill
+            lp.frame_color = frame
+            lp.dither_pattern = dither
+            lp.width = line_width
+            lp.visible = True
+            lp.transparent = transparent
+            lp.name = name
+            lv.insert_layer(lv.end_layers(), lp)
+    elif lyp_path.exists():
         lv.load_layer_props(str(lyp_path))
     lv.max_hier()
     bb = top.dbbox()
     lv.zoom_box(
-        kdb.DBox(
+        klayout_db.DBox(
             bb.left - margin_um,
             bb.bottom - margin_um,
             bb.right + margin_um,
@@ -2520,4 +2577,6 @@ def render_gds(
     )
     png_path.parent.mkdir(parents=True, exist_ok=True)
     lv.save_image(str(png_path), width, height)
+    if not png_path.exists() or png_path.stat().st_size == 0:
+        raise RuntimeError(f"GDS render failed to produce non-empty PNG: {png_path}")
     return png_path
