@@ -6,64 +6,66 @@ on:
       - "ishikai-*"
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  ishikai:
-    uses: ./.github/workflows/ishikai.yaml
-
   publish:
     name: Publish ISHI-KAI GitHub Release
-    needs: ishikai
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
 
-      - name: Download verified ISHI-KAI macro drop-in bundle
-        uses: actions/download-artifact@v7
-        with:
-          name: ishikai-megabytebeat-macro
-          path: dist/megabytebeat_macro
+      - name: Download verified artifacts from green ishikai run for this commit
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          RUN_ID=$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow ishikai.yaml \
+            --commit "$SHA" \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty')
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::error::No successful 'ishikai' workflow run found for commit ${SHA}. Wait for ishikai CI to pass on this commit before tagging."
+            exit 1
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "run_url=${RUN_URL}" >> "$GITHUB_OUTPUT"
+          echo "Reusing verified ishikai run ${RUN_ID} (${RUN_URL}) for ${SHA}"
 
-      - name: Download LibreLane signoff reports
-        uses: actions/download-artifact@v7
-        with:
-          name: ishikai-signoff-reports
-          path: dist/signoff-reports
-
-      - name: Download ISHI-KAI AMS WAV outputs
-        uses: actions/download-artifact@v7
-        with:
-          name: ishikai-wav-outputs
-          path: dist/wavs/ams
-
-      - name: Download ISHI-KAI Eurorack co-sim WAV outputs
-        uses: actions/download-artifact@v7
-        with:
-          name: ishikai-cosim-wav-outputs
-          path: dist/wavs/cosim
+          mkdir -p dist/megabytebeat_macro dist/wavs/ams dist/wavs/cosim
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n ishikai-megabytebeat-macro -D dist/megabytebeat_macro
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n ishikai-signoff-reports -D dist/megabytebeat_macro/reports
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n ishikai-wav-outputs -D dist/wavs/ams
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n ishikai-cosim-wav-outputs -D dist/wavs/cosim
 
       - name: Package release tarballs, checksums & signoff notes
         env:
           TAG: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_URL: ${{ steps.fetch.outputs.run_url }}
         run: |
           mkdir -p release
           tar -C dist -czf "release/megabytebeat_macro-${TAG}.tar.gz" megabytebeat_macro
-          tar -C dist -czf "release/megabytebeat_macro-${TAG}-signoff-reports.tar.gz" signoff-reports
           tar -C dist -czf "release/megabytebeat_macro-${TAG}-wavs.tar.gz" wavs
           (
             cd release
             sha256sum "megabytebeat_macro-${TAG}.tar.gz" \
-                      "megabytebeat_macro-${TAG}-signoff-reports.tar.gz" \
                       "megabytebeat_macro-${TAG}-wavs.tar.gz" > SHA256SUMS.txt
           )
           python3 - <<'PY' > release/NOTES.md
@@ -83,8 +85,7 @@ jobs:
           print(f"- **Verified CI Run**: {run_url} (`macro`, `gl_test`, `ams_test`, `cosim_test` all GREEN)")
           print()
           print("### Release Assets")
-          print(f"- `megabytebeat_macro-{tag}.tar.gz` — Self-contained drop-in macro bundle (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
-          print(f"- `megabytebeat_macro-{tag}-signoff-reports.tar.gz` — Full LibreLane STA, IR-drop, DRC, and Netgen LVS signoff reports")
+          print(f"- `megabytebeat_macro-{tag}.tar.gz` — Self-contained drop-in macro bundle (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `reports/`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
           print(f"- `megabytebeat_macro-{tag}-wavs.tar.gz` — Verified post-PnR 5.0 V BSIM3v3 AMS & Eurorack `ngspice d_cosim` WAV outputs")
           print("- `SHA256SUMS.txt` — SHA-256 checksums for all release tarballs")
           print()
@@ -105,7 +106,6 @@ jobs:
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release/NOTES.md
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
               "release/megabytebeat_macro-${TAG}.tar.gz" \
-              "release/megabytebeat_macro-${TAG}-signoff-reports.tar.gz" \
               "release/megabytebeat_macro-${TAG}-wavs.tar.gz" \
               release/SHA256SUMS.txt
           else
@@ -115,7 +115,6 @@ jobs:
               --notes-file release/NOTES.md \
               $PRERELEASE_FLAG \
               "release/megabytebeat_macro-${TAG}.tar.gz" \
-              "release/megabytebeat_macro-${TAG}-signoff-reports.tar.gz" \
               "release/megabytebeat_macro-${TAG}-wavs.tar.gz" \
               release/SHA256SUMS.txt
           fi
