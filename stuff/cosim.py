@@ -477,14 +477,58 @@ def write_d_cosim_inst(
     )
 
 
-def run_ngspice_deck(work_dir: Path, deck_path: Path, dat_name: str) -> list[list[float]]:
+def prepare_cosim_macro_cir(
+    spice_path: Path,
+    out_path: Path,
+    *,
+    reduce_pex: bool | None = None,
+) -> Path:
+    """Convert a macro `.pex.spice`/`.spice` to a co-sim `*_ngspice.cir` with linear poly R.
+
+    Unless `reduce_pex=False` or `COSIM_RAW_PEX=1` is set, applies `analog.reduce_pex_rc()`
+    so active Magic `extresist` PEX netlists retain 100% of ladder/`vsum`/`adc_in` resistors
+    verbatim, exact nodal DC Thevenin `R_eff` on driver-to-ladder M1 bars, 100% of non-self
+    parasitic `C`, and parallel-FET `m=N` folding. Passive-only macros (e.g. `r2r_ladder_8bit`)
+    pass through verbatim.
+    """
+    if reduce_pex is None:
+        reduce_pex = os.environ.get("COSIM_RAW_PEX", "").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+        )
+    text = analog.spice_to_ngspice(spice_path, fold_fets=not reduce_pex)
+    if reduce_pex:
+        text = analog.reduce_pex_rc(text)
+    res_pat = re.compile(rf"\b{re.escape(gf180.RES_MODEL)}\b")
+    out_path.write_text(res_pat.sub(LINEAR_PPOLYF_MODEL, text), encoding="utf-8")
+    return out_path
+
+
+def run_ngspice_deck(
+    work_dir: Path,
+    deck_path: Path,
+    dat_name: str,
+    *,
+    timeout_s: float | None = None,
+) -> list[list[float]]:
     """Run `ngspice -b deck_path` in `work_dir` and return numeric rows from `dat_name`."""
-    res = subprocess.run(
-        ["ngspice", "-b", str(deck_path)],
-        cwd=work_dir,
-        capture_output=True,
-        text=True,
-    )
+    if timeout_s is None:
+        env_timeout = os.environ.get("COSIM_NGSPICE_TIMEOUT_S", "").strip()
+        if env_timeout:
+            timeout_s = float(env_timeout)
+    try:
+        res = subprocess.run(
+            ["ngspice", "-b", str(deck_path)],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            f"ngspice cosim timed out after {timeout_s:g}s on {deck_path.name}"
+        ) from exc
     if res.returncode != 0:
         tail = "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-40:])
         raise RuntimeError(f"ngspice cosim failed (exit {res.returncode}):\n{tail}")

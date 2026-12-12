@@ -15,7 +15,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import re
 import sys
 
 import pytest
@@ -33,7 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 import adc  # noqa: E402
 from bytebeat import formulas  # noqa: E402
 import dac  # noqa: E402
-from stuff import analog, chip, cosim, gf180  # noqa: E402
+from stuff import analog, chip, cosim  # noqa: E402
 
 VDD_TT = 3.3
 N_DACS = 2
@@ -220,12 +219,9 @@ def _prepare_tt_cosim_dir(work_dir: Path) -> tuple[str, str, str | None]:
 
     sc_folded = _write_folded_sc_spice(work_dir)
     _write_linear_ppolyf_spice(work_dir)
-    res_pat = re.compile(rf"\b{re.escape(gf180.RES_MODEL)}\b")
 
-    adc_cir = work_dir / f"{adc.CELL_NAME}_ngspice.cir"
-    adc_cir.write_text(res_pat.sub(_LINEAR_PPOLYF_MODEL, analog.spice_to_ngspice(adc_spice)))
-    dac_cir = work_dir / f"{dac.CELL_NAME}_ngspice.cir"
-    dac_cir.write_text(res_pat.sub(_LINEAR_PPOLYF_MODEL, analog.spice_to_ngspice(dac_spice)))
+    adc_cir = cosim.prepare_cosim_macro_cir(adc_spice, work_dir / f"{adc.CELL_NAME}_ngspice.cir")
+    dac_cir = cosim.prepare_cosim_macro_cir(dac_spice, work_dir / f"{dac.CELL_NAME}_ngspice.cir")
 
     found_spef = _resolve_tt_spef(gen_dir)
     adc_route_rc = None

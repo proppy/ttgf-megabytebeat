@@ -559,3 +559,166 @@ def test_run_netgen_lvs_live_match_and_mismatch_detection(tmp_path: Path):
     assert not res_bad_fet.bulk_ok
     assert not res_bad_fet.matched_uniquely
     assert not res_bad_fet.ok
+
+
+def test_reduce_pex_rc_exact_thevenin_series_parallel_and_wheatstone_bridge():
+    """Verify `_solve_thevenin_resistance` computes exact DC Thevenin R on series/parallel/bridge meshes."""
+    # Series: 10 + 20 = 30 Ohm
+    r_series, v_series = analog._solve_thevenin_resistance(
+        [("src.t1", "src.n0", 10.0), ("src.n0", "src.t0", 20.0)],
+        {"src.t1"},
+        "src.t0",
+    )
+    assert math.isclose(r_series, 30.0, rel_tol=1e-12)
+    assert math.isclose(v_series["src.n0"], 20.0 / 30.0, rel_tol=1e-12)
+
+    # Parallel: 10 || 30 = 7.5 Ohm across multi-terminal shorted source cluster
+    r_par, _ = analog._solve_thevenin_resistance(
+        [("src.t1", "src.t0", 10.0), ("src.t2", "src.t0", 30.0)],
+        {"src.t1", "src.t2"},
+        "src.t0",
+    )
+    assert math.isclose(r_par, 7.5, rel_tol=1e-12)
+
+    # Unbalanced Wheatstone bridge (R1=10, R2=20, R3=30, R4=40, R5=50)
+    r1, r2, r3, r4, r5 = 10.0, 20.0, 30.0, 40.0, 50.0
+    expected_bridge = (r1 * r3 * (r2 + r4) + r2 * r4 * (r1 + r3) + r5 * (r1 + r3) * (r2 + r4)) / (
+        (r1 + r2) * (r3 + r4) + r5 * (r1 + r2 + r3 + r4)
+    )
+    r_bridge, _ = analog._solve_thevenin_resistance(
+        [
+            ("d.t1", "d.n1", r1),
+            ("d.t2", "d.n2", r2),
+            ("d.n1", "d.t0", r3),
+            ("d.n2", "d.t0", r4),
+            ("d.n1", "d.n2", r5),
+        ],
+        {"d.t1", "d.t2"},
+        "d.t0",
+    )
+    assert math.isclose(r_bridge, expected_bridge, rel_tol=1e-12)
+
+
+def test_reduce_pex_rc_conserves_capacitance_preserves_ladder_and_folds_fets():
+    """Verify `reduce_pex_rc` preserves passive ladder R verbatim, exact R_EQ, 100% non-self C, and m=N folding."""
+    # 1. Purely passive R-2R ladder (0 FETs) must be an exact verbatim no-op.
+    passive_pex = "\n".join(
+        [
+            "* Passive R-2R PEX",
+            ".subckt r2r_passive VSS in[0] out",
+            "X0 in[0].t0 tap.t0 VSS ppolyf_u_1k_6p0 r_width=1u r_length=19.8u",
+            "X1 tap.t1 out.t0 VSS ppolyf_u_1k_6p0 r_width=1u r_length=20u",
+            "R0 in[0] in[0].t0 15.6395",
+            "R1 tap.t0 tap.t1 22.612",
+            "R2 out out.t0 11.1395",
+            "C0 tap.t0 VSS 0.25f",
+            "C1 out.t0 VSS 0.50f",
+            "R_FLT0 dummy# VSS 1T",
+            ".ends",
+            "",
+        ]
+    )
+    assert analog.reduce_pex_rc(passive_pex) == passive_pex
+
+    # 2. Active ADC PEX with 4 parallel NFET + 4 parallel PFET driver fingers, driver M1 bar,
+    #    passive ladder tap, summing node `vsum`, `adc_in`, negative adjust C, and self-C.
+    active_pex = "\n".join(
+        [
+            "* Active ADC extresist PEX",
+            ".subckt adc_mini VDD VSS step[0] adc_in cmp",
+            # 4 parallel NFET fingers + 4 parallel PFET fingers driving `drv`
+            "X0 drv.t1 step[0].t1 VSS.t1 VSS.t11 nfet_06v0 ad=0.12p pd=1u as=0.12p ps=1u w=0.48u l=0.6u",
+            "X1 drv.t2 step[0].t2 VSS.t2 VSS.t12 nfet_06v0 ad=0.12p pd=1u as=0.12p ps=1u w=0.48u l=0.6u",
+            "X2 drv.t3 step[0].t3 VSS.t3 VSS.t13 nfet_06v0 ad=0.12p pd=1u as=0.12p ps=1u w=0.48u l=0.6u",
+            "X3 drv.t4 step[0].t4 VSS.t4 VSS.t14 nfet_06v0 ad=0.12p pd=1u as=0.12p ps=1u w=0.48u l=0.6u",
+            "X4 drv.t5 step[0].t5 VDD.t1 VDD.t11 pfet_06v0 ad=0.38p pd=1.8u as=0.38p ps=1.8u w=1.22u l=0.5u",
+            "X5 drv.t6 step[0].t6 VDD.t2 VDD.t12 pfet_06v0 ad=0.38p pd=1.8u as=0.38p ps=1.8u w=1.22u l=0.5u",
+            "X6 drv.t7 step[0].t7 VDD.t3 VDD.t13 pfet_06v0 ad=0.38p pd=1.8u as=0.38p ps=1.8u w=1.22u l=0.5u",
+            "X7 drv.t8 step[0].t8 VDD.t4 VDD.t14 pfet_06v0 ad=0.38p pd=1.8u as=0.38p ps=1.8u w=1.22u l=0.5u",
+            # Comparator FET on `vsum`
+            "X8 cmp.t0 vsum.t2 VSS.t5 VSS.t15 nfet_06v0 ad=0.36p pd=2.5u as=0.36p ps=2.5u w=0.82u l=0.6u",
+            # Poly resistors: drv.t0 -> tap.t0, tap.t1 -> vsum.t0, vsum.t1 -> adc_in.t0
+            "X10 drv.t0 tap.t0 VSS.t0 ppolyf_u_1k_6p0 r_width=1u r_length=5.82u",
+            "X11 tap.t1 vsum.t0 VSS.t0 ppolyf_u_1k_6p0 r_width=1u r_length=6u",
+            "X12 vsum.t1 adc_in.t0 VSS.t0 ppolyf_u_1k_6p0 r_width=1u r_length=6u",
+            # Kept-verbatim passive & summing net parasitic resistors
+            "R_TAP tap.t0 tap.t1 22.612",
+            "R_VSUM1 vsum.t0 vsum.t1 11.4",
+            "R_VSUM2 vsum.t1 vsum.t2 4.2",
+            "R_ADCIN adc_in adc_in.t0 15.6395",
+            # Driver M1 finger bar: 2 parallel 40 Ohm paths into 10 Ohm trunk -> exact R_eff = 20 || 40? Wait: 40||40 + 10 = 30 Ohm
+            "R_DRV1 drv.t1 drv.n0 40.0",
+            "R_DRV2 drv.t5 drv.n0 40.0",
+            "R_DRV3 drv.t2 drv.t1 2.0",
+            "R_DRV4 drv.t3 drv.t2 2.0",
+            "R_DRV5 drv.t4 drv.t3 2.0",
+            "R_DRV6 drv.t6 drv.t5 2.0",
+            "R_DRV7 drv.t7 drv.t6 2.0",
+            "R_DRV8 drv.t8 drv.t7 2.0",
+            "R_DRV_TRUNK drv.n0 drv.t0 10.0",
+            # Collapsed intra-stdcell & power/ground meshes
+            "R_VDD1 VDD VDD.t1 1.5",
+            "R_VSS1 VSS VSS.t1 1.5",
+            "R_STEP1 step[0] step[0].t1 3.0",
+            "R_CMP1 cmp cmp.t0 2.0",
+            # Parasitic caps: non-self caps (incl. negative adjust C on step[0]) + 1 self-cap (drv.t1 <-> drv.t2)
+            "C0 step[0].t1 VSS.t1 2.0f",
+            "C1 step[0].t2 VSS.t2 -0.48f",
+            "C2 drv.n0 VSS.t1 1.5f",
+            "C3 drv.t0 VSS.t0 0.5f",
+            "C4 tap.t0 vsum.t0 0.25f",
+            "C_SELF drv.t1 drv.t2 0.77f",
+            "R_FLT0 guard# VSS.t0 1T",
+            ".ends",
+            "",
+        ]
+    )
+    red = analog.reduce_pex_rc(active_pex)
+    red_lines = red.splitlines()
+
+    # Passive ladder (`tap`), summing (`vsum`), and `adc_in` resistors must remain verbatim.
+    assert "R_TAP tap.t0 tap.t1 22.612" in red_lines
+    assert "R_VSUM1 vsum.t0 vsum.t1 11.4" in red_lines
+    assert "R_VSUM2 vsum.t1 vsum.t2 4.2" in red_lines
+    assert "R_ADCIN adc_in adc_in.t0 15.6395" in red_lines
+
+    # Driver M1 finger bar must be replaced by single exact R_EQ_drv = (40 || 40) + 10 = 30 Ohm.
+    req_lines = [ln for ln in red_lines if ln.startswith("R_EQ_drv ")]
+    assert len(req_lines) == 1
+    req_toks = req_lines[0].split()
+    assert req_toks[1] == "drv" and req_toks[2] == "drv.t0"
+    assert math.isclose(float(req_toks[3]), 30.0, rel_tol=1e-6)
+
+    # Power/ground/step/cmp raw meshes replaced (VDD/VSS Kron-reduced to 1.5 Ohm per driver row).
+    assert not any(
+        ln.startswith(("R_VDD", "R_VSS", "R_STEP", "R_CMP", "R_DRV")) for ln in red_lines
+    )
+    assert "R_KRON_VDD_0 VDD VDD__drv 1.5" in red_lines
+    assert "R_KRON_VSS_0 VSS VSS__drv 1.5" in red_lines
+    assert "R_FLT0 guard# VSS 1T" in red_lines
+
+    # Parallel driver FETs folded: 4 NFETs -> 1 (m=4), 4 PFETs -> 1 (m=4), plus 1 comparator NFET = 3 total.
+    fet_lines = [ln for ln in red_lines if analog._FOLDABLE_FET_RE.match(ln)]
+    assert len(fet_lines) == 3
+    assert sum(" m=4" in ln for ln in fet_lines) == 2
+
+    # Exact total non-self capacitance conservation: 2.0 - 0.48 + 1.5 + 0.5 + 0.25 = 3.77 fF (C_SELF dropped).
+    cap_vals = [
+        analog._parse_spice_value(ln.split()[3]) for ln in red_lines if ln.startswith("C_RED_")
+    ]
+    assert all(v is not None and v > 0 for v in cap_vals)
+    c_total_ff = sum(v for v in cap_vals if v is not None) * 1e15
+    assert math.isclose(c_total_ff, 3.77, rel_tol=1e-9)
+
+    # 3. Multi-port Y-to-Delta Kron reduction (exact Schur complement on shared rail star node):
+    #    R_a=10, R_b=20, R_c=30 connected to internal star node `n` -> Delta resistances:
+    #    R_ab = (10*20 + 20*30 + 30*10) / 30 = 1100/30, R_bc = 1100/10 = 110, R_ac = 1100/20 = 55.
+    kron_delta = analog._kron_reduce_network(
+        [("p0", "n", 10.0), ("p1", "n", 20.0), ("p2", "n", 30.0)],
+        [("p0", {"p0"}), ("p1", {"p1"}), ("p2", {"p2"})],
+    )
+    assert kron_delta is not None
+    by_pair = {(a, b): r for a, b, r in kron_delta}
+    assert math.isclose(by_pair[("p0", "p1")], 1100.0 / 30.0, rel_tol=1e-12)
+    assert math.isclose(by_pair[("p0", "p2")], 55.0, rel_tol=1e-12)
+    assert math.isclose(by_pair[("p1", "p2")], 110.0, rel_tol=1e-12)

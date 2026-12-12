@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from collections.abc import Iterable
 import ctypes
 import ctypes.util
@@ -731,6 +732,666 @@ def spice_to_ngspice(spice_path: Path, tech=gf180, *, fold_fets: bool = True) ->
         flags=re.M,
     )
     return fold_parallel_fets(text) if fold_fets else text
+
+
+_SPICE_VAL_SCALES: dict[str, float] = {
+    "": 1.0,
+    "a": 1e-18,
+    "af": 1e-18,
+    "f": 1e-15,
+    "ff": 1e-15,
+    "p": 1e-12,
+    "pf": 1e-12,
+    "n": 1e-9,
+    "nf": 1e-9,
+    "u": 1e-6,
+    "uf": 1e-6,
+    "m": 1e-3,
+    "mf": 1e-3,
+    "k": 1e3,
+    "kohm": 1e3,
+    "meg": 1e6,
+    "g": 1e9,
+    "t": 1e12,
+    "ohm": 1.0,
+}
+_PEX_SUBNODE_RE = re.compile(r"\.[tn]\d+$", re.I)
+
+
+def _parse_spice_value(token: str) -> float | None:
+    """Parse a numeric SPICE element value (e.g. `15.6395`, `0.32f`, `-0.48f`, `1T`) or return None."""
+    m = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z]*)", token.strip())
+    if not m:
+        return None
+    scale = _SPICE_VAL_SCALES.get(m.group(2).lower())
+    if scale is None:
+        return None
+    val = float(m.group(1)) * scale
+    return val if math.isfinite(val) else None
+
+
+def _base_pex_net(node: str) -> str:
+    """Strip Magic `extresist` `.tN`/`.nN` terminal/internal suffix from a SPICE node name."""
+    return _PEX_SUBNODE_RE.sub("", node)
+
+
+def _solve_thevenin_resistance(
+    edges: list[tuple[str, str, float]],
+    source_nodes: set[str],
+    sink_node: str,
+) -> tuple[float, dict[str, float]] | None:
+    """Solve exact DC Thevenin resistance between shorted `source_nodes` (V=1) and `sink_node` (V=0).
+
+    Uses pure-Python nodal conductance KCL with partial-pivoting Gaussian elimination (zero external
+    dependencies). Returns `(r_eff_ohm, internal_node_voltages)` or `None` if disconnected/singular.
+    """
+    if sink_node in source_nodes:
+        return 0.0, {}
+
+    adj: dict[str, list[str]] = defaultdict(list)
+    for u, v, r in edges:
+        if u != v and r > 0.0:
+            adj[u].append(v)
+            adj[v].append(u)
+
+    comp: set[str] = {sink_node}
+    q: deque[str] = deque([sink_node])
+    while q:
+        cur = q.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in comp:
+                comp.add(nxt)
+                q.append(nxt)
+
+    if not (comp & source_nodes):
+        return None
+
+    internal = sorted(n for n in comp if n != sink_node and n not in source_nodes)
+    idx = {n: i for i, n in enumerate(internal)}
+    n = len(internal)
+    g_mat = [[0.0] * n for _ in range(n)]
+    rhs = [0.0] * n
+    direct_g = 0.0
+
+    for u, v, r in edges:
+        if u not in comp or v not in comp or u == v or r <= 0.0:
+            continue
+        g = 1.0 / r
+        u_s = u in source_nodes
+        v_s = v in source_nodes
+        u_t = u == sink_node
+        v_t = v == sink_node
+        if (u_s and v_t) or (v_s and u_t):
+            direct_g += g
+        elif u_s and v in idx:
+            iv = idx[v]
+            g_mat[iv][iv] += g
+            rhs[iv] += g
+        elif v_s and u in idx:
+            iu = idx[u]
+            g_mat[iu][iu] += g
+            rhs[iu] += g
+        elif u_t and v in idx:
+            iv = idx[v]
+            g_mat[iv][iv] += g
+        elif v_t and u in idx:
+            iu = idx[u]
+            g_mat[iu][iu] += g
+        elif u in idx and v in idx:
+            iu, iv = idx[u], idx[v]
+            g_mat[iu][iu] += g
+            g_mat[iv][iv] += g
+            g_mat[iu][iv] -= g
+            g_mat[iv][iu] -= g
+
+    voltages: dict[str, float] = {}
+    if n > 0:
+        for k in range(n):
+            piv = max(range(k, n), key=lambda row: abs(g_mat[row][k]))
+            if abs(g_mat[piv][k]) < 1e-30:
+                return None
+            if piv != k:
+                g_mat[k], g_mat[piv] = g_mat[piv], g_mat[k]
+                rhs[k], rhs[piv] = rhs[piv], rhs[k]
+            piv_val = g_mat[k][k]
+            for row in range(k + 1, n):
+                factor = g_mat[row][k] / piv_val
+                if factor == 0.0:
+                    continue
+                g_row = g_mat[row]
+                g_k = g_mat[k]
+                for col in range(k + 1, n):
+                    g_row[col] -= factor * g_k[col]
+                rhs[row] -= factor * rhs[k]
+
+        sol = [0.0] * n
+        for k in range(n - 1, -1, -1):
+            acc = rhs[k]
+            g_k = g_mat[k]
+            for col in range(k + 1, n):
+                acc -= g_k[col] * sol[col]
+            sol[k] = acc / g_k[k]
+        voltages = {node: sol[i] for i, node in enumerate(internal)}
+
+    i_sink = direct_g
+    for u, v, r in edges:
+        if u not in comp or v not in comp or u == v or r <= 0.0:
+            continue
+        if u == sink_node and v in voltages:
+            i_sink += voltages[v] / r
+        elif v == sink_node and u in voltages:
+            i_sink += voltages[u] / r
+    if i_sink <= 0.0 or not math.isfinite(i_sink):
+        return None
+    return 1.0 / i_sink, voltages
+
+
+def _kron_reduce_network(
+    edges: list[tuple[str, str, float]],
+    port_groups: list[tuple[str, set[str]]],
+    *,
+    min_conductance_s: float = 1e-9,
+) -> list[tuple[str, str, float]] | None:
+    """Compute exact multi-port Kron reduction (Schur complement) of a resistor network.
+
+    Short-circuits each group in `port_groups` to a single surviving port node and eliminates all
+    other internal nodes via `Y_red = G_pp - G_pi * G_ii^-1 * G_ip`. Because the nodal Laplacian is
+    a symmetric M-matrix, every off-diagonal conductance `g_ij = -Y_red[i, j]` is strictly >= 0.
+    Uses `numpy.linalg.solve` when available (fast on 700+ node power grids) with a pure-Python
+    Gaussian elimination fallback. Returns `[(port_i, port_j, r_ohm), ...]` or `None` if degenerate.
+    """
+    node_to_port: dict[str, int] = {}
+    pnames: list[str] = []
+    for idx_p, (pname, nodes) in enumerate(port_groups):
+        pnames.append(pname)
+        for nd in nodes:
+            node_to_port.setdefault(nd, idx_p)
+
+    adj: dict[str, list[str]] = defaultdict(list)
+    for u, v, r in edges:
+        if u != v and r > 0.0:
+            adj[u].append(v)
+            adj[v].append(u)
+
+    # Restrict to nodes reachable from at least one port node so G_ii is strictly SPD.
+    reachable: set[str] = set()
+    q: deque[str] = deque(nd for nd in node_to_port if nd in adj)
+    reachable.update(q)
+    while q:
+        cur = q.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in reachable:
+                reachable.add(nxt)
+                q.append(nxt)
+
+    inodes = sorted(nd for nd in reachable if nd not in node_to_port)
+    n_p = len(pnames)
+    n_i = len(inodes)
+    if n_p < 2:
+        return None
+    iidx = {nd: i for i, nd in enumerate(inodes)}
+
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None
+
+    if np is not None:
+        g_pp = np.zeros((n_p, n_p), dtype=float)
+        g_pi = np.zeros((n_p, n_i), dtype=float)
+        g_ii = np.zeros((n_i, n_i), dtype=float)
+        for u, v, r in edges:
+            if u not in reachable or v not in reachable or u == v or r <= 0.0:
+                continue
+            g = 1.0 / r
+            up = node_to_port.get(u)
+            vp = node_to_port.get(v)
+            if up is not None and vp is not None:
+                if up != vp:
+                    g_pp[up, up] += g
+                    g_pp[vp, vp] += g
+                    g_pp[up, vp] -= g
+                    g_pp[vp, up] -= g
+            elif up is not None:
+                iv = iidx[v]
+                g_pp[up, up] += g
+                g_ii[iv, iv] += g
+                g_pi[up, iv] -= g
+            elif vp is not None:
+                iu = iidx[u]
+                g_pp[vp, vp] += g
+                g_ii[iu, iu] += g
+                g_pi[vp, iu] -= g
+            else:
+                iu, iv = iidx[u], iidx[v]
+                g_ii[iu, iu] += g
+                g_ii[iv, iv] += g
+                g_ii[iu, iv] -= g
+                g_ii[iv, iu] -= g
+        if n_i > 0:
+            try:
+                x_mat = np.linalg.solve(g_ii, g_pi.T)
+            except np.linalg.LinAlgError:
+                return None
+            y_red = g_pp - g_pi @ x_mat
+        else:
+            y_red = g_pp
+        out_edges: list[tuple[str, str, float]] = []
+        for i in range(n_p):
+            for j in range(i + 1, n_p):
+                g_ij = float(-y_red[i, j])
+                if g_ij > min_conductance_s and math.isfinite(g_ij):
+                    out_edges.append((pnames[i], pnames[j], 1.0 / g_ij))
+        return out_edges
+
+    # Pure-Python fallback (small networks when numpy is unavailable).
+    g_pp_py = [[0.0] * n_p for _ in range(n_p)]
+    g_pi_py = [[0.0] * n_i for _ in range(n_p)]
+    g_ii_py = [[0.0] * n_i for _ in range(n_i)]
+    for u, v, r in edges:
+        if u not in reachable or v not in reachable or u == v or r <= 0.0:
+            continue
+        g = 1.0 / r
+        up = node_to_port.get(u)
+        vp = node_to_port.get(v)
+        if up is not None and vp is not None:
+            if up != vp:
+                g_pp_py[up][up] += g
+                g_pp_py[vp][vp] += g
+                g_pp_py[up][vp] -= g
+                g_pp_py[vp][up] -= g
+        elif up is not None:
+            iv = iidx[v]
+            g_pp_py[up][up] += g
+            g_ii_py[iv][iv] += g
+            g_pi_py[up][iv] -= g
+        elif vp is not None:
+            iu = iidx[u]
+            g_pp_py[vp][vp] += g
+            g_ii_py[iu][iu] += g
+            g_pi_py[vp][iu] -= g
+        else:
+            iu, iv = iidx[u], iidx[v]
+            g_ii_py[iu][iu] += g
+            g_ii_py[iv][iv] += g
+            g_ii_py[iu][iv] -= g
+            g_ii_py[iv][iu] -= g
+
+    if n_i > 0:
+        # Augmented Gaussian elimination solving G_ii * X = G_pi^T for all n_p RHS columns at once.
+        rhs_mat = [[g_pi_py[p][row] for p in range(n_p)] for row in range(n_i)]
+        for k in range(n_i):
+            piv = max(range(k, n_i), key=lambda row: abs(g_ii_py[row][k]))
+            if abs(g_ii_py[piv][k]) < 1e-30:
+                return None
+            if piv != k:
+                g_ii_py[k], g_ii_py[piv] = g_ii_py[piv], g_ii_py[k]
+                rhs_mat[k], rhs_mat[piv] = rhs_mat[piv], rhs_mat[k]
+            piv_val = g_ii_py[k][k]
+            for row in range(k + 1, n_i):
+                factor = g_ii_py[row][k] / piv_val
+                if factor == 0.0:
+                    continue
+                for col in range(k + 1, n_i):
+                    g_ii_py[row][col] -= factor * g_ii_py[k][col]
+                for p in range(n_p):
+                    rhs_mat[row][p] -= factor * rhs_mat[k][p]
+        x_py = [[0.0] * n_p for _ in range(n_i)]
+        for k in range(n_i - 1, -1, -1):
+            gk = g_ii_py[k]
+            diag = gk[k]
+            for p in range(n_p):
+                acc = rhs_mat[k][p]
+                for col in range(k + 1, n_i):
+                    acc -= gk[col] * x_py[col][p]
+                x_py[k][p] = acc / diag
+        for i in range(n_p):
+            for j in range(n_p):
+                g_pp_py[i][j] -= sum(g_pi_py[i][k] * x_py[k][j] for k in range(n_i))
+
+    out_edges_py: list[tuple[str, str, float]] = []
+    for i in range(n_p):
+        for j in range(i + 1, n_p):
+            g_ij = -g_pp_py[i][j]
+            if g_ij > min_conductance_s and math.isfinite(g_ij):
+                out_edges_py.append((pnames[i], pnames[j], 1.0 / g_ij))
+    return out_edges_py
+
+
+def reduce_pex_rc(spice_text: str, tech=gf180) -> str:
+    """Apply exact topology-preserving RC reduction + parallel-FET folding to Magic `extresist` PEX.
+
+    Designed for full-chip closed-loop co-simulation where raw `extresist` 2D `VDD`/`VSS` and
+    intra-stdcell `.tN` finger meshes defeat `fold_parallel_fets()` and blow up KLU LU fill-in,
+    while standalone macro verification (`adc.verify()`, `dac.verify()`) keeps raw `.pex.spice`:
+      1. Passive ladder & summing nets (`>= 2` `tech.RES_MODEL` terminals, e.g. `vsum` and ladder
+         taps, or passive-only poly-resistor nets like `adc_in` / `r2r_ladder_8bit`): kept **100%
+         verbatim** (every parasitic `R` and `C` untouched).
+      2. Driver-to-ladder M1 finger bars (`1` `tech.RES_MODEL` terminal + FET terminals on an
+         internal net): replaced with their **exact nodal DC Thevenin resistance**
+         `R_EQ_<net> <base_net> <poly_node> <R_eff>` and lossless capacitance transfer.
+      3. Power/ground rails (`VDD`/`VSS`) feeding active driver rows: replaced by their **exact
+         multi-port Kron reduction** (Schur complement) onto one local rail port per driver row
+         (plus comparator if present), preserving exact self + mutual DC IR drop across every bit
+         while allowing all parallel driver fingers to fold `m=N` cleanly.
+      4. Intra-stdcell pure-FET meshes (`0` poly-resistor terminals): `.tN`/`.nN` sub-nodes
+         collapse onto their base net, preserving **100%** of total non-self parasitic `C`
+         (dropping only zero-length self-caps between merged sub-nodes) and restoring `m=N` folding
+         via `fold_parallel_fets()`.
+    """
+    res_model_l = tech.RES_MODEL.lower()
+    res_model_re = re.compile(rf"\b{re.escape(tech.RES_MODEL)}\b", re.I)
+    lines = _unfold_spice_lines(spice_text)
+    out: list[str] = []
+    in_subckt = False
+    subckt_header = ""
+    buf: list[str] = []
+
+    def _reduce_subckt(header: str, block: list[str]) -> list[str]:
+        header_toks = header.strip().split()
+        ports = header_toks[2:] if len(header_toks) >= 2 else []
+        port_set_l = {p.lower() for p in ports}
+        base_canon: dict[str, str] = {p.lower(): p for p in ports}
+
+        def _reg_base(node: str) -> str:
+            bn = _base_pex_net(node)
+            bn_l = bn.lower()
+            base_canon.setdefault(bn_l, bn)
+            return bn_l
+
+        poly_terms: dict[str, set[str]] = defaultdict(set)
+        fet_terms: dict[str, set[str]] = defaultdict(set)
+        other_terms: dict[str, set[str]] = defaultdict(set)
+        par_r: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+        parsed: list[tuple[str, object]] = []
+
+        for line in block:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("*", ".")):
+                parsed.append(("raw", line))
+                continue
+            toks = stripped.split()
+            head = toks[0].upper()
+
+            if head.startswith(("X", "R")) and res_model_re.search(stripped):
+                model_idx = next(
+                    (i for i, tok in enumerate(toks) if tok.lower() == res_model_l), -1
+                )
+                if model_idx >= 3:
+                    n1, n2 = toks[1], toks[2]
+                    poly_terms[_reg_base(n1)].add(n1)
+                    poly_terms[_reg_base(n2)].add(n2)
+                    if model_idx >= 4:
+                        _reg_base(toks[3])
+                    parsed.append(("poly", (line, toks, model_idx)))
+                    continue
+
+            if head.startswith(("X", "M")) and _FOLDABLE_FET_RE.match(line):
+                for nd in toks[1:5]:
+                    fet_terms[_reg_base(nd)].add(nd)
+                parsed.append(("fet", (line, toks)))
+                continue
+
+            if head.startswith("R") and not head.startswith("R_FLT") and len(toks) == 4:
+                r_val = _parse_spice_value(toks[3])
+                if r_val is not None and r_val > 0.0:
+                    b1 = _reg_base(toks[1])
+                    b2 = _reg_base(toks[2])
+                    if b1 == b2:
+                        par_r[b1].append((toks[1], toks[2], r_val))
+                        parsed.append(("par_r", (b1, line)))
+                    else:
+                        parsed.append(("two_term_r", (line, toks)))
+                    continue
+
+            if head.startswith("R_FLT") and len(toks) >= 4:
+                _reg_base(toks[1])
+                _reg_base(toks[2])
+                parsed.append(("two_term_r", (line, toks)))
+                continue
+
+            if head.startswith("C") and len(toks) == 4:
+                c_val = _parse_spice_value(toks[3])
+                if c_val is not None:
+                    _reg_base(toks[1])
+                    _reg_base(toks[2])
+                    parsed.append(("cap", (toks[1], toks[2], c_val)))
+                    continue
+
+            # Unknown device: conservatively keep all referenced nets verbatim.
+            for tok in toks[1:]:
+                if "=" in tok:
+                    break
+                if _parse_spice_value(tok) is None:
+                    other_terms[_reg_base(tok)].add(tok)
+            parsed.append(("raw", line))
+
+        all_nets = set(poly_terms) | set(fet_terms) | set(other_terms) | set(par_r)
+        kept_nets: set[str] = set()
+        collapsed_nets: set[str] = set()
+        driver_nets: dict[str, tuple[str, str, float, dict[str, float]]] = {}
+
+        for bn_l in sorted(all_nets):
+            p_nodes = poly_terms.get(bn_l, set())
+            f_nodes = fet_terms.get(bn_l, set())
+            o_nodes = other_terms.get(bn_l, set())
+            edges = par_r.get(bn_l, [])
+
+            if o_nodes or len(p_nodes) >= 2 or (len(p_nodes) == 1 and not f_nodes):
+                kept_nets.add(bn_l)
+            elif len(p_nodes) == 1 and f_nodes and bn_l not in port_set_l and edges:
+                pnode = next(iter(p_nodes))
+                solved = _solve_thevenin_resistance(edges, f_nodes, pnode)
+                if solved is None:
+                    kept_nets.add(bn_l)
+                else:
+                    r_eff, node_v = solved
+                    if r_eff == 0.0:
+                        collapsed_nets.add(bn_l)
+                    else:
+                        drv_node = base_canon[bn_l]
+                        if drv_node.lower() == pnode.lower():
+                            drv_node = f"{drv_node}.drv"
+                        driver_nets[bn_l] = (drv_node, pnode, r_eff, node_v)
+            elif not p_nodes and (edges or any(_PEX_SUBNODE_RE.search(nd) for nd in f_nodes)):
+                collapsed_nets.add(bn_l)
+            else:
+                kept_nets.add(bn_l)
+
+        if not driver_nets and not collapsed_nets:
+            return list(block)
+
+        # Multi-port Kron reduction on power/ground rail ports feeding active driver rows
+        # and the comparator stage (preserves exact self + mutual DC rail IR drop across
+        # bits and comparator crowbar while keeping parallel-FET m=N folding intact).
+        rail_kron_edges: dict[str, list[tuple[str, str, float]]] = {}
+        rail_node_map: dict[str, dict[str, str]] = {}
+        rail_fet_port: dict[tuple[str, str], str] = {}
+        cmp_fet_indices: set[int] = set()
+        if driver_nets:
+            # Identify the comparator FET subgraph by BFS from any FET gated by a kept net
+            # (e.g. summing node `vsum`), traversing internal signal nets (excluding power/ports
+            # except non-rail output pins and excluding driver nets).
+            fet_records: list[tuple[int, str, str, str, str, str, str, str]] = []
+            net_to_fets: dict[str, list[int]] = defaultdict(list)
+            seed_fets: deque[int] = deque()
+            for idx_p, (tag, payload) in enumerate(parsed):
+                if tag != "fet":
+                    continue
+                _, toks = payload  # type: ignore[misc]
+                d_nd, g_nd, s_nd, b_nd = toks[1:5]
+                bd = _base_pex_net(d_nd).lower()
+                bg = _base_pex_net(g_nd).lower()
+                bs = _base_pex_net(s_nd).lower()
+                fet_records.append((idx_p, d_nd, g_nd, s_nd, b_nd, bd, bg, bs))
+                for b_sig in (bd, bg, bs):
+                    if b_sig not in port_set_l and b_sig not in driver_nets:
+                        net_to_fets[b_sig].append(idx_p)
+                if bg in kept_nets:
+                    seed_fets.append(idx_p)
+                    cmp_fet_indices.add(idx_p)
+
+            fet_by_idx = {rec[0]: rec for rec in fet_records}
+            while seed_fets:
+                f_idx = seed_fets.popleft()
+                _, _, _, _, _, bd, bg, bs = fet_by_idx[f_idx]
+                for b_sig in (bd, bg, bs):
+                    if b_sig in net_to_fets:
+                        for nxt in net_to_fets[b_sig]:
+                            if nxt not in cmp_fet_indices:
+                                cmp_fet_indices.add(nxt)
+                                seed_fets.append(nxt)
+
+            rail_groups: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+            for idx_p, d_nd, _g_nd, s_nd, _b_nd, bd, _bg, bs in fet_records:
+                if bd in driver_nets and bs in collapsed_nets and bs in port_set_l:
+                    rail_groups[bs][bd].add(s_nd)
+                elif bs in driver_nets and bd in collapsed_nets and bd in port_set_l:
+                    rail_groups[bd][bs].add(d_nd)
+                elif idx_p in cmp_fet_indices:
+                    if bs in collapsed_nets and bs in port_set_l:
+                        rail_groups[bs]["__cmp__"].add(s_nd)
+                    if bd in collapsed_nets and bd in port_set_l:
+                        rail_groups[bd]["__cmp__"].add(d_nd)
+
+            for rail_l, grp_map in sorted(rail_groups.items()):
+                edges = par_r.get(rail_l, [])
+                if not edges:
+                    continue
+                rail_name = base_canon[rail_l]
+                port_groups: list[tuple[str, set[str]]] = [(rail_name, {rail_name})]
+                local_map: dict[str, str] = {rail_name: rail_name}
+                for grp_key in sorted(grp_map):
+                    safe_grp = re.sub(
+                        r"[^A-Za-z0-9_]",
+                        "_",
+                        "cmp" if grp_key == "__cmp__" else base_canon.get(grp_key, grp_key),
+                    )
+                    pname = f"{rail_name}__{safe_grp}"
+                    port_groups.append((pname, grp_map[grp_key]))
+                    rail_fet_port[(rail_l, grp_key)] = pname
+                    for nd in grp_map[grp_key]:
+                        local_map[nd] = pname
+                kron_edges = _kron_reduce_network(edges, port_groups)
+                if kron_edges:
+                    rail_kron_edges[rail_l] = kron_edges
+                    rail_node_map[rail_l] = local_map
+
+        def _remap(node: str) -> str:
+            bn = _base_pex_net(node)
+            bn_l = bn.lower()
+            if bn_l in kept_nets:
+                return node
+            if bn_l in rail_node_map:
+                return rail_node_map[bn_l].get(node, base_canon.get(bn_l, bn))
+            if bn_l in collapsed_nets:
+                return base_canon.get(bn_l, bn)
+            if bn_l in driver_nets:
+                drv_node, pnode, _, node_v = driver_nets[bn_l]
+                if node.lower() == pnode.lower():
+                    return pnode
+                if node in node_v and node_v[node] < 0.5:
+                    return pnode
+                return drv_node
+            return node
+
+        res_lines: list[str] = []
+        merged_caps: dict[tuple[str, str], tuple[str, str, float]] = {}
+
+        for tag, payload in parsed:
+            if tag == "raw":
+                res_lines.append(payload)  # type: ignore[arg-type]
+            elif tag == "fet":
+                line, toks = payload  # type: ignore[misc]
+                indent = line[: len(line) - len(line.lstrip())]
+                d_new = _remap(toks[1])
+                g_new = _remap(toks[2])
+                s_new = _remap(toks[3])
+                b_new = _remap(toks[4])
+                # Tie driver-row FET bulk to its local Kron rail port so V_sb matches layout & m=N folds cleanly.
+                bd = _base_pex_net(toks[1]).lower()
+                bs = _base_pex_net(toks[3]).lower()
+                bb = _base_pex_net(toks[4]).lower()
+                if bb in rail_node_map:
+                    if bd in driver_nets and (bb, bd) in rail_fet_port:
+                        b_new = rail_fet_port[(bb, bd)]
+                    elif bs in driver_nets and (bb, bs) in rail_fet_port:
+                        b_new = rail_fet_port[(bb, bs)]
+                new_toks = [toks[0], d_new, g_new, s_new, b_new, *toks[5:]]
+                res_lines.append(indent + " ".join(new_toks))
+            elif tag == "poly":
+                line, toks, model_idx = payload  # type: ignore[misc]
+                indent = line[: len(line) - len(line.lstrip())]
+                new_toks = list(toks)
+                new_toks[1] = _remap(toks[1])
+                new_toks[2] = _remap(toks[2])
+                if model_idx >= 4:
+                    new_toks[3] = _remap(toks[3])
+                res_lines.append(indent + " ".join(new_toks))
+            elif tag == "par_r":
+                b1, line = payload  # type: ignore[misc]
+                if b1 in kept_nets:
+                    res_lines.append(line)
+            elif tag == "two_term_r":
+                line, toks = payload  # type: ignore[misc]
+                indent = line[: len(line) - len(line.lstrip())]
+                new_toks = [toks[0], _remap(toks[1]), _remap(toks[2]), *toks[3:]]
+                res_lines.append(indent + " ".join(new_toks))
+            elif tag == "cap":
+                n1, n2, c_val = payload  # type: ignore[misc]
+                m1, m2 = _remap(n1), _remap(n2)
+                if m1.lower() == m2.lower():
+                    continue
+                if m1.lower() > m2.lower():
+                    m1, m2 = m2, m1
+                key = (m1.lower(), m2.lower())
+                if key in merged_caps:
+                    prev_m1, prev_m2, prev_c = merged_caps[key]
+                    merged_caps[key] = (prev_m1, prev_m2, prev_c + c_val)
+                else:
+                    merged_caps[key] = (m1, m2, c_val)
+
+        used_req_names: set[str] = set()
+        for bn_l, (drv_node, pnode, r_eff, _) in driver_nets.items():
+            safe = re.sub(r"[^A-Za-z0-9_]", "_", base_canon[bn_l])
+            r_name = f"R_EQ_{safe}"
+            if r_name.lower() in used_req_names:
+                r_name = f"R_EQ_{safe}_{len(used_req_names)}"
+            used_req_names.add(r_name.lower())
+            res_lines.append(f"{r_name} {drv_node} {pnode} {r_eff:.6g}")
+
+        for rail_l, k_edges in rail_kron_edges.items():
+            safe_rail = re.sub(r"[^A-Za-z0-9_]", "_", base_canon[rail_l])
+            for idx_k, (p1, p2, r_val) in enumerate(k_edges):
+                res_lines.append(f"R_KRON_{safe_rail}_{idx_k} {p1} {p2} {r_val:.6g}")
+
+        for idx_c, (_, (m1, m2, c_tot)) in enumerate(merged_caps.items()):
+            if c_tot == 0.0:
+                continue
+            res_lines.append(f"C_RED_{idx_c} {m1} {m2} {c_tot:.10g}")
+
+        return res_lines
+
+    for line in lines:
+        if re.match(r"^\s*\.subckt\b", line, re.I):
+            in_subckt = True
+            subckt_header = line
+            out.append(line)
+            buf = []
+        elif re.match(r"^\s*\.ends\b", line, re.I) and in_subckt:
+            out.extend(_reduce_subckt(subckt_header, buf))
+            out.append(line)
+            in_subckt = False
+            subckt_header = ""
+            buf = []
+        elif in_subckt:
+            buf.append(line)
+        else:
+            out.append(line)
+    if buf:
+        out.extend(buf)
+    suffix = "\n" if spice_text.endswith("\n") else ""
+    return fold_parallel_fets("\n".join(out) + suffix)
 
 
 def extract_resistor_bulk_nodes(spice_text: str, tech=gf180) -> tuple[str, ...]:

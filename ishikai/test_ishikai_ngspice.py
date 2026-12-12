@@ -13,6 +13,7 @@ optional post-PnR SPEF RC, 0.15 Ohm bondwires, and 220 pF cable loads, and evalu
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -430,14 +431,10 @@ def _prepare_cosim_dir(work_dir: Path, *, div10: bool) -> tuple[str, str, str, s
     sc_folded = _write_folded_sc_spice(work_dir)
     io_lin = _write_linear_io_spice(work_dir)
     _write_linear_ppolyf_spice(work_dir)
-    res_pat = re.compile(rf"\b{re.escape(gf180.RES_MODEL)}\b")
 
-    adc_cir = work_dir / f"{adc.CELL_NAME}_ngspice.cir"
-    adc_cir.write_text(res_pat.sub(_LINEAR_PPOLYF_MODEL, analog.spice_to_ngspice(adc_spice)))
-    adc8_cir = work_dir / f"{ADC8_CELL_NAME}_ngspice.cir"
-    adc8_cir.write_text(res_pat.sub(_LINEAR_PPOLYF_MODEL, analog.spice_to_ngspice(adc8_spice)))
-    dac_cir = work_dir / f"{dac.CELL_NAME}_ngspice.cir"
-    dac_cir.write_text(res_pat.sub(_LINEAR_PPOLYF_MODEL, analog.spice_to_ngspice(dac_spice)))
+    adc_cir = cosim.prepare_cosim_macro_cir(adc_spice, work_dir / f"{adc.CELL_NAME}_ngspice.cir")
+    adc8_cir = cosim.prepare_cosim_macro_cir(adc8_spice, work_dir / f"{ADC8_CELL_NAME}_ngspice.cir")
+    dac_cir = cosim.prepare_cosim_macro_cir(dac_spice, work_dir / f"{dac.CELL_NAME}_ngspice.cir")
 
     found_spef = _resolve_cosim_spef(gen_dir)
     adc_route_rc = None
@@ -490,7 +487,8 @@ def _prepare_cosim_dir(work_dir: Path, *, div10: bool) -> tuple[str, str, str, s
     (work_dir / "env.spice").write_text(
         env_text + ".include ppolyf_lin.spice\n" + f".param cv_r_src = {cv_r_src}\n"
     )
-    num_threads = int(os.environ.get("COSIM_NUM_THREADS", str(min(os.cpu_count() or 2, 4))))
+    # Single-threaded KLU avoids libgomp spin-wait barriers while independent decks run concurrently.
+    num_threads = int(os.environ.get("COSIM_NUM_THREADS", "1"))
     (work_dir / ".spiceinit").write_text(f"set num_threads={num_threads}\n", encoding="utf-8")
     _write_d_cosim_inst(work_dir / "d_cosim_inst.spice", so_path, in_ports, out_ports)
     return (
@@ -648,83 +646,146 @@ quit
 """
 
 
-@pytest.fixture(scope="module")
-def cosim_run(tmp_path_factory: pytest.TempPathFactory) -> CosimRun:
-    """Memoized 2.12 ms `adc_mode=00` baseline ngspice d_cosim simulation."""
-    cosim_dir = tmp_path_factory.mktemp("cosim")
-    adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(cosim_dir, div10=False)
-    rows = _run_ngspice_deck(cosim_dir, ISHIKAI_DIR / "test_cosim.spice", "test_cosim.dat")
-    return CosimRun(
-        rows=rows,
-        adc_ladder=adc_name,
-        adc8_ladder=adc8_name,
-        dac_ladder=dac_name,
-        spef_file=spef_name,
-    )
-
-
-@pytest.fixture(scope="module")
-def _div10_env(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[Path, str, str, str, str | None]:
-    """Build `/10` 320 kHz `d_cosim` shared library & SPICE env ONCE for 8-bit fixtures."""
-    work_dir = tmp_path_factory.mktemp("cosim_div10")
-    adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(work_dir, div10=True)
-    return work_dir, adc_name, adc8_name, dac_name, spef_name
-
-
 _LOOPBACK_CV8_V = (0.50, 1.60, 2.80, 4.10)
 # p8 ~= [218.02, 19.96, 19.96, 137.88] -> [0xDA, 0x14, 0x14, 0x8A] (top-5-bit u5 = [27, 2, 2, 17]):
 # - p0 (218.02) and p3 (137.88) centered at 4k+2 with b5==c5==2 (p1,p2 centered at 8k+4 in [16..23]):
 #   +/-1.5 LSB continuous margin for all 8 Side A tracks strictly non-zero on sample_t in {7, 8}
 #   (min peak [7, 8, 255, 16, 1, 7, 1, 184]) while exercising u5 >= 16 on a5=27 and d5=17.
 _SYNTH8_CV8_V = (4.12, 0.24, 0.24, 2.55)
+_HEAVY_COSIM_FIXTURES = frozenset({"cosim_run", "cosim_run_loopback", "cosim_run_8b_synth"})
+
+
+def _stage_deck_subdir(src_dir: Path, dst_dir: Path) -> Path:
+    """Create an isolated per-deck cwd symlinking compiled `.so` and SPICE files from `src_dir`."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in src_dir.iterdir():
+        if item.is_file():
+            target = dst_dir / item.name
+            if not target.exists():
+                target.symlink_to(item)
+    return dst_dir
 
 
 @pytest.fixture(scope="module")
-def cosim_run_loopback(_div10_env) -> CosimRun:
+def _heavy_cosim_futures(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+):
+    """Pre-launch ONLY the selected heavy multi-ms co-sim decks concurrently at `num_threads=1`."""
+    needed: set[str] = {
+        fname
+        for item in request.session.items
+        if getattr(item, "module", None) is request.module
+        for fname in getattr(item, "fixturenames", ())
+        if fname in _HEAVY_COSIM_FIXTURES
+    }
+    if not needed:
+        yield {}
+        return
+
+    max_workers = max(1, min(len(needed), 3, os.cpu_count() or 1))
+    futures: dict[str, Future[CosimRun]] = {}
+
+    def _run_baseline() -> CosimRun:
+        cosim_dir = tmp_path_factory.mktemp("cosim")
+        adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(cosim_dir, div10=False)
+        rows = _run_ngspice_deck(cosim_dir, ISHIKAI_DIR / "test_cosim.spice", "test_cosim.dat")
+        return CosimRun(
+            rows=rows,
+            adc_ladder=adc_name,
+            adc8_ladder=adc8_name,
+            dac_ladder=dac_name,
+            spef_file=spef_name,
+        )
+
+    def _run_div10_deck(
+        work_dir: Path,
+        deck_path: Path,
+        dat_name: str,
+        adc_name: str,
+        adc8_name: str,
+        dac_name: str,
+        spef_name: str | None,
+    ) -> CosimRun:
+        rows = _run_ngspice_deck(work_dir, deck_path, dat_name)
+        return CosimRun(
+            rows=rows,
+            adc_ladder=adc_name,
+            adc8_ladder=adc8_name,
+            dac_ladder=dac_name,
+            spef_file=spef_name,
+        )
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        if "cosim_run" in needed:
+            futures["cosim_run"] = pool.submit(_run_baseline)
+
+        if needed & {"cosim_run_loopback", "cosim_run_8b_synth"}:
+            div10_dir = tmp_path_factory.mktemp("cosim_div10")
+            adc_name, adc8_name, dac_name, spef_name = _prepare_cosim_dir(div10_dir, div10=True)
+            if "cosim_run_loopback" in needed:
+                loop_dir = _stage_deck_subdir(div10_dir, tmp_path_factory.mktemp("cosim_loopback"))
+                loop_deck = loop_dir / "test_cosim_loopback.spice"
+                loop_deck.write_text(
+                    _make_adc8_spice_deck(
+                        adc_mode=0b11,
+                        cv8_volts=_LOOPBACK_CV8_V,
+                        tran_stop_us=1120,
+                        dat_name="test_cosim_loopback.dat",
+                    ),
+                    encoding="utf-8",
+                )
+                futures["cosim_run_loopback"] = pool.submit(
+                    _run_div10_deck,
+                    loop_dir,
+                    loop_deck,
+                    "test_cosim_loopback.dat",
+                    adc_name,
+                    adc8_name,
+                    dac_name,
+                    spef_name,
+                )
+            if "cosim_run_8b_synth" in needed:
+                synth_dir = _stage_deck_subdir(div10_dir, tmp_path_factory.mktemp("cosim_8b_synth"))
+                synth_deck = synth_dir / "test_cosim_8b_synth.spice"
+                synth_deck.write_text(
+                    _make_adc8_spice_deck(
+                        adc_mode=0b01,
+                        cv8_volts=_SYNTH8_CV8_V,
+                        tran_stop_us=1350,
+                        dat_name="test_cosim_8b_synth.dat",
+                    ),
+                    encoding="utf-8",
+                )
+                futures["cosim_run_8b_synth"] = pool.submit(
+                    _run_div10_deck,
+                    synth_dir,
+                    synth_deck,
+                    "test_cosim_8b_synth.dat",
+                    adc_name,
+                    adc8_name,
+                    dac_name,
+                    spef_name,
+                )
+        yield futures
+
+
+@pytest.fixture(scope="module")
+def cosim_run(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
+    """Memoized 2.12 ms `adc_mode=00` baseline ngspice d_cosim simulation."""
+    return _heavy_cosim_futures["cosim_run"].result()
+
+
+@pytest.fixture(scope="module")
+def cosim_run_loopback(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
     """Memoized 1.12 ms `adc_mode=11` (320 kHz `/10`) 8-bit ADC -> 8-bit DAC loopback co-sim."""
-    work_dir, adc_name, adc8_name, dac_name, spef_name = _div10_env
-    deck_path = work_dir / "test_cosim_loopback.spice"
-    deck_path.write_text(
-        _make_adc8_spice_deck(
-            adc_mode=0b11,
-            cv8_volts=_LOOPBACK_CV8_V,
-            tran_stop_us=1120,
-            dat_name="test_cosim_loopback.dat",
-        )
-    )
-    rows = _run_ngspice_deck(work_dir, deck_path, "test_cosim_loopback.dat")
-    return CosimRun(
-        rows=rows,
-        adc_ladder=adc_name,
-        adc8_ladder=adc8_name,
-        dac_ladder=dac_name,
-        spef_file=spef_name,
-    )
+    return _heavy_cosim_futures["cosim_run_loopback"].result()
 
 
 @pytest.fixture(scope="module")
-def cosim_run_8b_synth(_div10_env) -> CosimRun:
+def cosim_run_8b_synth(_heavy_cosim_futures: dict[str, Future[CosimRun]]) -> CosimRun:
     """Memoized 1.35 ms `adc_mode=01` (320 kHz `/10`) 4x 8-bit standalone bytebeat co-sim."""
-    work_dir, adc_name, adc8_name, dac_name, spef_name = _div10_env
-    deck_path = work_dir / "test_cosim_8b_synth.spice"
-    deck_path.write_text(
-        _make_adc8_spice_deck(
-            adc_mode=0b01,
-            cv8_volts=_SYNTH8_CV8_V,
-            tran_stop_us=1350,
-            dat_name="test_cosim_8b_synth.dat",
-        )
-    )
-    rows = _run_ngspice_deck(work_dir, deck_path, "test_cosim_8b_synth.dat")
-    return CosimRun(
-        rows=rows,
-        adc_ladder=adc_name,
-        adc8_ladder=adc8_name,
-        dac_ladder=dac_name,
-        spef_file=spef_name,
-    )
+    return _heavy_cosim_futures["cosim_run_8b_synth"].result()
 
 
 @pytest.fixture(scope="module")

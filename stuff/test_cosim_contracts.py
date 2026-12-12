@@ -109,3 +109,54 @@ def test_tt_cosim_spef_fail_closed_and_default_out_nets(
     monkeypatch.setenv("SPEF_FILE", str(bad_spef))
     with pytest.raises(AssertionError, match=r"ua\[5\]"):
         tt_cosim._prepare_tt_cosim_dir(tmp_path / "w_bad")
+
+
+def test_prepare_cosim_macro_cir_and_ngspice_timeout_guardrail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `prepare_cosim_macro_cir` reduces PEX by default, honors `COSIM_RAW_PEX=1`, and `run_ngspice_deck` honors timeout."""
+    import subprocess
+    from stuff import cosim
+
+    pex_in = tmp_path / "mini.pex.spice"
+    pex_in.write_text(
+        "\n".join(
+            [
+                ".subckt mini VDD VSS step[0] out",
+                "X0 drv.t1 step[0].t1 VSS.t1 VSS.t2 nfet_06v0 w=0.48u l=0.6u",
+                "X1 drv.t2 step[0].t2 VSS.t3 VSS.t4 nfet_06v0 w=0.48u l=0.6u",
+                "X2 drv.t0 out VSS.t0 ppolyf_u_1k_6p0 r_width=1u r_length=5.82u",
+                "R0 drv.t1 drv.t0 20.0",
+                "R1 drv.t2 drv.t0 20.0",
+                "R2 step[0] step[0].t1 1.0",
+                "R3 VSS VSS.t1 1.0",
+                "C0 drv.t1 VSS.t1 1.0f",
+                ".ends",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("COSIM_RAW_PEX", raising=False)
+    red_out = cosim.prepare_cosim_macro_cir(pex_in, tmp_path / "mini_red.cir")
+    red_txt = red_out.read_text(encoding="utf-8")
+    assert "ppolyf_u_1k_6p0_lin" in red_txt
+    assert "R_EQ_drv drv drv.t0 10" in red_txt
+    assert "m=2" in red_txt
+
+    monkeypatch.setenv("COSIM_RAW_PEX", "1")
+    raw_out = cosim.prepare_cosim_macro_cir(pex_in, tmp_path / "mini_raw.cir")
+    raw_txt = raw_out.read_text(encoding="utf-8")
+    assert "ppolyf_u_1k_6p0_lin" in raw_txt
+    assert "R_EQ_drv" not in raw_txt
+    assert "R0 drv.t1 drv.t0 20.0" in raw_txt
+
+    def _raise_timeout(*_args, **kwargs):
+        assert kwargs.get("timeout") == 12.5
+        raise subprocess.TimeoutExpired(cmd=["ngspice"], timeout=12.5)
+
+    monkeypatch.setenv("COSIM_NGSPICE_TIMEOUT_S", "12.5")
+    monkeypatch.setattr(cosim.subprocess, "run", _raise_timeout)
+    with pytest.raises(TimeoutError, match="timed out after 12.5s"):
+        cosim.run_ngspice_deck(tmp_path, tmp_path / "deck.spice", "out.dat")
