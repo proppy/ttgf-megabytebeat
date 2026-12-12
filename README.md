@@ -35,6 +35,23 @@ _88o,,od8P ,8P"`          88,     888oo,__ _88o,,od8P888oo,__ 888   888, 88,
                              . pressed by ISHI会 .
 ```
 
+![ISHI-KAI megabytebeat_macro Silicon Die Shot](img/megabytebeat_macro_dieshot.png)
+
+[![ishikai](../../actions/workflows/ishikai.yaml/badge.svg)](../../actions/workflows/ishikai.yaml)
+
+| Metric | Value |
+| --- | --- |
+| Die BBox | `0.0 0.0 960.0 960.0` |
+| Stdcells / Utilization | `23742` (`52.6%`) |
+| Magic DRC / KLayout DRC | `0` / `0` |
+| KLayout XOR / Netgen LVS | `0` / `0` |
+| Antenna / Route DRC | `0` / `0` |
+| STA Setup WS / Hold WS | `78.64589913024015` ns / `0.15511259382633824` ns |
+| Max Slew Violations (worst corner) | `0` (all corners clean) |
+| Max Cap Violations (worst corner) | `0` (all corners clean) |
+| Static IR Drop (calibrated VSRC) | VDD_BB: `22.73` mV worst / `3.93` mV avg; VSS: `21.17` mV worst / `4.17` mV avg |
+| On-Chip Decap (`fillcap_*`) | `185.2` pF (`fillcap_*`) |
+
 #### SIDE A — Classic 2011 Hits (`side = 2'b00`)
 | # | Title | Artist | Params | Target |
 |:---:|---|---|:---:|---|
