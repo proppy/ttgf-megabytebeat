@@ -20,77 +20,123 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-      - name: Download verified artifacts from green ishikai run for this commit
+      - name: Download verified artifacts from green ishikai run
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
         run: |
+          ISHIKAI_SHA=$(git log -n 1 --format=%H HEAD -- \
+            ishikai/ adc/ dac/ bytebeat/ stuff/ conftest.py pyproject.toml \
+            .github/workflows/ishikai.yaml .github/actions/)
           RUN_ID=$(gh run list \
             --repo "$GITHUB_REPOSITORY" \
             --workflow ishikai.yaml \
-            --commit "$SHA" \
+            --commit "$ISHIKAI_SHA" \
             --status success \
             --limit 1 \
             --json databaseId \
             --jq '.[0].databaseId // empty')
           if [[ -z "$RUN_ID" ]]; then
-            echo "::error::No successful 'ishikai' workflow run found for commit ${SHA}. Wait for ishikai CI to pass on this commit before tagging."
+            echo "::error::No successful 'ishikai' workflow run found for commit ${ISHIKAI_SHA} (latest ISHI-KAI change at/before ${GITHUB_SHA}). Wait for ishikai CI to pass before tagging."
             exit 1
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          echo "ishikai_sha=${ISHIKAI_SHA}" >> "$GITHUB_OUTPUT"
           echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
           echo "run_url=${RUN_URL}" >> "$GITHUB_OUTPUT"
-          echo "Reusing verified ishikai run ${RUN_ID} (${RUN_URL}) for ${SHA}"
+          echo "Reusing verified ishikai run ${RUN_ID} (${RUN_URL}) for ${ISHIKAI_SHA}"
 
-          mkdir -p dist/megabytebeat_macro dist/wavs/ams dist/wavs/cosim
+          mkdir -p dist/megabytebeat_macro
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
             -n ishikai-megabytebeat-macro -D dist/megabytebeat_macro
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
             -n ishikai-signoff-reports -D dist/megabytebeat_macro/reports
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            -n ishikai-wav-outputs -D dist/wavs/ams
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            -n ishikai-cosim-wav-outputs -D dist/wavs/cosim
 
-      - name: Package release tarballs, checksums & signoff notes
+      - name: Package drop-in tarball, 8 s audio previews, checksums & release notes
         env:
           TAG: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
+          ISHIKAI_SHA: ${{ steps.fetch.outputs.ishikai_sha }}
           RUN_URL: ${{ steps.fetch.outputs.run_url }}
+          BASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
         run: |
-          mkdir -p release
+          mkdir -p release/previews
           tar -C dist -czf "release/megabytebeat_macro-${TAG}.tar.gz" megabytebeat_macro
-          tar -C dist -czf "release/megabytebeat_macro-${TAG}-wavs.tar.gz" wavs
-          (
-            cd release
-            sha256sum "megabytebeat_macro-${TAG}.tar.gz" \
-                      "megabytebeat_macro-${TAG}-wavs.tar.gz" > SHA256SUMS.txt
-          )
+
           python3 - <<'PY' > release/NOTES.md
           import json
           import os
+          from concurrent.futures import ProcessPoolExecutor
           from pathlib import Path
+
+          from bytebeat.formulas import (
+              DEFAULT_PARAMS_24,
+              TRACK_NAMES_24,
+              eval_tracks_24,
+              unpack_params,
+          )
           from ishikai.stage_bundle import format_summary
+          from stuff.wav import SAMPLE_RATE, write_wav
+
+          DURATION_S = 8
+          N_SAMPLES = DURATION_S * SAMPLE_RATE
+          OUT_DIR = Path("release/previews")
+
+          def render_track(idx: int) -> tuple[int, str, int]:
+              packed = DEFAULT_PARAMS_24[idx]
+              a, b, c, d = unpack_params(packed)
+              pcm = bytes(eval_tracks_24(t, a, b, c, d)[idx] for t in range(N_SAMPLES))
+              fname = f"{idx:02d}_{TRACK_NAMES_24[idx]}.wav"
+              write_wav(OUT_DIR / fname, pcm)
+              return idx, fname, packed
+
+          with ProcessPoolExecutor() as pool:
+              rendered = list(pool.map(render_track, range(len(TRACK_NAMES_24))))
 
           tag = os.environ["TAG"]
           sha = os.environ["SHA"]
+          ishikai_sha = os.environ["ISHIKAI_SHA"]
           run_url = os.environ["RUN_URL"]
+          base_url = os.environ["BASE_URL"]
           metrics = json.loads(Path("dist/megabytebeat_macro/final/metrics.json").read_text())
 
           print(f"## ISHI-KAI `megabytebeat_macro` Release `{tag}`")
           print()
-          print(f"- **Commit**: `{sha}`")
+          print(f"- **Tagged Commit**: `{sha}`")
+          if ishikai_sha != sha:
+              print(f"- **Verified Silicon Commit**: `{ishikai_sha}`")
           print(f"- **Verified CI Run**: {run_url} (`macro`, `gl_test`, `ams_test`, `cosim_test` all GREEN)")
           print()
           print("### Release Assets")
-          print(f"- `megabytebeat_macro-{tag}.tar.gz` — Self-contained drop-in macro bundle (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `reports/`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
-          print(f"- `megabytebeat_macro-{tag}-wavs.tar.gz` — Verified post-PnR 5.0 V BSIM3v3 AMS & Eurorack `ngspice d_cosim` WAV outputs")
-          print("- `SHA256SUMS.txt` — SHA-256 checksums for all release tarballs")
+          print(f"- [`megabytebeat_macro-{tag}.tar.gz`]({base_url}/megabytebeat_macro-{tag}.tar.gz) — Self-contained drop-in macro bundle (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `reports/`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
+          print(f"- [`SHA256SUMS.txt`]({base_url}/SHA256SUMS.txt) — SHA-256 checksums for all release assets")
+          print(f"- `00_*.wav` .. `23_*.wav` — {DURATION_S}-second 8 kHz audio previews for all 24 tracks (canonical `DEFAULT_PARAMS_24`, bit-exact to post-PnR silicon)")
           print()
           print(format_summary(metrics))
+          print()
+          print(f"### 24-Track Audio Previews ({DURATION_S} s @ {SAMPLE_RATE} Hz)")
+          print()
+          print("| Bank | Track | Default Params | Preview WAV |")
+          print("|---|---|---|---|")
+          banks = [
+              ("Side A (`00`)", 0, 8),
+              ("Side B (`01`)", 8, 16),
+              ("Bonus (`10`)", 16, 24),
+          ]
+          for bank_label, start, end in banks:
+              for idx, fname, packed in rendered[start:end]:
+                  url = f"{base_url}/{fname}"
+                  print(f"| {bank_label} | `{idx:02d}` `{TRACK_NAMES_24[idx]}` | `0x{packed:04x}` | [`{fname}`]({url}) |")
           PY
+
+          (
+            cd release
+            sha256sum "megabytebeat_macro-${TAG}.tar.gz" previews/*.wav \
+              | sed 's|  previews/|  |' > SHA256SUMS.txt
+          )
           cat release/NOTES.md
 
       - name: Create or update GitHub Release
@@ -102,19 +148,19 @@ jobs:
           if [[ "$TAG" == *-rc* || "$TAG" == *-alpha* || "$TAG" == *-beta* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
+          ASSETS=(
+            "release/megabytebeat_macro-${TAG}.tar.gz"
+            release/SHA256SUMS.txt
+            release/previews/*.wav
+          )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release/NOTES.md
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-              "release/megabytebeat_macro-${TAG}.tar.gz" \
-              "release/megabytebeat_macro-${TAG}-wavs.tar.gz" \
-              release/SHA256SUMS.txt
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
           else
             gh release create "$TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --title "ISHI-KAI ${TAG}" \
               --notes-file release/NOTES.md \
               $PRERELEASE_FLAG \
-              "release/megabytebeat_macro-${TAG}.tar.gz" \
-              "release/megabytebeat_macro-${TAG}-wavs.tar.gz" \
-              release/SHA256SUMS.txt
+              "${ASSETS[@]}"
           fi
