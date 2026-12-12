@@ -100,6 +100,26 @@ HRES_GAP_X = 0.50  # minimum inter-finger pplus-to-pplus spacing
 GRID = 0.005  # 5 nm manufacturing grid (um)
 SITE_W = 0.56  # 7t5v0 placement/routing grid pitch (um)
 ROW_H = 3.92  # 7t5v0 standard-cell row height (um)
+ENDCAP_W = 1.12  # gf180mcu_fd_sc_mcu7t5v0__endcap (2 sites)
+TAP_W = 1.12  # gf180mcu_fd_sc_mcu7t5v0__filltie (2 sites)
+TAP_PITCH = 39.20  # 70 sites (GF180MCU 7T 5V0 well-tap pitch)
+CLKBUF20_W = 34.72  # gf180mcu_fd_sc_mcu7t5v0__clkbuf_20 (62 sites)
+M3_PITCH = 0.56  # Metal3 horizontal pin track pitch (GF180MCU 7T)
+
+# GF180MCU 7T 5V0 delay cells excluded from hold repair
+DLY_EXCLUDED_CELLS: tuple[str, ...] = tuple(
+    f"{SC_LIB}__dly{grp}_{drv}" for grp in "abcd" for drv in (1, 2, 4)
+)
+
+# Measured GF180MCU 7T 5V0 `fillcap_4` MOS decap (ngspice BSIM3v3: 5.18 fF @ 5.0 V, 5.22 fF @ 3.3 V)
+FILLCAP_4_CAP_FF = 5.18
+FILLCAP_UNIT_WEIGHTS: dict[str, int] = {
+    "fillcap_4": 1,
+    "fillcap_8": 2,
+    "fillcap_16": 4,
+    "fillcap_32": 8,
+    "fillcap_64": 16,
+}
 
 
 @dataclass(frozen=True)

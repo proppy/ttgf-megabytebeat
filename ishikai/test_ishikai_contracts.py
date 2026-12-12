@@ -23,8 +23,9 @@ if str(REPO_ROOT) not in sys.path:
 
 import adc  # noqa: E402
 import dac  # noqa: E402
-from ishikai import stage_bundle  # noqa: E402
-from stuff import analog, analog_model, chip  # noqa: E402
+from ishikai import floorplan as ishikai_floorplan, stage_bundle  # noqa: E402
+from stuff import analog, analog_model, chip, gf180  # noqa: E402
+from ttgf import floorplan as tt_floorplan  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +266,7 @@ def test_spef_3bank_disambiguation_and_fault_isolation(tmp_path: Path) -> None:
 
 
 def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
-    """Verify `chip.plan_ishikai_placements` places all 16 macros inside CORE_AREA with zero overlap."""
+    """Verify `ishikai.floorplan.plan_ishikai_placements` places all 16 macros inside CORE_AREA with zero overlap."""
     core_stub = tmp_path / "megabytebeat.v"
     core_stub.write_text(
         "\n".join(
@@ -291,7 +292,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
     )
 
     base_cfg = yaml.safe_load((ISHIKAI_DIR / "config.yaml").read_text(encoding="utf-8"))
-    macros_by_cell, drv_placements = chip.plan_ishikai_placements(
+    macros_by_cell, drv_placements = ishikai_floorplan.plan_ishikai_placements(
         core_stub, base_cfg, ISHIKAI_DIR / "pin_order.cfg", adc8_verilog_path=adc8_stub
     )
     assert len(macros_by_cell[chip.ADC_CELL_NAME]) == 4
@@ -338,8 +339,8 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
             di = drv_placements[f"{pref}.{suf}"]
             x, y = di["location"]
             flip_x = di["orientation"] in ("S", "FN")
-            zx0 = x + (chip.CLKBUF20_W - 33.13) if flip_x else x + 12.74
-            zx1 = x + (chip.CLKBUF20_W - 12.74) if flip_x else x + 33.13
+            zx0 = x + (gf180.CLKBUF20_W - 33.13) if flip_x else x + 12.74
+            zx1 = x + (gf180.CLKBUF20_W - 12.74) if flip_x else x + 33.13
             dx = 0.0 if zx0 <= px <= zx1 else min(abs(px - zx0), abs(px - zx1))
             dy = abs((y + 1.96) - (my + yoff))
             dist = dx + dy
@@ -348,8 +349,7 @@ def test_chip_ishikai_3macro_placement_invariants(tmp_path: Path) -> None:
 
     # Verify generate_config emits FIRM stdcell pinning via pdn_cfg.tcl and omits
     # MANUAL_GLOBAL_PLACEMENTS so Odb.ManualGlobalPlacement never downgrades FIRM back to PLACED.
-    out_cfg = chip.generate_config(
-        target="ishikai",
+    out_cfg = ishikai_floorplan.generate_config(
         verilog_path=core_stub,
         out_path=tmp_path / "gen" / "ishikai_config.yaml",
         adc8_verilog_path=adc8_stub,
@@ -579,8 +579,7 @@ def test_ishikai_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    out_cfg = chip.generate_config(
-        target="ishikai",
+    out_cfg = ishikai_floorplan.generate_config(
         verilog_path=core_stub,
         out_path=tmp_path / "gen" / "ishikai_config.yaml",
         adc8_verilog_path=adc8_stub,
@@ -678,7 +677,7 @@ def test_tinytapeout_vsrc_loc_files_geometry_and_format(tmp_path: Path) -> None:
         (REPO_ROOT / "ttgf/config.json").read_text(encoding="utf-8"),
         object_pairs_hook=lambda pairs: {k: v for k, v in pairs if k != "//"},
     )
-    vsrc_by_net = chip.plan_tinytapeout_vsrc_locations(tt_cfg, def_tmpl)
+    vsrc_by_net = tt_floorplan.plan_tinytapeout_vsrc_locations(tt_cfg, def_tmpl)
     assert list(vsrc_by_net.keys()) == ["VPWR", "VGND"]
     vpwr_pts = vsrc_by_net["VPWR"]
     vgnd_pts = vsrc_by_net["VGND"]
@@ -1163,11 +1162,11 @@ def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:
         "fillcap_32": 1,
         "fillcap_64": 1,
     }
-    expected_pf = (1 + 2 + 4 + 8 + 16) * chip.FILLCAP_4_CAP_FF * 1e-3
+    expected_pf = (1 + 2 + 4 + 8 + 16) * gf180.FILLCAP_4_CAP_FF * 1e-3
     assert c_pf == pytest.approx(expected_pf, rel=1e-6)
 
-    ish = chip.calibrated_pdn_profile("ishikai")
-    tt = chip.calibrated_pdn_profile("tinytapeout")
+    ish = ishikai_floorplan.calibrated_pdn_profile()
+    tt = tt_floorplan.calibrated_pdn_profile()
     assert ish["vdd_v"] == 5.0 and ish["r_per_rail_ohm"] < tt["r_per_rail_ohm"]
     assert tt["vdd_v"] == 3.3 and tt["min_decap_pf"] < ish["min_decap_pf"]
     # M-07 (F-04): realistic post-PnR default_decap_pf & ERROR_ON_MAGIC_DRC enabled
@@ -1206,7 +1205,6 @@ def test_ishikai_render_dieshot_silicon_palette(tmp_path: Path) -> None:
     """Verify `ishikai.dieshot` / `analog.render_gds(..., style='silicon')` renders without PDK `.lyp`."""
     import klayout.db as kdb
     from ishikai import dieshot as ishikai_dieshot
-    from stuff import gf180
 
     gds_path = tmp_path / "mini_macro.gds"
     ly = kdb.Layout()

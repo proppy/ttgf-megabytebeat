@@ -14,6 +14,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from ishikai import floorplan as ishikai_floorplan  # noqa: E402
 from stuff import chip  # noqa: E402
 
 REQUIRED_SRC_FILES: tuple[tuple[str, str], ...] = (
@@ -607,7 +608,7 @@ def validate_bundle(bundle_dir: Path) -> dict:
 
     failures.extend(validate_ir_drop_metrics(metrics))
 
-    min_decap_pf = chip.calibrated_pdn_profile("ishikai")["min_decap_pf"]
+    min_decap_pf = ishikai_floorplan.calibrated_pdn_profile()["min_decap_pf"]
     _, decap_pf = chip.parse_netlist_fillcap_decap_pf(
         final_dir / "pnl" / "megabytebeat_macro.pnl.v"
     )

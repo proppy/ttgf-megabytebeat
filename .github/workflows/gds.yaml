@@ -131,6 +131,7 @@ jobs:
           import json
           from pathlib import Path
           from stuff import chip
+          from ttgf import floorplan as tt_floorplan
           cfg = json.load(open("gen/tt_config.json"))
           vsrc = cfg.get("VSRC_LOC_FILES") or {}
           assert set(vsrc) == {"VPWR", "VGND"}, f"Missing VSRC_LOC_FILES: {vsrc}"
@@ -145,7 +146,7 @@ jobs:
           vgnd_drop = chip.get_net_ir_drop_worst(m, "VGND")
           print(f"Static IR drop (calibrated VSRC): VPWR={vpwr_drop * 1e3:.3f} mV, VGND={vgnd_drop * 1e3:.3f} mV")
           _, decap_pf = chip.parse_netlist_fillcap_decap_pf(Path("gen/final/pnl/tt_um_proppy_megabytebeat.pnl.v"))
-          min_decap = chip.calibrated_pdn_profile("tinytapeout")["min_decap_pf"]
+          min_decap = tt_floorplan.calibrated_pdn_profile()["min_decap_pf"]
           assert decap_pf >= min_decap, f"TT on-chip decap {decap_pf:.2f} pF < {min_decap:.1f} pF"
           print(f"On-chip fillcap decap: {decap_pf:.2f} pF (>= {min_decap:.1f} pF)")
           '
