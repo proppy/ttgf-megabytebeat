@@ -1,0 +1,121 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "ishikai-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ishikai:
+    uses: ./.github/workflows/ishikai.yaml
+
+  publish:
+    name: Publish ISHI-KAI GitHub Release
+    needs: ishikai
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Download verified ISHI-KAI macro drop-in bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-megabytebeat-macro
+          path: dist/megabytebeat_macro
+
+      - name: Download LibreLane signoff reports
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-signoff-reports
+          path: dist/signoff-reports
+
+      - name: Download ISHI-KAI AMS WAV outputs
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-wav-outputs
+          path: dist/wavs/ams
+
+      - name: Download ISHI-KAI Eurorack co-sim WAV outputs
+        uses: actions/download-artifact@v7
+        with:
+          name: ishikai-cosim-wav-outputs
+          path: dist/wavs/cosim
+
+      - name: Package release tarballs, checksums & signoff notes
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p release
+          tar -C dist -czf "release/megabytebeat_macro-${TAG}.tar.gz" megabytebeat_macro
+          tar -C dist -czf "release/megabytebeat_macro-${TAG}-signoff-reports.tar.gz" signoff-reports
+          tar -C dist -czf "release/megabytebeat_macro-${TAG}-wavs.tar.gz" wavs
+          (
+            cd release
+            sha256sum "megabytebeat_macro-${TAG}.tar.gz" \
+                      "megabytebeat_macro-${TAG}-signoff-reports.tar.gz" \
+                      "megabytebeat_macro-${TAG}-wavs.tar.gz" > SHA256SUMS.txt
+          )
+          python3 - <<'PY' > release/NOTES.md
+          import json
+          import os
+          from pathlib import Path
+          from ishikai.stage_bundle import format_summary
+
+          tag = os.environ["TAG"]
+          sha = os.environ["SHA"]
+          run_url = os.environ["RUN_URL"]
+          metrics = json.loads(Path("dist/megabytebeat_macro/final/metrics.json").read_text())
+
+          print(f"## ISHI-KAI `megabytebeat_macro` Release `{tag}`")
+          print()
+          print(f"- **Commit**: `{sha}`")
+          print(f"- **Verified CI Run**: {run_url} (`macro`, `gl_test`, `ams_test`, `cosim_test` all GREEN)")
+          print()
+          print("### Release Assets")
+          print(f"- `megabytebeat_macro-{tag}.tar.gz` — Self-contained drop-in macro bundle (`final/{{gds,lef,lib,nl,pnl,spice,spef,sdf,sdc,vh}}`, `macros/*`, `vsrc_*.loc`, `metrics.json`, RTL/DSLX sources)")
+          print(f"- `megabytebeat_macro-{tag}-signoff-reports.tar.gz` — Full LibreLane STA, IR-drop, DRC, and Netgen LVS signoff reports")
+          print(f"- `megabytebeat_macro-{tag}-wavs.tar.gz` — Verified post-PnR 5.0 V BSIM3v3 AMS & Eurorack `ngspice d_cosim` WAV outputs")
+          print("- `SHA256SUMS.txt` — SHA-256 checksums for all release tarballs")
+          print()
+          print(format_summary(metrics))
+          PY
+          cat release/NOTES.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-rc* || "$TAG" == *-alpha* || "$TAG" == *-beta* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release/NOTES.md
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              "release/megabytebeat_macro-${TAG}.tar.gz" \
+              "release/megabytebeat_macro-${TAG}-signoff-reports.tar.gz" \
+              "release/megabytebeat_macro-${TAG}-wavs.tar.gz" \
+              release/SHA256SUMS.txt
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ISHI-KAI ${TAG}" \
+              --notes-file release/NOTES.md \
+              $PRERELEASE_FLAG \
+              "release/megabytebeat_macro-${TAG}.tar.gz" \
+              "release/megabytebeat_macro-${TAG}-signoff-reports.tar.gz" \
+              "release/megabytebeat_macro-${TAG}-wavs.tar.gz" \
+              release/SHA256SUMS.txt
+          fi
