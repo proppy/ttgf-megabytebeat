@@ -104,10 +104,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice
+      - name: Install ngspice and Icarus Verilog
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice
+          sudo apt-get install -y ngspice iverilog
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -128,7 +128,7 @@ jobs:
       - name: Run ISHI-KAI SDC, SPEF, placement & co-sim contract tests
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
-        run: uv run pytest -v ishikai/test_ishikai_contracts.py
+        run: uv run pytest -v ishikai/test_ishikai_contracts.py ishikai/test_chip_top_smoke.py
 
       - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
         env:
@@ -171,6 +171,12 @@ jobs:
             --config gen/ishikai_config.yaml \
             --out-dir ishikai/bundle \
             --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Run mock chip_top drop-in bundle integration smoke test
+        env:
+          ISHIKAI_BUNDLE_DIR: ishikai/bundle
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: uv run pytest ishikai/test_chip_top_smoke.py -v
 
       - name: Upload ISHI-KAI macro bundle artifact
         uses: actions/upload-artifact@v7

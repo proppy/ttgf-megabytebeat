@@ -6,7 +6,7 @@
 #  8-bit ADC refresh; /250 clock-gated via u_icg to 32.000 kHz gclk -> 2.000 kHz 4-bit ADC refresh,
 #  /4 = 8000.000 Hz exact DAC audio, 4x 4-bit + 4x 8-bit ADC + 8x simultaneous DAC + side[1:0] + adc_mode[1:0]).
 # Excludes passive analog inout ports `ua[15:0]` from digital delay/load/driving-cell checks.
-# Keeps u_clk_div, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on
+# Keeps u_clk_div, rst_n_s0/s1, ena_s0/s1, ena_q, and u_icg*/E strictly at 1-cycle (125 ns) while constraining registers on
 # u_icg/Q (`gclk`, -edges {27 28 527} -> 31.25 us, half-phase staggered) and u_icg_adc/Q (`gclk_adc`, -edges {1 2 51} -> 3.125 us).
 
 create_clock [get_ports clk] -name clk -period $::env(CLOCK_PERIOD)
@@ -59,8 +59,8 @@ set_false_path -to $ana_ports
 # 12 master cycles (1.500 us) before the next `gclk_adc` (zero phase drift because 250 = 10 * 25).
 # Modeling both as exact half-phase staggered harmonic generated clocks (`-edges {1 2 51}` and
 # `-edges {27 28 527}`) gives >= 1.50 us setup AND hold margin in both directions across the two
-# unbalanced ICG clock trees while keeping u_clk_div, ena_q, and u_icg*/E at 125 ns.
-# (During reset/disable flush `(~rst_n) | (ena_q & ~ena)` both ICGs pulse together while `rst == 1`,
+# unbalanced ICG clock trees while keeping u_clk_div, rst_n_s0/s1, ena_s0/s1, ena_q, and u_icg*/E at 125 ns.
+# (During reset/disable flush `(~rst_n_s1) | (ena_q & ~ena_s1)` both ICGs pulse together while `rst == 1`,
 # which overrides all data paths synchronously.)
 create_generated_clock -name gclk \
     -source [get_ports clk] \

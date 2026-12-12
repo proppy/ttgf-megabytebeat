@@ -19,8 +19,12 @@
 //     and `u_icg` gates `gclk` to 1 pulse per 250 `clk` cycles (32.000 kHz) so zero 8 MHz clock
 //     edges reach `u_adc_ramp_8b`, `u_megabytebeat`, or the East R-2R DAC drivers.
 //   * While `adc_mode[0] == 1'b0` (`00` or `10`), `adc8_en == 0` clamps all 4x 8-bit ADC ladders to 0 V (< 2 nA/ch).
-//   * On a 1 -> 0 transition of `ena`, `ena_q` keeps `gclk` and `gclk_adc` alive for 1 cycle so the
-//     synchronous reset inside XLS `megabytebeat` and `adc_ramp_8b` clears all FFs cleanly.
+//   * External `rst_n` and `ena` pass through dedicated 2-FF `clk`-domain synchronizers
+//     (`rst_n_s0/s1` async-assert / sync-deassert reset bridge; `ena_s0/s1` + `ena_q`
+//     synchronously reset on `!rst_n_s1`) so zero unsynchronized control edges reach `u_icg*/E`
+//     or the 400+ downstream sync-reset FFs across `gclk`/`gclk_adc`.
+//   * On a 1 -> 0 transition of synchronized `ena_s1`, `ena_q` keeps `gclk` and `gclk_adc` alive
+//     for 1 full `clk` cycle while `rst == 1` so all sync-reset FFs clear cleanly.
 //   * Dedicated VDD_BB-domain constant outputs (vdd_bb_hi_s, vss_lo_s) drive all
 //     static control pins (PD, PU) of the megabytebeat digital I/O pads, guaranteeing
 //     ZERO GNSS-VDD cells on any megabytebeat net.
@@ -49,13 +53,37 @@ module megabytebeat_macro (
     output wire        vss_lo_s
 );
 
-    // 1-cycle flush register so `ena 1 -> 0` delivers 1 final `gclk`/`gclk_adc` pulse for sync reset
-    reg ena_q;
+    // 2-FF async-assert / sync-deassert reset bridge on 8.000 MHz `clk`.
+    // Eliminates async `rst_n` deassertion races across `u_clk_div`, `u_icg*/E`, and downstream
+    // sync-reset domains, and prevents short `rst_n` low glitches from splitting async/sync state.
+    (* keep *) reg rst_n_s0;
+    (* keep *) reg rst_n_s1;
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            ena_q <= 1'b0;
-        else
-            ena_q <= ena;
+        if (!rst_n) begin
+            rst_n_s0 <= 1'b0;
+            rst_n_s1 <= 1'b0;
+        end else begin
+            rst_n_s0 <= 1'b1;
+            rst_n_s1 <= rst_n_s0;
+        end
+    end
+
+    // 2-FF `clk`-domain synchronizer for external `ena` plus 1-cycle flush register `ena_q`
+    // (all synchronously reset on `!rst_n_s1`) so `ena_s1 1 -> 0` delivers 1 synchronous
+    // `gclk`/`gclk_adc` pulse while `rst == 1` with full 125 ns setup margin.
+    (* keep *) reg ena_s0;
+    (* keep *) reg ena_s1;
+    reg ena_q;
+    always @(posedge clk) begin
+        if (!rst_n_s1) begin
+            ena_s0 <= 1'b0;
+            ena_s1 <= 1'b0;
+            ena_q  <= 1'b0;
+        end else begin
+            ena_s0 <= ena;
+            ena_s1 <= ena_s0;
+            ena_q  <= ena_s1;
+        end
     end
 
     // Cascaded /25 + /10 clock divider (XLS ClkDiv250):
@@ -68,8 +96,8 @@ module megabytebeat_macro (
     wire div_tick_adc_vld;
     clk_div u_clk_div (
         .clk            (clk),
-        .reset          (!rst_n),
-        ._en_r          (ena),
+        .reset          (!rst_n_s1),
+        ._en_r          (ena_s1),
         ._en_r_vld      (1'b1),
         ._en_r_rdy      (div_en_rdy),
         ._tick_en_s     (tick_en),
@@ -80,8 +108,8 @@ module megabytebeat_macro (
         ._tick_adc_s_rdy(1'b1)
     );
 
-    wire clk_en     = tick_en  | (~rst_n) | (ena_q & ~ena);
-    wire clk_adc_en = tick_adc | (~rst_n) | (ena_q & ~ena);
+    wire clk_en     = tick_en  | (~rst_n_s1) | (ena_q & ~ena_s1);
+    wire clk_adc_en = tick_adc | (~rst_n_s1) | (ena_q & ~ena_s1);
     wire gclk;
     wire gclk_adc;
 
@@ -129,7 +157,7 @@ module megabytebeat_macro (
     assign vss_lo_s    = 1'b0;
 `endif
 
-    wire eff_rst_n = rst_n & ena;
+    wire eff_rst_n = rst_n_s1 & ena_s1;
     wire rst       = !eff_rst_n;
     wire analog_en = eff_rst_n;
 

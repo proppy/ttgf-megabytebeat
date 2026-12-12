@@ -41,17 +41,17 @@ XPAD_MODE0 vdd_io vss_io pad_mode0 vdd_core vss_io vdd_core vss_core adc_mode_0_
 XPAD_MODE1 vdd_io vss_io pad_mode1 vdd_core vss_io vdd_core vss_core adc_mode_1_core gf180mcu_fd_io__in_s
 
 * 4) Eurorack Bipolar LFO/Clock (-5.0V to +8.0V slow triangle) -> 10k PCB protection -> Schmitt pad
-V_BPM_JACK jack_bpm 0 PWL(0 -5.0  350u 8.0  700u -5.0  1150u 8.0  1600u -5.0  2120u -5.0)
+V_BPM_JACK jack_bpm 0 PWL(0 -5.0  350u 8.0  700u -5.0  1150u 8.0  1600u -5.0  2245u -5.0)
 R_BPM_PROT jack_bpm pad_bpm 10k
 XPAD_BPM vdd_io vss_io pad_bpm vss_io vss_io vdd_core vss_core bpm_core gf180mcu_fd_io__in_s
 
 * 5) Four Eurorack 0..5V 4-bit CV Inputs (`ua[3:0]`):
-*    - Sweep 1 & Sweep 2 (0..1080us):  CV = [1.60V (5), 0.35V (1), 0.65V (2), 0.05V (0)]
-*    - Mid-run step at t=1080us:       CV0 stays FIXED at 1.60V (5) while CV1..3 slam to [3.00V (10), 1.30V (4), 4.80V (15)]
+*    - Sweep 1 & Sweep 2 (0..1205us):  CV = [1.60V (5), 0.35V (1), 0.65V (2), 0.05V (0)]
+*    - Mid-run step at t=1205us:       CV0 stays FIXED at 1.60V (5) while CV1..3 slam to [3.00V (10), 1.30V (4), 4.80V (15)]
 V_CV0 cv_0 0 1.60
-V_CV1 cv_1 0 PWL(0 0.35  1080u 0.35  1080.2u 3.00)
-V_CV2 cv_2 0 PWL(0 0.65  1080u 0.65  1080.2u 1.30)
-V_CV3 cv_3 0 PWL(0 0.05  1080u 0.05  1080.2u 4.80)
+V_CV1 cv_1 0 PWL(0 0.35  1205u 0.35  1205.2u 3.00)
+V_CV2 cv_2 0 PWL(0 0.65  1205u 0.65  1205.2u 1.30)
+V_CV3 cv_3 0 PWL(0 0.05  1205u 0.05  1205.2u 4.80)
 R_CV0 cv_0 pad_adc_0 {cv_r_src}
 R_CV1 cv_1 pad_adc_1 {cv_r_src}
 R_CV2 cv_2 pad_adc_2 {cv_r_src}
@@ -143,7 +143,7 @@ R_EURO_LOAD7 euro_out_7 0 100k
 .save v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(vdd_core) v(vss_core) v(a_dbg_sample_tick) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(euro_out_0) v(euro_out_1) v(euro_out_2) v(euro_out_3) v(euro_out_4) v(euro_out_5) v(euro_out_6) v(euro_out_7) i(VSUP)
 
 .control
-tran 1u 2120u
+tran 1u 2245u
 wrdata test_cosim.dat v(pad_bpm) v(bpm_core) i(V_BPM_JACK) v(vdd_core) v(vss_core) v(a_dbg_sample_tick) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(euro_out_0) v(euro_out_1) v(euro_out_2) v(euro_out_3) v(euro_out_4) v(euro_out_5) v(euro_out_6) v(euro_out_7) i(VSUP)
 quit
 .endc

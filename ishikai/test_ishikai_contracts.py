@@ -164,14 +164,24 @@ def test_sdc_dual_generated_clocks_stagger_parity() -> None:
     assert core_e3 - core_e1 == 2 * sub_div * main_div
     assert ((core_e1 - adc_e1) // 2) % sub_div == (sub_div // 2) + 1
 
-    # Reset/disable flush coincidence safety: coincident ICG pulses only occur while `rst` is HIGH.
-    assert re.search(r"wire\s+eff_rst_n\s*=\s*rst_n\s*&\s*ena\s*;", sv)
+    # 2-FF `clk`-domain CDC synchronizers for `rst_n` & `ena` + reset/disable flush coincidence safety:
+    # coincident ICG pulses only occur while `rst` is HIGH, and raw `rst_n`/`ena` never drive ICGs or core directly.
+    assert re.search(r"always\s*@\s*\(\s*posedge\s+clk\s+or\s+negedge\s+rst_n\s*\)", sv)
+    assert re.search(r"rst_n_s1\s*<=\s*rst_n_s0\s*;", sv)
+    assert re.search(r"ena_s0\s*<=\s*ena\s*;", sv)
+    assert re.search(r"ena_s1\s*<=\s*ena_s0\s*;", sv)
+    assert re.search(r"ena_q\s*<=\s*ena_s1\s*;", sv)
+    assert re.search(r"\.reset\s*\(\s*!rst_n_s1\s*\)", sv)
+    assert re.search(r"\._en_r\s*\(\s*ena_s1\s*\)", sv)
+    assert re.search(r"wire\s+eff_rst_n\s*=\s*rst_n_s1\s*&\s*ena_s1\s*;", sv)
     assert re.search(r"wire\s+rst\s*=\s*!eff_rst_n\s*;", sv)
     assert re.search(
-        r"wire\s+clk_en\s*=\s*tick_en\s*\|\s*\(~rst_n\)\s*\|\s*\(ena_q\s*&\s*~ena\)\s*;", sv
+        r"wire\s+clk_en\s*=\s*tick_en\s*\|\s*\(~rst_n_s1\)\s*\|\s*\(ena_q\s*&\s*~ena_s1\)\s*;",
+        sv,
     )
     assert re.search(
-        r"wire\s+clk_adc_en\s*=\s*tick_adc\s*\|\s*\(~rst_n\)\s*\|\s*\(ena_q\s*&\s*~ena\)\s*;", sv
+        r"wire\s+clk_adc_en\s*=\s*tick_adc\s*\|\s*\(~rst_n_s1\)\s*\|\s*\(ena_q\s*&\s*~ena_s1\)\s*;",
+        sv,
     )
 
 
