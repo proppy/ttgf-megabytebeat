@@ -40,6 +40,35 @@ impl Params {
     }
 }
 
+// Four 4-bit shift parameters (0..15 in both 4-bit and 8-bit ADC modes via top nibble) used on the
+// 13 tracks whose right-shifts would otherwise overflow >= 32 or silence the upper 50% CV travel.
+pub struct Params4b {
+    a: u4,
+    b: u4,
+    c: u4,
+    d: u4,
+}
+
+impl Params4b {
+    pub fn unpack(packed: u16) -> Params4b {
+        Params4b {
+            a: packed[0+:u4],
+            b: packed[4+:u4],
+            c: packed[8+:u4],
+            d: packed[12+:u4],
+        }
+    }
+
+    pub fn unpack_8b_hi(params_8b: u32) -> Params4b {
+        Params4b {
+            a: params_8b[4+:u4],
+            b: params_8b[12+:u4],
+            c: params_8b[20+:u4],
+            d: params_8b[28+:u4],
+        }
+    }
+}
+
 // Zero-divider exact `x % 255` for `u32` via base-256 byte-sum folding (2^8 == 1 mod 255).
 pub fn mod255_u32(x: u32) -> u32 {
     let sum0 = (x[0+:u8] as u10) + (x[8+:u8] as u10) + (x[16+:u8] as u10) + (x[24+:u8] as u10);
@@ -65,13 +94,13 @@ impl The42Melody {
         14, 18, 21, 23, 26, 29, 30, 35, 37, 39, 42, 46, 54, 63, 123, 255,
     ];
 
-    pub fn eval(t: u32, mask: u8, shift: u5) -> u8 {
+    pub fn eval(t: u32, mask: u8, shift: u4) -> u8 {
         let s = t * ((mask as u32) & (t >> (shift as u32)));
         s as u8
     }
 
     pub fn sample(t: u32, p: Params) -> u8 {
-        The42Melody::eval(t, The42Melody::MASK_LUT[p.a as u4], p.c)
+        The42Melody::eval(t, The42Melody::MASK_LUT[p.a as u4], p.c as u4)
     }
 }
 
@@ -129,13 +158,13 @@ impl ATuneToShare {
         16, 24, 32, 46, 55, 63, 64, 85, 96, 111, 123, 127, 160, 192, 219, 255,
     ];
 
-    pub fn eval(t: u32, a: u5, b: u5, mask: u8) -> u8 {
+    pub fn eval(t: u32, a: u4, b: u4, mask: u8) -> u8 {
         let s = (t * ((t >> (a as u32)) | (t >> (b as u32)))) & (mask as u32);
         s as u8
     }
 
     pub fn sample(t: u32, p: Params) -> u8 {
-        ATuneToShare::eval(t, p.a, p.b, ATuneToShare::MASK_LUT[p.c as u4])
+        ATuneToShare::eval(t, p.a as u4, p.b as u4, ATuneToShare::MASK_LUT[p.c as u4])
     }
 }
 
@@ -145,10 +174,14 @@ pub struct SierpinskiHarmony {}
 impl SierpinskiHarmony {
     pub const DEFAULT_PARAMS: u16 = u16:0xa375;  // a=5, b=7, c=3, d=10
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let s = ((t * (p.a as u32)) & (t >> (p.b as u32))) |
-                ((t * (p.c as u32)) & (t >> (p.d as u32)));
+    pub fn eval(t: u32, a: u5, b: u4, c: u5, d: u4) -> u8 {
+        let s = ((t * (a as u32)) & (t >> (b as u32))) |
+                ((t * (c as u32)) & (t >> (d as u32)));
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        SierpinskiHarmony::eval(t, p.a, p.b as u4, p.c, p.d as u4)
     }
 }
 
@@ -158,7 +191,7 @@ pub struct ViznutOrig {}
 impl ViznutOrig {
     pub const DEFAULT_PARAMS: u16 = u16:0xf48c;  // a=12, b=8, c=4, d=15
 
-    pub fn eval(t: u32, a: u5, b: u5, c: u5, mask: u8) -> u8 {
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
         let ta = (t >> (a as u32)) as u8;
         let tb = (t >> (b as u32)) as u8;
         let tc = (t >> (c as u32)) as u8;
@@ -167,7 +200,7 @@ impl ViznutOrig {
     }
 
     pub fn sample(t: u32, p: Params) -> u8 {
-        ViznutOrig::eval(t, p.a, p.b, p.c, (((p.d as u4) as u8) << u8:2) | u8:3)
+        ViznutOrig::eval(t, p.a as u4, p.b as u4, p.c as u4, (((p.d as u4) as u8) << u8:2) | u8:3)
     }
 }
 
@@ -238,16 +271,20 @@ pub struct StreetSurfer {}
 impl StreetSurfer {
     pub const DEFAULT_PARAMS: u16 = u16:0x2384;  // a=4, b=8, c=3, d=2
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let gate0 = ((t >> ((p.b as u32) + u32:4)) & u32:1) != u32:0;
-        let gate1 = ((t >> ((p.b as u32) + u32:5)) & u32:1) != u32:0;
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, d: u5) -> u8 {
+        let gate0 = ((t >> ((b as u32) + u32:4)) & u32:1) != u32:0;
+        let gate1 = ((t >> ((b as u32) + u32:5)) & u32:1) != u32:0;
         let t9 = t[0+:u9];
         let m9 = mod255_u32(t)[0+:u9];
-        let hi_branch = (((t9 * (t9 ^ m9)) | (t >> (p.a as u32))[0+:u9]) >> u9:1) as u8;
-        let lo_shift = (t as u8) << ((p.d & u5:3) as u8);
-        let lo_branch = ((t >> (p.c as u32)) as u8) | (if gate1 { lo_shift } else { t as u8 });
+        let hi_branch = (((t9 * (t9 ^ m9)) | (t >> (a as u32))[0+:u9]) >> u9:1) as u8;
+        let lo_shift = (t as u8) << ((d & u5:3) as u8);
+        let lo_branch = ((t >> (c as u32)) as u8) | (if gate1 { lo_shift } else { t as u8 });
         let s = if gate0 { hi_branch } else { lo_branch };
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        StreetSurfer::eval(t, p.a as u4, p.b as u4, p.c as u4, p.d)
     }
 }
 
@@ -294,16 +331,20 @@ pub struct Crowd {}
 impl Crowd {
     pub const DEFAULT_PARAMS: u16 = u16:0xb4c7;  // a=7, b=12, c=4, d=11
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let ta = (t >> (p.a as u32)) as u8;
-        let tb = (t >> (p.b as u32)) as u8;
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, d: u4) -> u8 {
+        let ta = (t >> (a as u32)) as u8;
+        let tb = (t >> (b as u32)) as u8;
         let t_sh1 = (t as u8) << u8:1;
-        let td = ((t >> ((p.d as u32) + u32:8)) & u32:7) as u5;
+        let td = ((t >> ((d as u32) + u32:8)) & u32:7) as u5;
         // Wrapping u5 subtraction matches `(... & u32:31)` shift-amount masking in JS/x86.
-        let sh = p.c - (u5:1 ^ td);
+        let sh = (c as u5) - (u5:1 ^ td);
         let ts = (t >> (sh as u32)) as u8;
         let s = (t_sh1 ^ ((t_sh1 + ta) & tb)) | ts | ta;
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        Crowd::eval(t, p.a as u4, p.b as u4, p.c as u4, p.d as u4)
     }
 }
 
@@ -365,12 +406,16 @@ pub struct ChildSwings {}
 impl ChildSwings {
     pub const DEFAULT_PARAMS: u16 = u16:0x5599;  // a=9, b=9, c=5, d=5
 
-    pub fn sample(t: u32, p: Params) -> u8 {
+    pub fn eval(t: u32, a: u4, b: u5, c: u4, d: u5) -> u8 {
         let t0 = t as u8;
-        let v0 = ((t >> (p.a as u32)) as u8) & (t0 << u8:1) & (t0 * ((p.b as u8) + u8:1));
-        let v1 = ((t >> (p.c as u32)) as u8) & (t0 * ((p.d as u8) + u8:1));
+        let v0 = ((t >> (a as u32)) as u8) & (t0 << u8:1) & (t0 * ((b as u8) + u8:1));
+        let v1 = ((t >> (c as u32)) as u8) & (t0 * ((d as u8) + u8:1));
         let s = v0 | v1;
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        ChildSwings::eval(t, p.a as u4, p.b, p.c as u4, p.d)
     }
 }
 
@@ -400,7 +445,7 @@ pub struct Tejeez123 {}
 impl Tejeez123 {
     pub const DEFAULT_PARAMS: u16 = u16:0xf38b;  // a=11, b=8, c=3, d=15
 
-    pub fn eval(t: u32, a: u5, b: u5, c: u5, mask: u8) -> u8 {
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
         let ta = (t >> (a as u32)) as u8;
         let tb = (t >> (b as u32)) as u8;
         let tc = (t >> (c as u32)) as u8;
@@ -409,7 +454,7 @@ impl Tejeez123 {
     }
 
     pub fn sample(t: u32, p: Params) -> u8 {
-        Tejeez123::eval(t, p.a, p.b, p.c, (((p.d as u4) as u8) << u8:3) | u8:3)
+        Tejeez123::eval(t, p.a as u4, p.b as u4, p.c as u4, (((p.d as u4) as u8) << u8:3) | u8:3)
     }
 }
 
@@ -419,12 +464,16 @@ pub struct EightBitEcho {}
 impl EightBitEcho {
     pub const DEFAULT_PARAMS: u16 = u16:0x0c84;  // a=4, b=8, c=12, d=0
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let ta = (t >> (p.a as u32)) as u8;
-        let tb = (t >> (p.b as u32)) as u8;
-        let tc = (t >> (p.c as u32)) as u8;
-        let s = (((t as u8) - (ta & tb)) & tc) - ((p.d as u8) + u8:1);
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, d: u5) -> u8 {
+        let ta = (t >> (a as u32)) as u8;
+        let tb = (t >> (b as u32)) as u8;
+        let tc = (t >> (c as u32)) as u8;
+        let s = (((t as u8) - (ta & tb)) & tc) - ((d as u8) + u8:1);
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        EightBitEcho::eval(t, p.a as u4, p.b as u4, p.c as u4, p.d)
     }
 }
 
@@ -434,17 +483,21 @@ pub struct HardLevel {}
 impl HardLevel {
     pub const DEFAULT_PARAMS: u16 = u16:0x8846;  // a=6, b=4, c=8, d=8
 
-    pub fn sample(t: u32, p: Params) -> u8 {
+    pub fn eval(t: u32, a: u5, b: u5, c: u4, d: u4) -> u8 {
         // pitch in [1..32], e in [2..5] -> pe <= 160 (u8). Shift in [0..3] -> exact u11 narrow multiply.
         let neg_t = (!t) + u32:1;
-        let pitch = if t[14+:u1] != u1:0 { (p.a as u6) + u6:1 } else { (p.b as u6) + u6:1 };
-        let e = u5:5 - (((t >> (p.c as u32)) as u5) & u5:3);
+        let pitch = if t[14+:u1] != u1:0 { (a as u6) + u6:1 } else { (b as u6) + u6:1 };
+        let e = u5:5 - (((t >> (c as u32)) as u5) & u5:3);
         let pe = (pitch as u8) * (e as u8);
-        let sh_src = if t[12+:u1] != u1:0 { u32:2 } else { (p.d as u32) + u32:8 };
+        let sh_src = if t[12+:u1] != u1:0 { u32:2 } else { (d as u32) + u32:8 };
         let sh = ((neg_t >> sh_src) & u32:3) as u11;
         let dr = if t[14+:u1] != u1:0 && t[12+:u1] == u1:0 { t[4+:u8] } else { t[3+:u8] };
         let s = (((t[0+:u11] * (pe as u11)) >> sh) as u8) | dr;
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        HardLevel::eval(t, p.a, p.b, p.c as u4, p.d as u4)
     }
 }
 
@@ -454,14 +507,18 @@ pub struct Tejeez1st {}
 impl Tejeez1st {
     pub const DEFAULT_PARAMS: u16 = u16:0x4785;  // a=5, b=8, c=7, d=4
 
-    pub fn sample(t: u32, p: Params) -> u8 {
+    pub fn eval(t: u32, a: u4, b: u4, c: u5, d: u4) -> u8 {
         // Shift in [0..7] observes bits [14:0] of `t * (ta | tb)` -> exact u15 narrow multiply.
-        let ta = (t >> (p.a as u32))[0+:u15];
-        let tb = (t >> (p.b as u32))[0+:u15];
-        let sh_mask = (p.c & u5:7) as u32;
-        let sh = ((t >> ((p.d as u32) + u32:12)) & sh_mask) as u15;
+        let ta = (t >> (a as u32))[0+:u15];
+        let tb = (t >> (b as u32))[0+:u15];
+        let sh_mask = (c & u5:7) as u32;
+        let sh = ((t >> ((d as u32) + u32:12)) & sh_mask) as u15;
         let s = (t[0+:u15] * (ta | tb)) >> sh;
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        Tejeez1st::eval(t, p.a as u4, p.b as u4, p.c, p.d as u4)
     }
 }
 
@@ -471,7 +528,7 @@ pub struct Visy1st {}
 impl Visy1st {
     pub const DEFAULT_PARAMS: u16 = u16:0x66d9;  // a=9, b=13, c=6, d=6
 
-    pub fn eval(t: u32, a: u5, b: u5, c: u5, mask: u8) -> u8 {
+    pub fn eval(t: u32, a: u4, b: u4, c: u4, mask: u8) -> u8 {
         let ta = (t >> (a as u32)) as u8;
         let tb = (t >> (b as u32)) as u8;
         let tc = (t >> (c as u32)) as u8;
@@ -480,7 +537,7 @@ impl Visy1st {
     }
 
     pub fn sample(t: u32, p: Params) -> u8 {
-        Visy1st::eval(t, p.a, p.b, p.c, (((p.d as u4) as u8) << u8:2) | u8:1)
+        Visy1st::eval(t, p.a as u4, p.b as u4, p.c as u4, (((p.d as u4) as u8) << u8:2) | u8:1)
     }
 }
 
@@ -490,9 +547,13 @@ pub struct DmmRamp {}
 impl DmmRamp {
     pub const DEFAULT_PARAMS: u16 = u16:0x0000;  // a=0 -> t as u8; a=1..15 -> t >> a
 
-    pub fn sample(t: u32, p: Params) -> u8 {
-        let s = t >> (p.a as u32);
+    pub fn eval(t: u32, a: u4) -> u8 {
+        let s = t >> (a as u32);
         s as u8
+    }
+
+    pub fn sample(t: u32, p: Params) -> u8 {
+        DmmRamp::eval(t, p.a as u4)
     }
 }
 
@@ -574,10 +635,14 @@ pub fn samples<N_TRACKS: u32>(t: u32, packed_params: u16) -> u8[N_TRACKS] {
 }
 
 // Target-agnostic resolved bytebeat parameter bundle for all 24 tracks:
-//   - `base`: 4x 5-bit parameters for shift/multiplier formulas (0..15 from 4-bit, 0..31 from 8-bit)
+//   - `base`: 4x 5-bit parameters for unaffected tracks & non-shift multipliers (0..15 in 4b, 0..31 in 8b)
+//   - `sh`: 4x 4-bit shift parameters (0..15 in both 4b and 8b) for the 13 tracks whose shifts would
+//     otherwise overflow >= 32 (T9, T12, T19, T20) or silence the upper 50% CV travel (T0, T3, T4,
+//     T5, T15, T17, T18, T20, T21, T22)
 //   - Per-formula wide parameters (mask/modulus/pattern) for T0, T1, T3, T5, T6, T8, T17, T21.
 pub struct SynthParams {
     base: Params,
+    sh: Params4b,
     t0_mask: u8,
     t1_m0: u8,
     t1_m1: u9,
@@ -592,20 +657,19 @@ pub struct SynthParams {
 impl SynthParams {
     pub fn from_4b(packed: u16) -> SynthParams {
         let base = Params::unpack(packed);
-        let a = packed[0+:u4];
-        let c = packed[8+:u4];
-        let d = packed[12+:u4];
+        let sh = Params4b::unpack(packed);
         SynthParams {
             base,
-            t0_mask: The42Melody::MASK_LUT[a],
-            t1_m0: FractalTrees::M0_LUT[a],
-            t1_m1: FractalTrees::M1_LUT[c],
-            t3_mask: ATuneToShare::MASK_LUT[c],
-            t5_d8: ((d as u8) << u8:2) | u8:3,
-            t6_d8: ((d as u8) << u8:2) | u8:2,
+            sh,
+            t0_mask: The42Melody::MASK_LUT[sh.a],
+            t1_m0: FractalTrees::M0_LUT[sh.a],
+            t1_m1: FractalTrees::M1_LUT[sh.c],
+            t3_mask: ATuneToShare::MASK_LUT[sh.c],
+            t5_d8: ((sh.d as u8) << u8:2) | u8:3,
+            t6_d8: ((sh.d as u8) << u8:2) | u8:2,
             t8_pat32: packed ++ packed,
-            t17_d8: ((d as u8) << u8:3) | u8:3,
-            t21_d8: ((d as u8) << u8:2) | u8:1,
+            t17_d8: ((sh.d as u8) << u8:3) | u8:3,
+            t21_d8: ((sh.d as u8) << u8:2) | u8:1,
         }
     }
 
@@ -615,6 +679,7 @@ impl SynthParams {
         let p3 = params_8b[24+:u8];
         SynthParams {
             base: Params::unpack_8b_hi(params_8b),
+            sh: Params4b::unpack_8b_hi(params_8b),
             t0_mask: p0,
             t1_m0: p0,
             t1_m1: (p2 as u9) + u9:2,
@@ -632,29 +697,29 @@ impl SynthParams {
 // `opt_main` dead-code-eliminates tracks >= `N_TRACKS` after slicing).
 pub fn all_samples_with(t: u32, sp: SynthParams) -> u8[N_TRACKS_24] {
     [
-        The42Melody::eval(t, sp.t0_mask, sp.base.c),
+        The42Melody::eval(t, sp.t0_mask, sp.sh.c),
         FractalTrees::eval(t, sp.t1_m0, sp.t1_m1),
         UntitledDroid::sample(t, sp.base),
-        ATuneToShare::eval(t, sp.base.a, sp.base.b, sp.t3_mask),
-        SierpinskiHarmony::sample(t, sp.base),
-        ViznutOrig::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t5_d8),
+        ATuneToShare::eval(t, sp.sh.a, sp.sh.b, sp.t3_mask),
+        SierpinskiHarmony::eval(t, sp.base.a, sp.sh.b, sp.base.c, sp.sh.d),
+        ViznutOrig::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t5_d8),
         LostInSpace::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t6_d8),
         ViznutMelody::sample(t, sp.base),
         RrrolaCa98::eval(t, sp.t8_pat32),
-        StreetSurfer::sample(t, sp.base),
+        StreetSurfer::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.base.d),
         ViznutXpansiveVarjo::sample(t, sp.base),
         StimmerMelody::sample(t, sp.base),
-        Crowd::sample(t, sp.base),
+        Crowd::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.sh.d),
         Neurofunk::sample(t, sp.base),
         AliensEncounterDrums::sample(t, sp.base),
-        ChildSwings::sample(t, sp.base),
+        ChildSwings::eval(t, sp.sh.a, sp.base.b, sp.sh.c, sp.base.d),
         StephthDrums::sample(t, sp.base),
-        Tejeez123::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t17_d8),
-        EightBitEcho::sample(t, sp.base),
-        HardLevel::sample(t, sp.base),
-        Tejeez1st::sample(t, sp.base),
-        Visy1st::eval(t, sp.base.a, sp.base.b, sp.base.c, sp.t21_d8),
-        DmmRamp::sample(t, sp.base),
+        Tejeez123::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t17_d8),
+        EightBitEcho::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.base.d),
+        HardLevel::eval(t, sp.base.a, sp.base.b, sp.sh.c, sp.sh.d),
+        Tejeez1st::eval(t, sp.sh.a, sp.sh.b, sp.base.c, sp.sh.d),
+        Visy1st::eval(t, sp.sh.a, sp.sh.b, sp.sh.c, sp.t21_d8),
+        DmmRamp::eval(t, sp.sh.a),
         DmmStaircase::sample(t, sp.base),
     ]
 }
@@ -729,13 +794,13 @@ fn canonical_lut_parity_test() {
     for (k, _): (u32, ()) in u32:0..u32:128 {
         let t = k * u32:37;
         let exp_42 = (t * (u32:42 & (t >> u32:10))) as u8;
-        assert_eq(The42Melody::eval(t, The42Melody::MASK_LUT[10], u5:10), exp_42);
+        assert_eq(The42Melody::eval(t, The42Melody::MASK_LUT[10], u4:10), exp_42);
         let exp_ft = (t | (t % u32:255) | (t % u32:257)) as u8;
         assert_eq(FractalTrees::eval(t, FractalTrees::M0_LUT[15], FractalTrees::M1_LUT[10]), exp_ft);
         let exp_at16 = ((t * ((t >> u32:9) | (t >> u32:13))) & u32:16) as u8;
         let exp_at123 = ((t * ((t >> u32:9) | (t >> u32:13))) & u32:123) as u8;
-        assert_eq(ATuneToShare::eval(t, u5:9, u5:13, ATuneToShare::MASK_LUT[0]), exp_at16);
-        assert_eq(ATuneToShare::eval(t, u5:9, u5:13, ATuneToShare::MASK_LUT[10]), exp_at123);
+        assert_eq(ATuneToShare::eval(t, u4:9, u4:13, ATuneToShare::MASK_LUT[0]), exp_at16);
+        assert_eq(ATuneToShare::eval(t, u4:9, u4:13, ATuneToShare::MASK_LUT[10]), exp_at123);
     }(());
 }
 
@@ -744,9 +809,9 @@ fn lut_zero_dead_zones_test() {
     // All 16 LUT indices on all 3 LUT-backed formulas are live (non-silent / non-trivial).
     for (idx, _): (u32, ()) in u32:0..u32:16 {
         let t42_mask = (u32:0x3f << u32:10) | u32:1;
-        assert_eq(The42Melody::eval(t42_mask, The42Melody::MASK_LUT[idx], u5:10) != u8:0, true);
+        assert_eq(The42Melody::eval(t42_mask, The42Melody::MASK_LUT[idx], u4:10) != u8:0, true);
         let t42_shift = (u32:0x3f << idx) | u32:1;
-        assert_eq(The42Melody::eval(t42_shift, The42Melody::MASK_LUT[10], idx as u5) != u8:0, true);
+        assert_eq(The42Melody::eval(t42_shift, The42Melody::MASK_LUT[10], idx as u4) != u8:0, true);
 
         // fractaltrees: t=0 -> 0; t=256 has low byte 0 so non-zero output proves r0 != 0;
         // t=512 proves (t % m1) as u8 != 0 for every m1 entry (since m1 is odd <= 511).
@@ -758,7 +823,7 @@ fn lut_zero_dead_zones_test() {
         // atunetoshare: for every LUT mask, mask >= 16 produces non-zero output.
         let mask_at = ATuneToShare::MASK_LUT[idx];
         let tat = (u32:1 << u32:9) | (mask_at as u32);
-        assert_eq(ATuneToShare::eval(tat, u5:9, u5:13, mask_at), mask_at);
+        assert_eq(ATuneToShare::eval(tat, u4:9, u4:13, mask_at), mask_at);
     }(());
 }
 
@@ -955,7 +1020,8 @@ fn narrowed_24_tracks_boundary_params_test() {
 
 #[test]
 fn narrowed_24_tracks_u5_params_test() {
-    // Verify all narrowed tracks match 32-bit references across full u5 (0..31) range (including 16..31).
+    // Verify narrowed tracks match 32-bit references across full u5 (0..31) range (including 16..31)
+    // on unaffected tracks and non-shift multipliers, and u4 (0..15) on M-13 clamped shift inputs.
     let ts = u32[6]:[u32:0, u32:1024, u32:65535, u32:0x12345678, u32:0xdeadbeef, u32:0xffffffff];
     let ps = Params[4]:[
         Params { a: u5:16, b: u5:20, c: u5:25, d: u5:31 },
@@ -973,18 +1039,22 @@ fn narrowed_24_tracks_u5_params_test() {
             let b = p.b as u32;
             let c = p.c as u32;
             let d = p.d as u32;
+            let a4 = (p.a as u4) as u32;
+            let b4 = (p.b as u4) as u32;
+            let c4 = (p.c as u4) as u32;
+            let d4 = (p.d as u4) as u32;
             let got = all_samples(t, p);
 
             let m7_0 = (a + u32:1) + (u32:1 ^ ((t >> b) & u32:5));
             let m7_1 = (c + u32:1) + (u32:3 & (t >> d));
             assert_eq(got[7], ((t * (m7_0 * m7_1)) >> ((t >> u32:8) & u32:3)) as u8);
 
-            let g0 = ((t >> (b + u32:4)) & u32:1) != u32:0;
-            let g1 = ((t >> (b + u32:5)) & u32:1) != u32:0;
+            let g0 = ((t >> (b4 + u32:4)) & u32:1) != u32:0;
+            let g1 = ((t >> (b4 + u32:5)) & u32:1) != u32:0;
             let ref9 = if g0 {
-                ((t * (t ^ (t % u32:255))) | (t >> a)) >> u32:1
+                ((t * (t ^ (t % u32:255))) | (t >> a4)) >> u32:1
             } else {
-                (t >> c) | (if g1 { t << (d & u32:3) } else { t })
+                (t >> c4) | (if g1 { t << (d & u32:3) } else { t })
             };
             assert_eq(got[9], ref9 as u8);
 
@@ -995,8 +1065,10 @@ fn narrowed_24_tracks_u5_params_test() {
                         ((t * (tb & ta) * ((nt >> c) & dm)) & u32:127);
             assert_eq(got[11], ref11 as u8);
 
-            let sh12 = (c - (u32:1 ^ (u32:7 & (t >> (d + u32:8))))) & u32:31;
-            let ref12 = ((t << u32:1) ^ (((t << u32:1) + ta) & tb)) | (t >> sh12) | ta;
+            let ta4 = t >> a4;
+            let tb4 = t >> b4;
+            let sh12 = (c4 - (u32:1 ^ (u32:7 & (t >> (d4 + u32:8))))) & u32:31;
+            let ref12 = ((t << u32:1) ^ (((t << u32:1) + ta4) & tb4)) | (t >> sh12) | ta4;
             assert_eq(got[12], ref12 as u8);
 
             let m13 = (if (t & u32:4096) != u32:0 {
@@ -1015,14 +1087,14 @@ fn narrowed_24_tracks_u5_params_test() {
             assert_eq(got[14], (((t * p14 * e14) >> sh14) | dr14) as u8);
 
             let p19 = if (t & u32:16384) != u32:0 { a + u32:1 } else { b + u32:1 };
-            let e19 = u32:5 - (u32:3 & (t >> c));
-            let sh19 = u32:3 & (neg_t >> (if (t & u32:4096) != u32:0 { u32:2 } else { d + u32:8 }));
+            let e19 = u32:5 - (u32:3 & (t >> c4));
+            let sh19 = u32:3 & (neg_t >> (if (t & u32:4096) != u32:0 { u32:2 } else { d4 + u32:8 }));
             let dr19 = t >> (if (t & u32:16384) != u32:0 && (t & u32:4096) == u32:0 { u32:4 } else { u32:3 });
             assert_eq(got[19], (((t * p19 * e19) >> sh19) | dr19) as u8);
 
-            let ref20 = (t * (ta | tb)) >> ((t >> (d + u32:12)) & (c & u32:7));
+            let ref20 = (t * (ta4 | tb4)) >> ((t >> (d4 + u32:12)) & (c & u32:7));
             assert_eq(got[20], ref20 as u8);
-            assert_eq(got[22], (t >> a) as u8);
+            assert_eq(got[22], (t >> a4) as u8);
             assert_eq(got[23], (t >> u32:8) as u8);
         }(());
     }(());
@@ -1042,25 +1114,78 @@ fn synth_params_parity_test() {
         }(());
     }(());
 
-    // 8-bit SynthParams::from_8b uses full 8-bit fields on all 8 wide-parameter tracks
-    // and top 5 bits on shift/multiplier tracks, with divide-by-zero safety on T1.
+    // 8-bit SynthParams::from_8b uses full 8-bit fields on all 8 wide-parameter tracks,
+    // targeted u4 (top nibble, 0..15) on shifts of the 13 affected tracks, and u5 (0..31)
+    // on unaffected tracks & non-shift multipliers, with divide-by-zero safety on T1.
     let t = u32:0x123456;
-    let p8 = u32:0x81_a0_37_2a;
+    let p8 = u32:0x81_a0_37_2a;  // u5=(5,6,20,16), u4=(2,3,10,8)
     let got8 = all_samples_with(t, SynthParams::from_8b(p8));
-    assert_eq(got8[0], The42Melody::eval(t, u8:0x2a, u5:20));
+    assert_eq(got8[0], The42Melody::eval(t, u8:0x2a, u4:10));
     assert_eq(got8[1], FractalTrees::eval(t, u8:0x2a, u9:162));
-    assert_eq(got8[3], ATuneToShare::eval(t, u5:5, u5:6, u8:0xa0));
-    assert_eq(got8[5], ViznutOrig::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got8[3], ATuneToShare::eval(t, u4:2, u4:3, u8:0xa0));
+    assert_eq(got8[4], SierpinskiHarmony::eval(t, u5:5, u4:3, u5:20, u4:8));
+    assert_eq(got8[5], ViznutOrig::eval(t, u4:2, u4:3, u4:10, u8:0x81));
     assert_eq(got8[6], LostInSpace::eval(t, u5:5, u5:6, u5:20, u8:0x81));
     assert_eq(got8[8], RrrolaCa98::eval(t, p8));
-    assert_eq(got8[17], Tejeez123::eval(t, u5:5, u5:6, u5:20, u8:0x81));
-    assert_eq(got8[21], Visy1st::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got8[9], StreetSurfer::eval(t, u4:2, u4:3, u4:10, u5:16));
+    assert_eq(got8[12], Crowd::eval(t, u4:2, u4:3, u4:10, u4:8));
+    assert_eq(got8[15], ChildSwings::eval(t, u4:2, u5:6, u4:10, u5:16));
+    assert_eq(got8[17], Tejeez123::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got8[18], EightBitEcho::eval(t, u4:2, u4:3, u4:10, u5:16));
+    assert_eq(got8[19], HardLevel::eval(t, u5:5, u5:6, u4:10, u4:8));
+    assert_eq(got8[20], Tejeez1st::eval(t, u4:2, u4:3, u5:20, u4:8));
+    assert_eq(got8[21], Visy1st::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got8[22], DmmRamp::eval(t, u4:2));
     let p8_hi = all_samples(t, Params::unpack_8b_hi(p8));
     assert_eq(got8[2], p8_hi[2]);
-    assert_eq(got8[4], p8_hi[4]);
+    assert_eq(got8[7], p8_hi[7]);
+    assert_eq(got8[10], p8_hi[10]);
+    assert_eq(got8[11], p8_hi[11]);
+    assert_eq(got8[13], p8_hi[13]);
+    assert_eq(got8[14], p8_hi[14]);
+    assert_eq(got8[16], p8_hi[16]);
     assert_eq(got8[23], p8_hi[23]);
 
     let got_zero = all_samples_with(t, SynthParams::from_8b(u32:0));
     assert_eq(got_zero[1], FractalTrees::eval(t, u8:0, u9:2));
 }
+
+#[test]
+fn synth_params_8b_u4_shift_clamp_test() {
+    // M-13: At p0=p1=p2=p3=255, all 13 clamped tracks remain live (max shift = 15, max offset shift = 27 < 32),
+    // and unaffected u5 tracks / multipliers still distinguish u5=20 (0xa0) vs u5=21 (0xa8) at identical u4=10.
+    let sp_max = SynthParams::from_8b(u32:0xffffffff);
+    assert_eq(sp_max.sh, Params4b { a: u4:15, b: u4:15, c: u4:15, d: u4:15 });
+    assert_eq(sp_max.base, Params { a: u5:31, b: u5:31, c: u5:31, d: u5:31 });
+    let s_lo = all_samples_with(u32:0, sp_max);
+    let s_hi = all_samples_with(u32:0x0000_8001, sp_max);
+    assert_eq(s_hi[0] != s_lo[0], true);
+    assert_eq(s_hi[3] != s_lo[3], true);
+    assert_eq(s_hi[4] != s_lo[4], true);
+    assert_eq(s_hi[5] != s_lo[5], true);
+    // T15 at b=d=31 has (b+1)=32 (bits 0..4 == 0, matching 4b b=15 -> 16); live at t=0x100001 (t>>15 = 32),
+    // and live within t<65536 whenever b+1 is odd (e.g. p1=p3=247 -> u4=15, u5=30 -> b+1=31).
+    let s_t15_max = all_samples_with(u32:0x0010_0001, sp_max);
+    assert_eq(s_t15_max[15] != s_lo[15], true);
+    let sp_max_odd = SynthParams::from_8b(u32:0xf7_ff_f7_ff);
+    assert_eq(all_samples_with(u32:0x0000_8001, sp_max_odd)[15] != u8:0, true);
+    assert_eq(s_hi[17] != s_lo[17], true);
+    let s_hi_even = all_samples_with(u32:0x0000_8002, sp_max);
+    assert_eq(s_hi_even[18] != s_lo[18], true);
+    assert_eq(s_hi[20] != s_lo[20], true);
+    assert_eq(s_hi[21] != s_lo[21], true);
+    assert_eq(s_hi[22] != s_lo[22], true);
+
+    // Same u4=10 nibble (0xa0 vs 0xa8), different u5=20 vs u5=21 -> multipliers on T4/T15/T18/T19 respond!
+    let sp_20 = SynthParams::from_8b(u32:0xa0_a0_a0_a0);
+    let sp_21 = SynthParams::from_8b(u32:0xa8_a8_a8_a8);
+    let t_mul = u32:0x0000_fc03;
+    let out20 = all_samples_with(t_mul, sp_20);
+    let out21 = all_samples_with(t_mul, sp_21);
+    assert_eq(out20[4] != out21[4], true);
+    assert_eq(out20[15] != out21[15], true);
+    assert_eq(out20[18] != out21[18], true);
+    assert_eq(out20[19] != out21[19], true);
+}
+
 

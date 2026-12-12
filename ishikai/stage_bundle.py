@@ -63,6 +63,8 @@ FINAL_VIEW_ENTRIES = (
     "nl",
     "pnl",
     "sdc",
+    "sdf",
+    "spef",
     "spice",
     "vh",
     "metrics.csv",
@@ -79,6 +81,17 @@ REQUIRED_LIB_CORNERS = (
     "max_tt_025C_5v00",
     "max_ss_125C_4v50",
     "max_ff_n40C_5v50",
+)
+
+REQUIRED_SPEF_CORNERS = (
+    "nom",
+    "min",
+    "max",
+)
+
+REQUIRED_SDF_CORNERS = (
+    "max_ss_125C_4v50",
+    "min_ff_n40C_5v50",
 )
 
 ZERO_METRIC_GATES = (
@@ -401,6 +414,56 @@ def stage_bundle(
     return validate_bundle(out_dir)
 
 
+def validate_spef_and_sdf_views(bundle_dir: Path) -> list[str]:
+    """Validate bundled `final/spef/` and `final/sdf/` corners, non-emptiness, and headers (M-09)."""
+    errors: list[str] = []
+    final_dir = bundle_dir / "final"
+    spef_dir = final_dir / "spef"
+    sdf_dir = final_dir / "sdf"
+
+    if not spef_dir.is_dir():
+        errors.append("final/spef: missing directory")
+    else:
+        for corner in REQUIRED_SPEF_CORNERS:
+            p = spef_dir / corner / f"megabytebeat_macro.{corner}.spef"
+            if not p.is_file():
+                errors.append(f"final/spef/{corner}/{p.name}: missing required SPEF corner")
+        spef_files = sorted(spef_dir.rglob("*.spef"))
+        if not spef_files:
+            errors.append("final/spef: contains no .spef files")
+        for sf in spef_files:
+            rel = str(sf.relative_to(bundle_dir))
+            if sf.stat().st_size == 0:
+                errors.append(f"{rel}: empty (0-byte) SPEF file")
+                continue
+            head = sf.read_text(encoding="utf-8", errors="replace")[:512]
+            if "*SPEF" not in head or '*DESIGN "megabytebeat_macro"' not in head:
+                errors.append(f"{rel}: missing '*SPEF' or '*DESIGN \"megabytebeat_macro\"' header")
+
+    if not sdf_dir.is_dir():
+        errors.append("final/sdf: missing directory")
+    else:
+        for corner in REQUIRED_SDF_CORNERS:
+            p = sdf_dir / corner / f"megabytebeat_macro__{corner}.sdf"
+            if not p.is_file():
+                errors.append(f"final/sdf/{corner}/{p.name}: missing required SDF corner")
+        sdf_files = sorted(sdf_dir.rglob("*.sdf"))
+        if not sdf_files:
+            errors.append("final/sdf: contains no .sdf files")
+        for df in sdf_files:
+            rel = str(df.relative_to(bundle_dir))
+            if df.stat().st_size == 0:
+                errors.append(f"{rel}: empty (0-byte) SDF file")
+                continue
+            head = df.read_text(encoding="utf-8", errors="replace")[:512]
+            if "(DELAYFILE" not in head or '(DESIGN "megabytebeat_macro")' not in head:
+                errors.append(
+                    f"{rel}: missing '(DELAYFILE' or '(DESIGN \"megabytebeat_macro\")' header"
+                )
+
+    return errors
+
+
 def validate_bundle(bundle_dir: Path) -> dict:
     """Verify all views consumed by ISHI-KAI macros_gnss.yaml and check signoff metrics."""
     final_dir = bundle_dir / "final"
@@ -421,6 +484,10 @@ def validate_bundle(bundle_dir: Path) -> dict:
     ]
     for corner in REQUIRED_LIB_CORNERS:
         required_files.append(final_dir / "lib" / corner / f"megabytebeat_macro__{corner}.lib")
+    for corner in REQUIRED_SPEF_CORNERS:
+        required_files.append(final_dir / "spef" / corner / f"megabytebeat_macro.{corner}.spef")
+    for corner in REQUIRED_SDF_CORNERS:
+        required_files.append(final_dir / "sdf" / corner / f"megabytebeat_macro__{corner}.sdf")
 
     missing = [str(p.relative_to(bundle_dir)) for p in required_files if not p.is_file()]
     if missing:
@@ -455,6 +522,10 @@ def validate_bundle(bundle_dir: Path) -> dict:
     spice_errors = validate_spice_macro_port_parity(bundle_dir)
     if spice_errors:
         raise RuntimeError("Staged SPICE port parity failed: " + "; ".join(spice_errors))
+
+    spef_sdf_errors = validate_spef_and_sdf_views(bundle_dir)
+    if spef_sdf_errors:
+        raise RuntimeError("Staged SPEF/SDF validation failed: " + "; ".join(spef_sdf_errors))
 
     # Verify staged config.yaml is self-contained (every dir:: ref exists inside bundle_dir
     # and programmatic macro + FIRM stdcell placements + VSRC_LOC_FILES are baked in).

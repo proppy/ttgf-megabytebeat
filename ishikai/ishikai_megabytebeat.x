@@ -39,7 +39,7 @@ pub enum Side : u2 {
 
 // Exhaustive orthogonal 2-bit ADC mode (`bit 0`: 0=4b / 1=8b bank; `bit 1`: 0=synth / 1=loopback):
 //   - `SYNTH_4B`    (2'b00): 4-bit synth (8-bit ADCs gated off)
-//   - `SYNTH_8B`    (2'b01): 8-bit synth (full 8-bit on T0, T1, T3, T5, T6, T8, T17, T21; u5 hi on shifts)
+//   - `SYNTH_8B`    (2'b01): 8-bit synth (full 8-bit on T0, T1, T3, T5, T6, T8, T17, T21; u4 hi on 13 clamped shift tracks; u5 hi on unaffected tracks & multipliers)
 //   - `LOOPBACK_4B` (2'b10): 4-bit ADC -> DAC mirrored loopback (`[a<<4, b<<4, c<<4, d<<4] x2`)
 //   - `LOOPBACK_8B` (2'b11): 8-bit ADC -> DAC mirrored loopback (`[p0, p1, p2, p3] x2`)
 pub enum AdcMode : u2 {
@@ -271,25 +271,37 @@ fn ishikai_samples_8b_mode00_invariance_test() {
 #[test]
 fn ishikai_samples_8b_mode01_synth_test() {
     // Mode 01 (8b synth): independent of 4-bit `packed_params`; full 8-bit on all 8 mask/mod/pattern tracks,
-    // and top 5 bits (`p[3+:u5]`, 0..31) on shift/small-multiplier parameters.
+    // targeted top 4 bits (`p[4+:u4]`, 0..15) on shift inputs of the 13 overflow/silenced tracks (M-13),
+    // and top 5 bits (`p[3+:u5]`, 0..31) on all unaffected tracks & non-shift multipliers.
     let t = u32:0x123456;
-    let p8 = u32:0x81_a0_37_2a;  // p0=0x2a (>>3=5), p1=0x37 (>>3=6), p2=0xa0 (>>3=20), p3=0x81 (>>3=16)
+    let p8 = u32:0x81_a0_37_2a;  // p0=0x2a (u5=5,u4=2), p1=0x37 (u5=6,u4=3), p2=0xa0 (u5=20,u4=10), p3=0x81 (u5=16,u4=8)
     let got_a = samples_8b(t, u16:0x0000, AdcMode::SYNTH_8B, p8);
     let got_b = samples_8b(t, u16:0xffff, AdcMode::SYNTH_8B, p8);
     assert_eq(got_a, got_b);
-    assert_eq(got_a[0], bytebeat::The42Melody::eval(t, u8:0x2a, u5:20));
+    assert_eq(got_a[0], bytebeat::The42Melody::eval(t, u8:0x2a, u4:10));
     assert_eq(got_a[1], bytebeat::FractalTrees::eval(t, u8:0x2a, u9:162));
-    assert_eq(got_a[3], bytebeat::ATuneToShare::eval(t, u5:5, u5:6, u8:0xa0));
-    assert_eq(got_a[5], bytebeat::ViznutOrig::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got_a[3], bytebeat::ATuneToShare::eval(t, u4:2, u4:3, u8:0xa0));
+    assert_eq(got_a[4], bytebeat::SierpinskiHarmony::eval(t, u5:5, u4:3, u5:20, u4:8));
+    assert_eq(got_a[5], bytebeat::ViznutOrig::eval(t, u4:2, u4:3, u4:10, u8:0x81));
     assert_eq(got_a[6], bytebeat::LostInSpace::eval(t, u5:5, u5:6, u5:20, u8:0x81));
     assert_eq(got_a[8], bytebeat::RrrolaCa98::eval(t, p8));
-    assert_eq(got_a[17], bytebeat::Tejeez123::eval(t, u5:5, u5:6, u5:20, u8:0x81));
-    assert_eq(got_a[21], bytebeat::Visy1st::eval(t, u5:5, u5:6, u5:20, u8:0x81));
+    assert_eq(got_a[9], bytebeat::StreetSurfer::eval(t, u4:2, u4:3, u4:10, u5:16));
+    assert_eq(got_a[12], bytebeat::Crowd::eval(t, u4:2, u4:3, u4:10, u4:8));
+    assert_eq(got_a[15], bytebeat::ChildSwings::eval(t, u4:2, u5:6, u4:10, u5:16));
+    assert_eq(got_a[17], bytebeat::Tejeez123::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got_a[18], bytebeat::EightBitEcho::eval(t, u4:2, u4:3, u4:10, u5:16));
+    assert_eq(got_a[19], bytebeat::HardLevel::eval(t, u5:5, u5:6, u4:10, u4:8));
+    assert_eq(got_a[20], bytebeat::Tejeez1st::eval(t, u4:2, u4:3, u5:20, u4:8));
+    assert_eq(got_a[21], bytebeat::Visy1st::eval(t, u4:2, u4:3, u4:10, u8:0x81));
+    assert_eq(got_a[22], bytebeat::DmmRamp::eval(t, u4:2));
     let p8_hi_all = bytebeat::all_samples(t, bytebeat::Params::unpack_8b_hi(p8));
     assert_eq(got_a[2], p8_hi_all[2]);
-    assert_eq(got_a[4], p8_hi_all[4]);
     assert_eq(got_a[7], p8_hi_all[7]);
-    assert_eq(got_a[15], p8_hi_all[15]);
+    assert_eq(got_a[10], p8_hi_all[10]);
+    assert_eq(got_a[11], p8_hi_all[11]);
+    assert_eq(got_a[13], p8_hi_all[13]);
+    assert_eq(got_a[14], p8_hi_all[14]);
+    assert_eq(got_a[16], p8_hi_all[16]);
     assert_eq(got_a[23], p8_hi_all[23]);
 
     // Divide-by-zero safety on T1 when p0 = 0 (m0 clamped to 1).
@@ -793,7 +805,7 @@ impl MegaBytebeat4bHysteresisProcTest {
 }
 
 #[test]
-proc MegaBytebeatIshikaiGrainSizeTest {
+proc MegaBytebeatIshikaiGrainUpStepTest {
     terminator: chan<bool> out,
     en_s: chan<bool> out,
     step_s: chan<bool> out,
@@ -808,7 +820,7 @@ proc MegaBytebeatIshikaiGrainSizeTest {
     dac_r: chan<u1[8]> in,
 }
 
-impl MegaBytebeatIshikaiGrainSizeTest {
+impl MegaBytebeatIshikaiGrainUpStepTest {
     fn new(terminator: chan<bool> out) -> Self {
         let (en_s, en_r) = chan<bool>("en");
         let (step_s, step_r) = chan<bool>("step");
@@ -842,8 +854,7 @@ impl MegaBytebeatIshikaiGrainSizeTest {
     }
 
     fn next(self) {
-        // Step UP 4x (3 -> 7 -> len=1792), step_rising once (base = 1792 = 0x700 -> dmm_staircase = 7),
-        // then RESET (sel -> 3 -> len=256) and step_rising once (base = 2048 = 0x800 -> dmm_staircase = 8).
+        // Step UP 4x (3 -> 7 -> len=1792) and issue step_rising once (base = 1792 = 0x700 -> pcm[23] = 7).
         let tok = for (i, tok): (u32, token) in u32:0..u32:4 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, i == u32:3);
@@ -875,22 +886,75 @@ impl MegaBytebeatIshikaiGrainSizeTest {
             tok
         }(tok);
 
-        // Tick 8: observe pcm[23] == 7; issue RESET + step_rising -> base = 1792 + 256 = 2048.
         let tok = send(tok, self.en_s, true);
-        let tok = send(tok, self.step_s, true);
+        let tok = send(tok, self.step_s, false);
         let tok = send(tok, self.step_mode_s, true);
         let tok = send(tok, self.t_rst_s, false);
         let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
         let tok = send(tok, self.side_s, Side::DMM as u2);
         let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_4B as u2);
         let tok = send(tok, self.params_8b_s, u32:0);
-        let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::RESET as u2);
+        let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
         let (tok, got_1792) = recv(tok, self.pcm_r);
         let (tok, _) = recv(tok, self.dac_r);
         assert_eq(got_1792[23], u8:7);
+        send(tok, self.terminator, true);
+    }
+}
 
-        // Ticks 9..11: sample_tick at tick 11 latches t=2048 (pcm[23] = 8).
-        let tok = for (_, tok): (u32, token) in u32:0..u32:3 {
+#[test]
+proc MegaBytebeatIshikaiGrainResetStepTest {
+    terminator: chan<bool> out,
+    en_s: chan<bool> out,
+    step_s: chan<bool> out,
+    step_mode_s: chan<bool> out,
+    t_rst_s: chan<bool> out,
+    adc_in_s: chan<u4[4]> out,
+    side_s: chan<u2> out,
+    adc_mode_s: chan<u2> out,
+    params_8b_s: chan<u32> out,
+    grain_cmd_s: chan<u2> out,
+    pcm_r: chan<u8[24]> in,
+    dac_r: chan<u1[8]> in,
+}
+
+impl MegaBytebeatIshikaiGrainResetStepTest {
+    fn new(terminator: chan<bool> out) -> Self {
+        let (en_s, en_r) = chan<bool>("en");
+        let (step_s, step_r) = chan<bool>("step");
+        let (step_mode_s, step_mode_r) = chan<bool>("step_mode");
+        let (t_rst_s, t_rst_r) = chan<bool>("t_rst");
+        let (adc_in_s, adc_in_r) = chan<u4[4]>("adc_in");
+        let (side_s, side_r) = chan<u2>("side");
+        let (adc_mode_s, adc_mode_r) = chan<u2>("adc_mode");
+        let (params_8b_s, params_8b_r) = chan<u32>("params_8b");
+        let (grain_cmd_s, grain_cmd_r) = chan<u2>("grain_cmd");
+        let (pcm_s, pcm_r) = chan<u8[24]>("pcm");
+        let (dac_s, dac_r) = chan<u1[8]>("dac");
+        MegaBytebeatIshikai::new(
+            en_r, step_r, step_mode_r, t_rst_r, adc_in_r, side_r, adc_mode_r, params_8b_r,
+            grain_cmd_r, pcm_s, dac_s)
+            .spawn();
+        Self {
+            terminator,
+            en_s,
+            step_s,
+            step_mode_s,
+            t_rst_s,
+            adc_in_s,
+            side_s,
+            adc_mode_s,
+            params_8b_s,
+            grain_cmd_s,
+            pcm_r,
+            dac_r,
+        }
+    }
+
+    fn next(self) {
+        // Move sel away from default (3 -> 7), then issue RESET + step_rising -> snaps to 3 (len=256)
+        // and advances base = 256 (0x100 -> pcm[23] = 1).
+        let tok = for (_, tok): (u32, token) in u32:0..u32:4 {
             let tok = send(tok, self.en_s, true);
             let tok = send(tok, self.step_s, false);
             let tok = send(tok, self.step_mode_s, true);
@@ -899,7 +963,28 @@ impl MegaBytebeatIshikaiGrainSizeTest {
             let tok = send(tok, self.side_s, Side::DMM as u2);
             let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_4B as u2);
             let tok = send(tok, self.params_8b_s, u32:0);
-            let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
+            let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::UP as u2);
+            let (tok, _) = recv(tok, self.pcm_r);
+            let (tok, _) = recv(tok, self.dac_r);
+            tok
+        }(join());
+
+        // Tick 4: issue RESET + step_rising -> base = 256; ticks 5..7 latch at sample_tick=7.
+        let tok = for (i, tok): (u32, token) in u32:0..u32:4 {
+            let tok = send(tok, self.en_s, true);
+            let tok = send(tok, self.step_s, i == u32:0);
+            let tok = send(tok, self.step_mode_s, true);
+            let tok = send(tok, self.t_rst_s, false);
+            let tok = send(tok, self.adc_in_s, u4[4]:[10, 2, 10, 0]);
+            let tok = send(tok, self.side_s, Side::DMM as u2);
+            let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_4B as u2);
+            let tok = send(tok, self.params_8b_s, u32:0);
+            let cmd = if i == u32:0 {
+                megabytebeat::GrainCmd::RESET as u2
+            } else {
+                megabytebeat::GrainCmd::HOLD as u2
+            };
+            let tok = send(tok, self.grain_cmd_s, cmd);
             let (tok, _) = recv(tok, self.pcm_r);
             let (tok, _) = recv(tok, self.dac_r);
             tok
@@ -914,9 +999,9 @@ impl MegaBytebeatIshikaiGrainSizeTest {
         let tok = send(tok, self.adc_mode_s, AdcMode::SYNTH_4B as u2);
         let tok = send(tok, self.params_8b_s, u32:0);
         let tok = send(tok, self.grain_cmd_s, megabytebeat::GrainCmd::HOLD as u2);
-        let (tok, got_2048) = recv(tok, self.pcm_r);
+        let (tok, got_256) = recv(tok, self.pcm_r);
         let (tok, _) = recv(tok, self.dac_r);
-        assert_eq(got_2048[23], u8:8);
+        assert_eq(got_256[23], u8:1);
         send(tok, self.terminator, true);
     }
 }

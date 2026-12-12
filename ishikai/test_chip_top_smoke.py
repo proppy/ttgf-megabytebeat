@@ -810,7 +810,28 @@ endmodule
 """,
         encoding="utf-8",
     )
+    # 5. Valid bundled `final/spef/` (`nom`/`min`/`max`) and `final/sdf/` (`max_ss`/`min_ff`).
+    for corner in stage_bundle.REQUIRED_SPEF_CORNERS:
+        sp = final_dir / f"spef/{corner}/megabytebeat_macro.{corner}.spef"
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(
+            '*SPEF "ieee 1481-1999"\n*DESIGN "megabytebeat_macro"\n*T_UNIT 1 NS\n',
+            encoding="utf-8",
+        )
+    for corner in stage_bundle.REQUIRED_SDF_CORNERS:
+        df = final_dir / f"sdf/{corner}/megabytebeat_macro__{corner}.sdf"
+        df.parent.mkdir(parents=True, exist_ok=True)
+        df.write_text(
+            '(DELAYFILE\n (SDFVERSION "3.0")\n (DESIGN "megabytebeat_macro")\n)\n',
+            encoding="utf-8",
+        )
     return bundle_dir
+
+
+def check_spef_sdf_bundle(bundle_dir: Path) -> None:
+    """Verify bundled `final/spef/` and `final/sdf/` views exist, are non-empty, and parse headers (M-09)."""
+    errors = stage_bundle.validate_spef_and_sdf_views(bundle_dir)
+    assert not errors, f"Bundled SPEF/SDF validation failed: {errors}"
 
 
 # ---------------------------------------------------------------------------
@@ -819,12 +840,13 @@ endmodule
 
 
 def test_chip_top_smoke_synthetic_positive(tmp_path: Path) -> None:
-    """Verify all 4 mock `chip_top` drop-in flows pass cleanly on a valid synthetic bundle."""
+    """Verify all 5 mock `chip_top` drop-in flows pass cleanly on a valid synthetic bundle."""
     bundle = _write_synthetic_chip_top_bundle(tmp_path / "good_bundle")
     check_liberty_bundle(bundle, tmp_path / "sta")
     check_hierarchical_spice_bundle(bundle, tmp_path / "spice")
     check_lef_gds_merge_bundle(bundle, tmp_path / "gds")
     check_verilog_compile_bundle(bundle, tmp_path / "vlog", check_gate_netlists=False)
+    check_spef_sdf_bundle(bundle)
 
 
 def test_chip_top_smoke_catches_liberty_missing_semicolon(tmp_path: Path) -> None:
@@ -894,6 +916,21 @@ def test_chip_top_smoke_catches_vh_missing_port(tmp_path: Path) -> None:
         check_verilog_compile_bundle(bundle, tmp_path / "vlog", check_gate_netlists=False)
 
 
+def test_chip_top_smoke_catches_missing_or_corrupt_spef_sdf(tmp_path: Path) -> None:
+    """Negative test: missing required SPEF/SDF corner or corrupt header must fail loudly (M-09)."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_spef_sdf_bundle")
+    (bundle / "final/spef/nom/megabytebeat_macro.nom.spef").unlink()
+    with pytest.raises(AssertionError, match="megabytebeat_macro.nom.spef"):
+        check_spef_sdf_bundle(bundle)
+
+    bundle2 = _write_synthetic_chip_top_bundle(tmp_path / "bad_sdf_hdr_bundle")
+    (bundle2 / "final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf").write_text(
+        "corrupt\n", encoding="utf-8"
+    )
+    with pytest.raises(AssertionError, match="DELAYFILE"):
+        check_spef_sdf_bundle(bundle2)
+
+
 def test_chip_top_smoke_strict_fails_closed_on_missing_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -951,3 +988,9 @@ def test_real_bundle_verilog_compile_smoke(tmp_path: Path) -> None:
     """Verify `.vh`, `.nl.v`, and `.pnl.v` instantiate & compile cleanly inside `chip_top_smoke`."""
     bundle = _require_real_bundle()
     check_verilog_compile_bundle(bundle, tmp_path, strict=True)
+
+
+def test_real_bundle_spef_sdf_smoke() -> None:
+    """Verify bundled `final/spef/` (`nom`/`min`/`max`) and `final/sdf/` corners pass header checks (M-09)."""
+    bundle = _require_real_bundle()
+    check_spef_sdf_bundle(bundle)

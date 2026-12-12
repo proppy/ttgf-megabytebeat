@@ -689,7 +689,7 @@ fn grain_len_table_invariants_test() {
 }
 
 #[test]
-fn update_grain_sel_saturating_and_reset_test() {
+fn update_grain_sel_saturating_up_down_test() {
     // Saturating UP from default 3 -> 4 -> 5 -> 6 -> 7 -> 7.
     let s = GRAIN_SEL_DEFAULT;
     let s = update_grain_sel(s, GrainCmd::HOLD);
@@ -710,7 +710,10 @@ fn update_grain_sel_saturating_and_reset_test() {
         update_grain_sel(cur, GrainCmd::DOWN)
     }(s);
     assert_eq(s, u3:0);
+}
 
+#[test]
+fn update_grain_sel_reset_snaps_default_test() {
     // RESET snaps immediately to default 3 from every state 0..7.
     for (i, _): (u32, ()) in u32:0..u32:8 {
         assert_eq(update_grain_sel(i as u3, GrainCmd::RESET), GRAIN_SEL_DEFAULT);
@@ -758,15 +761,18 @@ fn advance_grain_all_sizes_loop_and_step_test() {
 }
 
 #[test]
-fn advance_grain_shrink_wrap_freerun_and_trst_test() {
+fn advance_grain_shrink_wraps_off_test() {
     // Shrinking grain_sel while grain_off >= new_len immediately wraps grain_off to 0.
     let (b, o, s) =
         advance_grain(u32:1024, u11:200, u3:3, false, false, true, false, GrainCmd::DOWN);
     assert_eq(s, u3:2);  // len = 192 <= 200
     assert_eq(b, u32:1024);
     assert_eq(o, u11:0);
+}
 
-    // Free-run <-> step_mode seamless transitions: freeze at t=100, advance 10 samples, unfreeze.
+#[test]
+fn advance_grain_freerun_step_mode_transition_test() {
+    // Free-run <-> step_mode seamless transitions: freeze at t=100, advance 1 sample, unfreeze.
     let (b, o, s) =
         advance_grain(u32:99, u11:0, u3:4, true, false, false, false, GrainCmd::HOLD);
     assert_eq((b, o, s), (u32:100, u11:0, u3:4));
@@ -774,7 +780,10 @@ fn advance_grain_shrink_wrap_freerun_and_trst_test() {
     assert_eq((b, o, s), (u32:100, u11:1, u3:4));
     let (b, o, s) = advance_grain(b, o, s, true, false, false, false, GrainCmd::HOLD);
     assert_eq((b, o, s), (u32:102, u11:0, u3:4));
+}
 
+#[test]
+fn advance_grain_trst_preserves_sel_test() {
     // t_rst resets (grain_base, grain_off) to (0, 0) while preserving grain_sel.
     let (b, o, s) =
         advance_grain(u32:4096, u11:50, u3:6, true, true, true, true, GrainCmd::HOLD);

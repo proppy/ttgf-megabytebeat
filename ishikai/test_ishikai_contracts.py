@@ -815,6 +815,22 @@ def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, di
         lp.parent.mkdir(parents=True, exist_ok=True)
         lp.write_text(raw_lib, encoding="utf-8")
 
+    # M-09: Stage nom/min/max SPEF and key SDF corners preserving LibreLane `final/` layout.
+    for corner in stage_bundle.REQUIRED_SPEF_CORNERS:
+        sp = final_dir / f"spef/{corner}/megabytebeat_macro.{corner}.spef"
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(
+            '*SPEF "ieee 1481-1999"\n*DESIGN "megabytebeat_macro"\n*T_UNIT 1 NS\n',
+            encoding="utf-8",
+        )
+    for corner in (*stage_bundle.REQUIRED_SDF_CORNERS, "nom_tt_025C_5v00"):
+        df = final_dir / f"sdf/{corner}/megabytebeat_macro__{corner}.sdf"
+        df.parent.mkdir(parents=True, exist_ok=True)
+        df.write_text(
+            '(DELAYFILE\n (SDFVERSION "3.0")\n (DESIGN "megabytebeat_macro")\n)\n',
+            encoding="utf-8",
+        )
+
     # Emit full 13-port header stub (including grain_up/grain_down) required by stage_bundle
     vh_path = final_dir / "vh/megabytebeat_macro.vh"
     vh_path.parent.mkdir(parents=True, exist_ok=True)
@@ -878,7 +894,7 @@ def _build_synthetic_bundle_inputs(tmp_path: Path) -> tuple[Path, Path, Path, di
 
 
 def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
-    """Verify `stage_bundle` stages `.loc`/`.lvs.spice`, normalizes `.lib` `;`, and fails closed."""
+    """Verify `stage_bundle` stages `.loc`/`.lvs.spice`/SPEF/SDF, normalizes `.lib` `;`, and fails closed."""
     fake_repo, final_dir, cfg_path, good_metrics = _build_synthetic_bundle_inputs(tmp_path)
 
     bundle_out = tmp_path / "bundle"
@@ -891,6 +907,11 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
     for corner in stage_bundle.REQUIRED_LIB_CORNERS:
         lp = bundle_out / f"final/lib/{corner}/megabytebeat_macro__{corner}.lib"
         assert "area : 783336.938;" in lp.read_text(encoding="utf-8")
+    # Verify M-09: final/spef (nom/min/max) & final/sdf (key + extra corners) staged cleanly.
+    for corner in stage_bundle.REQUIRED_SPEF_CORNERS:
+        assert (bundle_out / f"final/spef/{corner}/megabytebeat_macro.{corner}.spef").is_file()
+    for corner in (*stage_bundle.REQUIRED_SDF_CORNERS, "nom_tt_025C_5v00"):
+        assert (bundle_out / f"final/sdf/{corner}/megabytebeat_macro__{corner}.sdf").is_file()
     summary = stage_bundle.format_summary(staged)
     assert "Static IR Drop (calibrated VSRC)" in summary
     assert "42.00" in summary and "38.00" in summary
@@ -934,7 +955,7 @@ def test_stage_bundle_vsrc_and_ir_drop_gates(tmp_path: Path) -> None:
 
 
 def test_stage_bundle_rejects_all_13_defective_mutations(tmp_path: Path) -> None:
-    """Verify M-02/M-03/M-05: `validate_bundle()` catches all 13 audit bypass mutations + SPICE/LIB."""
+    """Verify M-02/M-03/M-05/M-09: `validate_bundle()` catches all audit bypass mutations + SPEF/SDF."""
     fake_repo, final_dir, cfg_path, good_metrics = _build_synthetic_bundle_inputs(tmp_path / "base")
     base_bundle = tmp_path / "clean_bundle"
     stage_bundle.stage_bundle(fake_repo, final_dir, base_bundle, config_path=cfg_path)
@@ -1074,6 +1095,45 @@ def test_stage_bundle_rejects_all_13_defective_mutations(tmp_path: Path) -> None
     )
     with pytest.raises(RuntimeError, match="SPICE port parity failed"):
         stage_bundle.validate_bundle(b_sp)
+
+    # M-09: Missing, 0-byte, or corrupt SPEF/SDF views in staged bundle
+    b_no_spef = _clone("b_no_spef")
+    shutil.rmtree(b_no_spef / "final/spef")
+    with pytest.raises(RuntimeError, match=r"final/spef/nom/megabytebeat_macro\.nom\.spef"):
+        stage_bundle.validate_bundle(b_no_spef)
+
+    b_no_sdf = _clone("b_no_sdf")
+    shutil.rmtree(b_no_sdf / "final/sdf")
+    with pytest.raises(
+        RuntimeError, match=r"final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50\.sdf"
+    ):
+        stage_bundle.validate_bundle(b_no_sdf)
+
+    b_empty_spef = _clone("b_empty_spef")
+    (b_empty_spef / "final/spef/max/megabytebeat_macro.max.spef").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="empty"):
+        stage_bundle.validate_bundle(b_empty_spef)
+
+    b_empty_sdf = _clone("b_empty_sdf")
+    (
+        b_empty_sdf / "final/sdf/nom_tt_025C_5v00/megabytebeat_macro__nom_tt_025C_5v00.sdf"
+    ).write_bytes(b"")
+    with pytest.raises(RuntimeError, match="SPEF/SDF validation failed"):
+        stage_bundle.validate_bundle(b_empty_sdf)
+
+    b_bad_spef = _clone("b_bad_spef")
+    (b_bad_spef / "final/spef/min/megabytebeat_macro.min.spef").write_text(
+        "not a spef file\n", encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="SPEF/SDF validation failed"):
+        stage_bundle.validate_bundle(b_bad_spef)
+
+    b_bad_sdf = _clone("b_bad_sdf")
+    (b_bad_sdf / "final/sdf/min_ff_n40C_5v50/megabytebeat_macro__min_ff_n40C_5v50.sdf").write_text(
+        "not an sdf file\n", encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="SPEF/SDF validation failed"):
+        stage_bundle.validate_bundle(b_bad_sdf)
 
 
 def test_fillcap_decap_accounting_and_pdn_impedances(tmp_path: Path) -> None:

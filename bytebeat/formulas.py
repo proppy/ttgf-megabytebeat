@@ -364,19 +364,32 @@ def eval_tracks_24_adc8b(
         return eval_tracks_24(t, a, b, c, d)
     if adc_mode == 0b01:
         a8, b8, c8, d8 = p0 >> 3, p1 >> 3, p2 >> 3, p3 >> 3
+        sa, sb, sc, sd = p0 >> 4, p1 >> 4, p2 >> 4, p3 >> 4
         tracks = eval_tracks_24(t, a8, b8, c8, d8)
-        tracks[0] = the42melody(t, p0, c8)
+        # 8 full-8-bit mask/modulus/pattern tracks (u4 shift clamp on affected T0, T3, T5, T17, T21):
+        tracks[0] = the42melody(t, p0, sc)
         tracks[1] = fractaltrees(t, p0, p2 + 2)
-        tracks[3] = atunetoshare(t, a8, b8, p2)
-        ta, tb, tc = (t >> a8) & 0xFF, (t >> b8) & 0xFF, (t >> c8) & 0xFF
+        tracks[3] = atunetoshare(t, sa, sb, p2)
+        ta4, tb4, tc4 = (t >> sa) & 0xFF, (t >> sb) & 0xFF, (t >> sc) & 0xFF
+        ta5, tb5, tc5 = (t >> a8) & 0xFF, (t >> b8) & 0xFF, (t >> c8) & 0xFF
         t0 = t & 0xFF
-        tracks[5] = (t0 * ((ta | tb) & (p3 & tc))) & 0xFF
-        tracks[6] = (((t0 * (ta | tb)) & p3 & ta) ^ ((t0 & tc) | ((t >> 6) & 0xFF))) & 0xFF
+        tracks[5] = (t0 * ((ta4 | tb4) & (p3 & tc4))) & 0xFF
+        tracks[6] = (((t0 * (ta5 | tb5)) & p3 & ta5) ^ ((t0 & tc5) | ((t >> 6) & 0xFF))) & 0xFF
         pat32 = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)
         note = (pat32 >> ((t >> 9) & 30)) & 15
         tracks[8] = ((t0 * note) | ((t >> 8) & 0xFF)) & 0xFF
-        tracks[17] = (t0 * ((ta & tb) & (p3 & tc))) & 0xFF
-        tracks[21] = (t0 * ((ta | tb) & p3 & tc)) & 0xFF
+        tracks[17] = (t0 * ((ta4 & tb4) & (p3 & tc4))) & 0xFF
+        tracks[21] = (t0 * ((ta4 | tb4) & p3 & tc4)) & 0xFF
+        # Targeted u4 (0..15) shift clamp on the remaining 8 affected overflow/silenced tracks
+        # (non-shift multipliers/offsets/masks stay at full u5 0..31):
+        tracks[4] = sierpinskiharmony(t, a8, sb, c8, sd)
+        tracks[9] = street_surfer(t, sa, sb, sc, d8)
+        tracks[12] = crowd(t, sa, sb, sc, sd)
+        tracks[15] = child_swings(t, sa, b8, sc, d8)
+        tracks[18] = eight_bit_echo(t, sa, sb, sc, d8)
+        tracks[19] = hard_level(t, a8, b8, sc, sd)
+        tracks[20] = tejeez_1st(t, sa, sb, c8, sd)
+        tracks[22] = dmm_ramp(t, sa)
         return tracks
     if adc_mode == 0b10:
         lb = [a << 4, b << 4, c << 4, d << 4]
