@@ -1,5 +1,3 @@
-[![gds](../../actions/workflows/gds.yaml/badge.svg)](../../actions/workflows/gds.yaml) [![ishikai](../../actions/workflows/ishikai.yaml/badge.svg)](../../actions/workflows/ishikai.yaml) [![bytebeat](../../actions/workflows/bytebeat.yaml/badge.svg)](../../actions/workflows/bytebeat.yaml) [![adc](../../actions/workflows/adc.yaml/badge.svg)](../../actions/workflows/adc.yaml) [![dac](../../actions/workflows/dac.yaml/badge.svg)](../../actions/workflows/dac.yaml) [![stuff](../../actions/workflows/stuff.yaml/badge.svg)](../../actions/workflows/stuff.yaml) [![docs](../../actions/workflows/docs.yaml/badge.svg)](../../actions/workflows/docs.yaml) [![lint](../../actions/workflows/lint.yaml/badge.svg)](../../actions/workflows/lint.yaml)
-
 ```
       ...     ..                    .x+=:.        s
    .=*8888x <"?88h.                z`    ^%      :8                      oec :
@@ -36,21 +34,6 @@ $$$$$$$  |   $$ |       $$ |   $$$$$$$$\ $$$$$$$  |$$$$$$$$\ $$ |  $$ |  $$ |
 =========================  GF180MCU 5.0V AMS EDITION  ==========================
                              . pressed by ISHI会 .
 ```
-
-![ISHI会 megabytebeat_macro Silicon Die Shot](img/megabytebeat_macro_dieshot.png)
-
-| Metric | Value |
-| --- | --- |
-| Die BBox | `0.0 0.0 960.0 960.0` |
-| Stdcells / Utilization | `23742` (`52.6%`) |
-| Magic DRC / KLayout DRC | `0` / `0` |
-| KLayout XOR / Netgen LVS | `0` / `0` |
-| Antenna / Route DRC | `0` / `0` |
-| STA Setup WS / Hold WS | `78.64589913024015` ns / `0.15511259382633824` ns |
-| Max Slew Violations (worst corner) | `0` (all corners clean) |
-| Max Cap Violations (worst corner) | `0` (all corners clean) |
-| Static IR Drop (calibrated VSRC) | VDD_BB: `22.73` mV worst / `3.93` mV avg; VSS: `21.17` mV worst / `4.17` mV avg |
-| On-Chip Decap (`fillcap_*`) | `185.2` pF (`fillcap_*`) |
 
 ## side 2'b00: classic 2011 hits
 | # | Title | Artist | Params | Target |
@@ -89,5 +72,34 @@ $$$$$$$  |   $$ |       $$ |   $$$$$$$$\ $$$$$$$  |$$$$$$$$\ $$ |  $$ |  $$ |
 | **C8** | **DMM Staircase (`t[8+:u8]`)** | bring-up | `0x0000` | ISHI会 |
 
 ## tapeout
-- `TTGF26c`: [`ttgf/`](ttgf/)
-- `WAFERSPACE.RUN3` (ISHI会): [`ishikai/`](ishikai/)
+
+### [TTGF26c](ttgf/) [![gds](../../actions/workflows/gds.yaml/badge.svg)](../../actions/workflows/gds.yaml) [![docs](../../actions/workflows/docs.yaml/badge.svg)](../../actions/workflows/docs.yaml) [![bytebeat](../../actions/workflows/bytebeat.yaml/badge.svg)](../../actions/workflows/bytebeat.yaml) [![adc](../../actions/workflows/adc.yaml/badge.svg)](../../actions/workflows/adc.yaml) [![dac](../../actions/workflows/dac.yaml/badge.svg)](../../actions/workflows/dac.yaml) [![stuff](../../actions/workflows/stuff.yaml/badge.svg)](../../actions/workflows/stuff.yaml) [![lint](../../actions/workflows/lint.yaml/badge.svg)](../../actions/workflows/lint.yaml)
+
+![TTGF26c tt_um_proppy_megabytebeat Silicon Die Shot](img/tt_um_proppy_megabytebeat_dieshot.png)
+
+| Metric | Value |
+| --- | --- |
+| Die BBox | `0.0 0.0 711.2 325.36` (`2×2` analog tile, `3.3 V`) |
+| Utilization | `52.1%` |
+| Magic DRC / Netgen LVS / Route DRC | `0` / `0` / `0` |
+| STA Setup WS / Hold WS | `18731.8` ns / `0.3847` ns |
+| Max Slew / Max Cap Violations | `0` / `0` (all corners clean) |
+| Static IR Drop (calibrated VSRC) | VPWR: `< 0.01` mV; VGND: `< 0.01` mV |
+| On-Chip Decap (`fillcap_*`) | `24.0` pF (`fillcap_*`) |
+
+### [WAFERSPACE.RUN3 (ISHI会)](ishikai/) [![ishikai](../../actions/workflows/ishikai.yaml/badge.svg)](../../actions/workflows/ishikai.yaml) [![bytebeat](../../actions/workflows/bytebeat.yaml/badge.svg)](../../actions/workflows/bytebeat.yaml) [![adc](../../actions/workflows/adc.yaml/badge.svg)](../../actions/workflows/adc.yaml) [![dac](../../actions/workflows/dac.yaml/badge.svg)](../../actions/workflows/dac.yaml) [![stuff](../../actions/workflows/stuff.yaml/badge.svg)](../../actions/workflows/stuff.yaml) [![lint](../../actions/workflows/lint.yaml/badge.svg)](../../actions/workflows/lint.yaml)
+
+![ISHI会 megabytebeat_macro Silicon Die Shot](img/megabytebeat_macro_dieshot.png)
+
+| Metric | Value |
+| --- | --- |
+| Die BBox | `0.0 0.0 960.0 960.0` (`0.5×1` macro, `5.0 V`) |
+| Stdcells / Utilization | `23742` (`52.6%`) |
+| Magic DRC / KLayout DRC | `0` / `0` |
+| KLayout XOR / Netgen LVS | `0` / `0` |
+| Antenna / Route DRC | `0` / `0` |
+| STA Setup WS / Hold WS | `78.64589913024015` ns / `0.15511259382633824` ns |
+| Max Slew Violations (worst corner) | `0` (all corners clean) |
+| Max Cap Violations (worst corner) | `0` (all corners clean) |
+| Static IR Drop (calibrated VSRC) | VDD_BB: `22.73` mV worst / `3.93` mV avg; VSS: `21.17` mV worst / `4.17` mV avg |
+| On-Chip Decap (`fillcap_*`) | `185.2` pF (`fillcap_*`) |
