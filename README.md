@@ -73,5 +73,5 @@
 
 ---
 
-- **Tiny Tapeout (`ttgf/`, 3.3 V)**: `A1`–`A5` (`MegaBytebeatTT`, 2× 8-bit R-2R DACs, 4× 4-bit ramp ADCs) — [`docs/info.md`](docs/info.md)
-- **ISHI-KAI (`ishikai/`, 5.0 V)**: `A1`–`C8` (`MegaBytebeatIshikai`, 8× 8-bit R-2R DACs, 4× 4-bit + 4× 8-bit ramp ADCs) — [`ishikai/README.md`](ishikai/README.md)
+- **Tiny Tapeout GF26c (`TTGF26c`, `ttgf/`, 3.3 V)**: `A1`–`A5` (`MegaBytebeatTT`, 2× 8-bit R-2R DACs, 4× 4-bit ramp ADCs) — [`docs/info.md`](docs/info.md)
+- **wafer.space RUN3 ISHI会 die (`ishikai/`, 5.0 V)**: `A1`–`C8` (`MegaBytebeatIshikai`, 8× 8-bit R-2R DACs, 4× 4-bit + 4× 8-bit ramp ADCs) — [`ishikai/README.md`](ishikai/README.md)
