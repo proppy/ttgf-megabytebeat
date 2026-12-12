@@ -1,0 +1,47 @@
+* 8.000 MHz `R_CLK_PROT` + GF180MCU Schmitt Pad (`XPAD_CLK`) + Real XLS `ClkDiv250` Transient
+* Physically verifies `R_CLK_PROT` (1k) + transistor-level `XPAD_CLK` (`gf180mcu_fd_io__in_s`)
+* driving `ishikai/megabytebeat_macro.sv` (compiled with real XLS `gen/ishikai/clk_div.v`) at
+* 8.000 MHz (T = 125 ns): rail-to-rail swing, zero Schmitt chatter, propagation delay, reset
+* flush pass-through (`0..0.5us`), and post-sync ICG gating (`0.75..1.0us` after 2-FF `rst_n` sync).
+.temp 27
+.option klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
+
+.include env.spice
+.include d_cosim_inst.spice
+
+VSUP vdd_pcb 0 5.0
+VGND vss_pcb 0 0.0
+R_BOND_VDD vdd_pcb vdd_core 0.15
+R_BOND_VSS vss_pcb vss_core 0.15
+C_ONCHIP_DECAP vdd_core vss_core 100p
+V_IO_VDD vdd_io 0 5.0
+V_IO_VSS vss_io 0 0.0
+
+* 8.000 MHz external clock (T = 125 ns, 50% duty, 5 ns edges) -> 1k PCB protection -> Schmitt pad
+V_CLK_JACK jack_clk 0 PULSE(0 5.0 62.5n 5n 5n 57.5n 125n)
+R_CLK_PROT jack_clk pad_clk 1k
+XPAD_CLK vdd_io vss_io pad_clk vss_io vss_io vdd_core vss_core clk_core gf180mcu_fd_io__in_s
+
+* Reset held LOW 0..0.5us (ICG passes 8 MHz clock for sync reset), released HIGH at 0.55us
+V_RST rst_n_core 0 PWL(0 0.0  0.5u 0.0  0.55u 5.0)
+V_ENA ena_core   0 5.0
+V_MODE0 adc_mode_0_core 0 0.0
+V_MODE1 adc_mode_1_core 0 0.0
+V_BPM bpm_core 0 0.0
+V_CMP0 cmp_a_0 0 0.0
+V_CMP1 cmp_a_1 0 0.0
+V_CMP2 cmp_a_2 0 0.0
+V_CMP3 cmp_a_3 0 0.0
+V_CMP8_0 cmp8_a_0 0 0.0
+V_CMP8_1 cmp8_a_1 0 0.0
+V_CMP8_2 cmp8_a_2 0 0.0
+V_CMP8_3 cmp8_a_3 0 0.0
+
+.save v(jack_clk) v(pad_clk) v(clk_core) v(a_dbg_gclk) v(a_dbg_gclk_adc) v(vdd_core) v(vss_core)
+
+.control
+tran 5n 1.0u
+wrdata test_cosim_xpad_clk.dat v(jack_clk) v(pad_clk) v(clk_core) v(a_dbg_gclk) v(a_dbg_gclk_adc) v(vdd_core) v(vss_core)
+quit
+.endc
+.end

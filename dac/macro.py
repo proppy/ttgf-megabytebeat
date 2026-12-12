@@ -212,11 +212,11 @@ def build_r2r(
             "OUTPUT" if p.name == "out" else "INPUT",
             analog=(p.name in ("out", "sum_in")),
             tech=tech,
+            cap_pf=0.004 if p.name.startswith("in[") else None,
         )
     cell.info["width"] = width
     cell.info["height"] = height
     cell.info["area"] = width * height
-    cell.flatten()
     pins = [
         "VSS",
         "term",
@@ -224,6 +224,8 @@ def build_r2r(
         "out",
         *(["sum_in"] if sum_res else []),
     ]
+    cell.info["lef_pin_order"] = list(pins)
+    cell.flatten()
     return s, cell, pins
 
 
@@ -249,6 +251,7 @@ class DacCornerResult:
     max_inl_limit: float
     i_off_na: float
     max_i_off_na: float = 10.0
+    samples: tuple[float, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -282,10 +285,42 @@ def simulate_dac_corners(
             max_dnl_limit=max_dnl,
             max_inl_limit=max_inl,
             i_off_na=abs(currents[0]) * 1e9,
+            samples=tuple(samples),
         )
 
     with ThreadPoolExecutor(max_workers=min(len(corners), os.cpu_count() or 4)) as ex:
         return list(ex.map(_run_corner, corners))
+
+
+def compare_dac_corners(
+    pex_results: list[DacCornerResult],
+    klayout_results: list[DacCornerResult],
+    *,
+    max_delta_inl_lsb: float = analog.MAX_DUAL_EXTRACTOR_DELTA_INL_LSB,
+) -> list[tuple[DacCornerResult, analog.DualExtractorInlDelta]]:
+    """Pair Magic PEX and KLayout-extracted DAC corners and compute per-code ΔINL."""
+    if len(pex_results) != len(klayout_results):
+        raise ValueError(
+            f"DAC corner count mismatch: pex={len(pex_results)} vs klayout={len(klayout_results)}"
+        )
+    by_key = {(r.corner, r.rcorner, r.vdd, r.temp): r for r in klayout_results}
+    paired: list[tuple[DacCornerResult, analog.DualExtractorInlDelta]] = []
+    for pex_r in pex_results:
+        key = (pex_r.corner, pex_r.rcorner, pex_r.vdd, pex_r.temp)
+        kl_r = by_key.get(key)
+        if kl_r is None:
+            raise ValueError(f"Missing KLayout reference corner {key} for DAC ΔINL comparison")
+        paired.append(
+            (
+                pex_r,
+                analog.compare_inl(
+                    pex_r.samples,
+                    kl_r.samples,
+                    max_delta_inl_lsb=max_delta_inl_lsb,
+                ),
+            )
+        )
+    return paired
 
 
 def simulate_dac_mc(
@@ -1000,7 +1035,14 @@ def build(
         sum_res=sum_res,
         name=name,
     )
-    gds, _, _, _ = analog.emit_macro(s, cell, pins, resolved_dir)
+    gds, _, _, spice = analog.emit_macro(s, cell, pins, resolved_dir)
+    lvs_spice = resolved_dir / f"{cell.name}.lvs.spice"
+    lvs_spice.write_text(
+        analog.export_substrate_global_lvs_spice(
+            spice.read_text(encoding="utf-8"), cell.name, bulk_pin="VSS"
+        ),
+        encoding="utf-8",
+    )
 
     png = analog.render_gds(gds, resolved_dir / f"{cell.name}.png", width=1800, height=1200)
     print(f"[dac] Rendered {png}")
@@ -1018,7 +1060,7 @@ def verify(
     sum_res: bool = False,
     name: str | None = None,
 ) -> Path:
-    """Verify built passive R-2R macro (KLayout DRC/LVS, PVT ngspice, Magic PEX)."""
+    """Verify built passive R-2R macro (DRC/LVS, Magic extresist PEX, Netgen cross-check, PVT/ΔINL)."""
     tool_checks = tools.check_native_tools(("klayout", "magic"))
     bad_tools = [c for c in tool_checks if not c.ok]
     assert not bad_tools, (
@@ -1053,22 +1095,65 @@ def verify(
         f"LVS extracted pin mismatch on {cell_name}: "
         f"extracted={sorted(lvs.ext_pins)} vs expected={sorted(lvs.expected_pins)}"
     )
+    assert lvs.cir_path is not None and lvs.cir_path.is_file(), (
+        f"KLayout LVS did not emit extracted netlist for {cell_name}"
+    )
     print(f"  [Analog check | {cell_name}] KLayout LVS (component-graph schematic vs GDS) matched.")
 
-    is_8bit_dac = width == BITS and not sum_res
-    if is_8bit_dac:
-        _report_dac_corners(simulate_dac_corners(spice), label_prefix="DAC check")
+    klayout_spice = resolved_dir / f"{cell_name}.klayout.spice"
+    klayout_spice.write_text(
+        analog.normalize_klayout_lvs_spice(
+            lvs.cir_path.read_text(encoding="utf-8"), cell_name, pins
+        ),
+        encoding="utf-8",
+    )
 
     pex = extract_dac_pex(gds, resolved_dir, cell_name=cell_name, bits=width, pins=pins)
-    assert pex.ok, (
-        f"Magic PEX extraction on {cell_name} produced n_res={pex.n_res}, n_cap={pex.n_cap}"
+    assert pex.ok and pex.has_extresist and pex.lvs_spice_path is not None, (
+        f"Magic RC PEX extraction on {cell_name} incomplete: "
+        f"n_res={pex.n_res}, n_par_res={pex.n_par_res}, n_cap={pex.n_cap}, "
+        f"lvs_spice_path={pex.lvs_spice_path}"
     )
     print(
         f"  [Magic PEX | {cell_name}] Extracted {pex.spice_path} "
-        f"(R={pex.n_res}, C={pex.n_cap}, bleed={pex.n_float_bleed})"
+        f"(R={pex.n_res}, R_par={pex.n_par_res}, C={pex.n_cap}, bleed={pex.n_float_bleed})"
     )
+
+    netgen = analog.run_netgen_lvs(
+        pex.lvs_spice_path, klayout_spice, cell_name, resolved_dir / "netgen"
+    )
+    assert netgen.bulk_ok, (
+        f"Dual-extractor bulk terminal mismatch on {cell_name}: "
+        f"magic={sorted(set(netgen.magic_bulk_nodes))} vs "
+        f"klayout={sorted(set(netgen.klayout_bulk_nodes))} (expected {{'VSS'}})"
+    )
+    assert netgen.matched_uniquely, (
+        f"Netgen dual-extractor LVS (Magic vs KLayout) failed on {cell_name}:\n{netgen.report}"
+    )
+    print(
+        f"  [Dual-extractor | {cell_name}] Netgen LVS matched uniquely "
+        f"(Magic vs KLayout, bulk=VSS across {len(netgen.magic_bulk_nodes)} resistors)."
+    )
+
+    is_8bit_dac = width == BITS and not sum_res
     if is_8bit_dac:
-        _report_dac_corners(simulate_dac_corners(pex.spice_path), label_prefix="DAC PEX check")
+        kl_results = simulate_dac_corners(klayout_spice)
+        _report_dac_corners(kl_results, label_prefix="DAC KLayout")
+        pex_results = simulate_dac_corners(pex.spice_path)
+        _report_dac_corners(pex_results, label_prefix="DAC PEX check")
+        for r, delta in compare_dac_corners(pex_results, kl_results):
+            label = f"{cell_name} {r.corner}/{r.rcorner} {r.vdd:.1f}V {r.temp:.0f}C"
+            assert delta.ok, (
+                f"{label}: dual-extractor ΔINL failed "
+                f"(max|INL_Magic_PEX - INL_KLayout|={delta.max_delta_inl:.4f} LSB "
+                f">= {delta.limit_lsb:.2f} LSB at code={delta.worst_code})"
+            )
+            print(
+                f"  [Dual-extractor | {r.corner:7s}/{r.rcorner:11s} {r.vdd:.1f}V {r.temp:4.0f}C] "
+                f"256-code ΔINL OK: max|ΔINL|={delta.max_delta_inl:.4f} LSB "
+                f"(< {delta.limit_lsb:.2f} LSB, code={delta.worst_code}, "
+                f"KLayout={delta.ref_max_inl:.4f}, MagicPEX={delta.pex_max_inl:.4f})"
+            )
     return resolved_dir
 
 

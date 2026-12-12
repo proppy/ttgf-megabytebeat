@@ -364,19 +364,32 @@ def eval_tracks_24_adc8b(
         return eval_tracks_24(t, a, b, c, d)
     if adc_mode == 0b01:
         a8, b8, c8, d8 = p0 >> 3, p1 >> 3, p2 >> 3, p3 >> 3
+        sa, sb, sc, sd = p0 >> 4, p1 >> 4, p2 >> 4, p3 >> 4
         tracks = eval_tracks_24(t, a8, b8, c8, d8)
-        tracks[0] = the42melody(t, p0, c8)
+        # 8 full-8-bit mask/modulus/pattern tracks (u4 shift clamp on affected T0, T3, T5, T17, T21):
+        tracks[0] = the42melody(t, p0, sc)
         tracks[1] = fractaltrees(t, p0, p2 + 2)
-        tracks[3] = atunetoshare(t, a8, b8, p2)
-        ta, tb, tc = (t >> a8) & 0xFF, (t >> b8) & 0xFF, (t >> c8) & 0xFF
+        tracks[3] = atunetoshare(t, sa, sb, p2)
+        ta4, tb4, tc4 = (t >> sa) & 0xFF, (t >> sb) & 0xFF, (t >> sc) & 0xFF
+        ta5, tb5, tc5 = (t >> a8) & 0xFF, (t >> b8) & 0xFF, (t >> c8) & 0xFF
         t0 = t & 0xFF
-        tracks[5] = (t0 * ((ta | tb) & (p3 & tc))) & 0xFF
-        tracks[6] = (((t0 * (ta | tb)) & p3 & ta) ^ ((t0 & tc) | ((t >> 6) & 0xFF))) & 0xFF
+        tracks[5] = (t0 * ((ta4 | tb4) & (p3 & tc4))) & 0xFF
+        tracks[6] = (((t0 * (ta5 | tb5)) & p3 & ta5) ^ ((t0 & tc5) | ((t >> 6) & 0xFF))) & 0xFF
         pat32 = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)
         note = (pat32 >> ((t >> 9) & 30)) & 15
         tracks[8] = ((t0 * note) | ((t >> 8) & 0xFF)) & 0xFF
-        tracks[17] = (t0 * ((ta & tb) & (p3 & tc))) & 0xFF
-        tracks[21] = (t0 * ((ta | tb) & p3 & tc)) & 0xFF
+        tracks[17] = (t0 * ((ta4 & tb4) & (p3 & tc4))) & 0xFF
+        tracks[21] = (t0 * ((ta4 | tb4) & p3 & tc4)) & 0xFF
+        # Targeted u4 (0..15) shift clamp on the remaining 8 affected overflow/silenced tracks
+        # (non-shift multipliers/offsets/masks stay at full u5 0..31):
+        tracks[4] = sierpinskiharmony(t, a8, sb, c8, sd)
+        tracks[9] = street_surfer(t, sa, sb, sc, d8)
+        tracks[12] = crowd(t, sa, sb, sc, sd)
+        tracks[15] = child_swings(t, sa, b8, sc, d8)
+        tracks[18] = eight_bit_echo(t, sa, sb, sc, d8)
+        tracks[19] = hard_level(t, a8, b8, sc, sd)
+        tracks[20] = tejeez_1st(t, sa, sb, c8, sd)
+        tracks[22] = dmm_ramp(t, sa)
         return tracks
     if adc_mode == 0b10:
         lb = [a << 4, b << 4, c << 4, d << 4]
@@ -396,3 +409,70 @@ def select_side_dacs(pcm_24: list[int], side: int) -> list[int]:
     if side == 2:
         return pcm_24[16:24]
     return [pcm_24[23]] * 8
+
+
+# Variable grain-size table for ISHI-KAI `step_mode == 1` (samples @ 8 kHz; all multiples of 32).
+# Matching `GRAIN_SEL_DEFAULT` and `GRAIN_LENS` in `bytebeat/megabytebeat.x`.
+GRAIN_SEL_DEFAULT: int = 3
+GRAIN_LENS: tuple[int, ...] = (64, 96, 192, 256, 384, 768, 1280, 1792)
+
+
+def grain_len(grain_sel: int) -> int:
+    """Return the grain length in 8 kHz samples for 3-bit `grain_sel` (0..7)."""
+    return GRAIN_LENS[grain_sel & 0x7]
+
+
+def update_grain_sel(
+    grain_sel: int,
+    *,
+    grain_up_rising: bool = False,
+    grain_down_rising: bool = False,
+    grain_both_high: bool = False,
+) -> int:
+    """Update 3-bit saturating `grain_sel` (`0..7`), snapping to `3` when both inputs are high."""
+    sel = grain_sel & 0x7
+    if grain_both_high or (grain_up_rising and grain_down_rising):
+        return GRAIN_SEL_DEFAULT
+    if grain_up_rising:
+        return min(sel + 1, 7)
+    if grain_down_rising:
+        return max(sel - 1, 0)
+    return sel
+
+
+def advance_grain(
+    grain_base: int,
+    grain_off: int,
+    grain_sel: int,
+    *,
+    sample_tick: bool,
+    step_rising: bool,
+    step_mode: bool,
+    t_rst: bool,
+    grain_up_rising: bool = False,
+    grain_down_rising: bool = False,
+    grain_both_high: bool = False,
+) -> tuple[int, int, int]:
+    """Exact golden model matching `MegaBytebeatState::advance_grain` (`GRAIN_CTRL == true`)."""
+    next_sel = update_grain_sel(
+        grain_sel,
+        grain_up_rising=grain_up_rising,
+        grain_down_rising=grain_down_rising,
+        grain_both_high=grain_both_high,
+    )
+    length = grain_len(next_sel)
+    base = grain_base & 0xFFFFFFFF
+    off = grain_off & 0x7FF
+    t_eff = (base + off) & 0xFFFFFFFF
+
+    if t_rst:
+        return (0, 0, next_sel)
+    if step_mode:
+        if step_rising:
+            return ((base + length) & 0xFFFFFFFF, 0, next_sel)
+        if sample_tick:
+            next_off = 0 if (off + 1) >= length else (off + 1)
+            return (base, next_off, next_sel)
+        next_off = 0 if off >= length else off
+        return (base, next_off, next_sel)
+    return ((t_eff + (1 if sample_tick else 0)) & 0xFFFFFFFF, 0, next_sel)

@@ -10,11 +10,11 @@ runs:
     - name: Setup Magic
       uses: ./.github/actions/setup-magic
 
-    - name: Install ngspice
+    - name: Install ngspice & netgen-lvs
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y ngspice
+        sudo apt-get install -y ngspice netgen-lvs
 
     - name: Setup GF180MCU PDK
       uses: TinyTapeout/ciel-action@v1

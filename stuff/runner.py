@@ -263,7 +263,16 @@ def validate_sdf_config(
     sdf_file: str,
     sdf_timing: str,
 ) -> tuple[Path | None, str | None]:
-    """Validate `SDF_FILE` and `SDF_TIMING` before invoking the simulator."""
+    """Validate `SDF_FILE` and `SDF_TIMING` before invoking the simulator.
+
+    Note on Icarus Verilog 12.0 `-gspecify` limitations:
+    Icarus 12.0 annotates unconditional cell `IOPATH` delays rounded to integer 1 ns,
+    while ignoring `INTERCONNECT` delays, `TIMINGCHECK` (`$setup`/`$hold`/`$width`),
+    and edge-sensitive `ifnone` cell specify paths. Consequently, SDF GL runs serve as
+    a sanity check for functional gate-level activity under non-zero cell delays, while
+    LibreLane OpenSTA 9-corner static timing analysis (`final/metrics.json`) is the
+    authoritative signoff gate for interconnect delay, slew, cap, and setup/hold closure.
+    """
     if not sdf_file:
         return None, None
     if not gates:
@@ -350,18 +359,18 @@ def resolve_variant_sources(
         gl_sources = [
             primitives_v,
             stdcells_v,
-            ADC_DIR / "r2r_ladder_4bit_sum.v",
+            ADC_DIR / "sc_adc_ramp_1ch_4b.v",
             DAC_DIR / "r2r_ladder_8bit.v",
         ]
         if variant.name == "ishikai":
-            gl_sources.append(ADC_DIR / "r2r_ladder_8bit_sum.v")
+            gl_sources.append(ADC_DIR / "sc_adc_ramp_1ch_8b.v")
         gl_sources.extend([gl_netlist, tb_v])
         sources.extend(gl_sources)
         return sources, (gl_netlist.resolve(),)
 
     common = [
+        STUFF_DIR / "xls_fifo_wrapper.v",
         ADC_DIR / "sc_adc_ramp_1ch_4b.v",
-        ADC_DIR / "r2r_ladder_4bit_sum.v",
         DAC_DIR / "sc_r2r_dac_8bit.v",
         DAC_DIR / "r2r_ladder_8bit.v",
     ]
@@ -398,7 +407,6 @@ def resolve_variant_sources(
                 adc8_v,
                 core_rtl,
                 ADC_DIR / "sc_adc_ramp_1ch_8b.v",
-                ADC_DIR / "r2r_ladder_8bit_sum.v",
                 *common,
             ]
         )

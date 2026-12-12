@@ -43,7 +43,9 @@ module test_cosim_tb (
     output wire [7:0] dac_d_4,
     output wire [7:0] dac_d_5,
     output wire [7:0] dac_d_6,
-    output wire [7:0] dac_d_7
+    output wire [7:0] dac_d_7,
+    output wire       dbg_gclk,
+    output wire       dbg_gclk_adc
 );
     // Instantiate the real 4x 4b ADC + 4x 8b ADC + 8x 8b DAC ISHI-KAI macro
     // (`ishikai/megabytebeat_macro.sv`), driving SPICE comparator outputs onto
@@ -59,6 +61,8 @@ module test_cosim_tb (
         .step_in    (bpm_in),
         .step_mode  (1'b0),
         .t_reset    (1'b0),
+        .grain_up   (1'b0),
+        .grain_down (1'b0),
         .side       (2'b00),
         .adc_mode   ({adc_mode_1, adc_mode_0}),
         .ua         (ua),
@@ -196,10 +200,12 @@ module test_cosim_tb (
         end
     end
 
-    assign dbg_p0 = held_params_8b[7:0];
-    assign dbg_p1 = held_params_8b[15:8];
-    assign dbg_p2 = held_params_8b[23:16];
-    assign dbg_p3 = held_params_8b[31:24];
+    assign dbg_p0       = held_params_8b[7:0];
+    assign dbg_p1       = held_params_8b[15:8];
+    assign dbg_p2       = held_params_8b[23:16];
+    assign dbg_p3       = held_params_8b[31:24];
+    assign dbg_gclk     = u_dut.gclk;
+    assign dbg_gclk_adc = u_dut.gclk_adc;
 endmodule
 
 `default_nettype wire

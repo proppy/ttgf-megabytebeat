@@ -1,8 +1,8 @@
 # ttgf-megabytebeat
 
-Mixed-signal GF180MCU bytebeat synthesizer organized by block (`adc/`, `dac/`, `bytebeat/`, shared substrate `stuff/` incl. `input_sync.v`) with two tapeout targets:
-- **Tiny Tapeout (`ttgf/`, `src -> ttgf` symlink, `gds.yaml`)**: 2×2 analog tile, 3.3 V (`gf180mcu_fd_sc_mcu7t5v0` / `gf180mcu_3v3` XLS model), 5 tracks, 2× 8-bit R-2R DACs, 4× 4-bit ramp ADCs, `stuff/input_sync.v` 2-FF CDC on transport/pico inputs (taped-out revision is tagged; `src -> ttgf` symlink is required by TT precheck/docs).
-- **ISHI-KAI (`ishikai/`, `ishikai.yaml`)**: 0.5×1 macro (`megabytebeat_macro`), 5.0 V `VDD_BB` (`gf180mcu_5v0` XLS model), 24 tracks across 4 LP banks, 8× simultaneous 8-bit R-2R DACs, 4× 4b + 4× 8b ramp ADCs, `ishikai/clk_div.x` 8.000 MHz `/25` & `/250` ICG divider, `stuff/input_sync.v` CDC.
+Mixed-signal GF180MCU bytebeat synthesizer organized by block (`adc/`, `dac/`, `bytebeat/`, shared substrate `stuff/` incl. `input_sync.v` & zero-FF `xls_fifo_wrapper.v`) with two tapeout targets:
+- **Tiny Tapeout (`ttgf/`, `src -> ttgf` symlink, `gds.yaml`)**: 2×2 analog tile, 3.3 V (`gf180mcu_fd_sc_mcu7t5v0` / `gf180mcu_3v3` XLS model), 5 tracks, 2× 8-bit R-2R DACs, 4× self-contained `sc_adc_ramp_1ch_4b` ramp ADCs, `stuff/input_sync.v` 2-FF CDC on transport/pico inputs (taped-out revision is tagged; `src -> ttgf` symlink is required by TT precheck/docs).
+- **ISHI-KAI (`ishikai/`, `ishikai.yaml`)**: 0.5×1 macro (`megabytebeat_macro`), 5.0 V `VDD_BB` (`gf180mcu_5v0` XLS model), 24 tracks across 4 LP banks, 8× simultaneous 8-bit R-2R DACs, 4× `sc_adc_ramp_1ch_4b` + 4× `sc_adc_ramp_1ch_8b` ramp ADCs, `ishikai/clk_div.x` 8.000 MHz `/25` & `/250` ICG divider, `grain_up`/`grain_down` variable grain-size control, `stuff/input_sync.v` CDC.
 
 ## Repo-wide invariants
 - **Hand-written HDL only**: Never generate `.x` or top-level `.v`/`.sv` wrappers from Python — refactor existing DSLX/Verilog directly. Python is strictly for analog macro generators, PDK/EDA wrappers, PnR config orchestration, and verification.

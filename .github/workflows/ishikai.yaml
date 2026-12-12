@@ -25,6 +25,7 @@ concurrency:
 jobs:
   macro:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
@@ -104,10 +105,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice and Icarus Verilog
+      - name: Install ngspice, netgen-lvs & iverilog
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice iverilog
+          sudo apt-get install -y ngspice netgen-lvs iverilog
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -130,7 +131,7 @@ jobs:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
         run: uv run pytest -v ishikai/test_ishikai_contracts.py ishikai/test_chip_top_smoke.py
 
-      - name: Build & verify passive ADC/DAC macros & generate ISHI-KAI config
+      - name: Build & verify ADC/DAC macros & generate ISHI-KAI config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk_analog
         run: |
@@ -138,6 +139,20 @@ jobs:
             --verilog gen/ishikai/megabytebeat.v \
             --adc8-verilog gen/ishikai/adc_ramp_8b.v \
             --out gen/ishikai_config.yaml
+
+      - name: Run ISHI-KAI pre-PnR closed-loop Eurorack & 8 MHz ClkDiv250 co-sim (w/o SPEF, Magic PEX)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk_analog
+          COSIM_CORE_RTL: gen/ishikai/megabytebeat.v
+          COSIM_ADC8_RTL: gen/ishikai/adc_ramp_8b.v
+          COSIM_CLK_DIV_RTL: gen/ishikai/clk_div.v
+          SPEF_FILE: "0"
+          COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
+          COSIM_ADC8_IN_NETS: ua[12],ua[13],ua[14],ua[15]
+        run: |
+          uv run pytest ishikai/test_ishikai_ngspice.py \
+            --junitxml=gen/results_ishikai_ngspice_prepnr.xml \
+            -v
 
       - name: Harden megabytebeat_macro (LibreLane Classic, VDD_BB, 4x 4b + 4x 8b ADC + 8x DAC, 8.000 MHz /25 /250)
         env:
@@ -163,6 +178,39 @@ jobs:
           uv run python -m adc --bits 8 --check-spef ishikai/final/spef --channels 4 --in-nets ua[12],ua[13],ua[14],ua[15]
           uv run python -m dac --check-spef ishikai/final/spef --channels 8 --out-nets ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
 
+      - name: Formal equivalence check (Kepler Formal post-PnR LEC & clk_div/input_sync RTL-to-Gate SEC)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run python -m stuff.formal lec \
+            --target ishikai \
+            --runs-dir gen/runs \
+            --impl ishikai/final/nl/megabytebeat_macro.nl.v \
+            --impl ishikai/final/pnl/megabytebeat_macro.pnl.v \
+            --macro-lib gen/adc/sc_adc_ramp_1ch_4b.lib \
+            --macro-lib gen/adc/sc_adc_ramp_1ch_8b.lib \
+            --macro-lib gen/dac/r2r_ladder_8bit.lib \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top clk_div \
+            --rtl gen/ishikai/clk_div.v \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset reset:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=0 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
       - name: Stage and validate drop-in bundle
         run: |
           uv run python -m ishikai.stage_bundle \
@@ -174,15 +222,28 @@ jobs:
 
       - name: Run mock chip_top drop-in bundle integration smoke test
         env:
-          ISHIKAI_BUNDLE_DIR: ishikai/bundle
           PDK_ROOT: ${{ runner.temp }}/pdk
-        run: uv run pytest ishikai/test_chip_top_smoke.py -v
+          ISHIKAI_BUNDLE_DIR: ishikai/bundle
+        run: |
+          uv run pytest -v ishikai/test_chip_top_smoke.py
 
       - name: Upload ISHI-KAI macro bundle artifact
         uses: actions/upload-artifact@v7
         with:
           name: ishikai-megabytebeat-macro
           path: ishikai/bundle
+
+      - name: Upload LibreLane signoff reports (STA, IR-drop CSVs, Netgen LVS)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-signoff-reports
+          if-no-files-found: warn
+          path: |
+            gen/runs/*/reports/**
+            gen/runs/*/*-openroad-stapostpnr/**/*.rpt
+            gen/runs/*/*-openroad-irdropreport/net-*.csv
+            gen/runs/*/*-netgen-lvs/reports/*
 
       - name: Upload post-PnR artifacts for parallel GL, AMS & Eurorack co-sim jobs
         uses: actions/upload-artifact@v7
@@ -192,11 +253,12 @@ jobs:
             gen/ishikai/megabytebeat.v
             gen/ishikai/clk_div.v
             gen/ishikai/adc_ramp_8b.v
-            gen/adc/r2r_ladder_4bit_sum.spice
-            gen/adc/r2r_ladder_4bit_sum.pex.spice
-            gen/adc/r2r_ladder_8bit_sum.spice
-            gen/adc/r2r_ladder_8bit_sum.pex.spice
+            gen/adc/sc_adc_ramp_1ch_4b.spice
+            gen/adc/sc_adc_ramp_1ch_4b.pex.spice
+            gen/adc/sc_adc_ramp_1ch_8b.spice
+            gen/adc/sc_adc_ramp_1ch_8b.pex.spice
             gen/dac/r2r_ladder_8bit.spice
+            gen/dac/r2r_ladder_8bit.lvs.spice
             gen/dac/r2r_ladder_8bit.pex.spice
             ishikai/final/nl/megabytebeat_macro.nl.v
             ishikai/final/pnl/megabytebeat_macro.pnl.v
@@ -207,6 +269,7 @@ jobs:
   gl_test:
     needs: macro
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
@@ -264,7 +327,7 @@ jobs:
           GL_NETLIST: ishikai/final/pnl/megabytebeat_macro.pnl.v
         run: |
           uv run pytest ishikai/test_ishikai_cocotb.py \
-            -k "reset or mixed_signal or ties_and_div250" \
+            -k "reset or mixed_signal or transport or ties_and_div250 or sides_and_dmm or grain_size or adc8b or adc_hysteresis" \
             --junitxml=gen/results_ishikai_gl_icarus.xml \
             -v
           SDF_FILE="$PWD/ishikai/final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf" \
@@ -289,6 +352,7 @@ jobs:
   ams_test:
     needs: macro
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
@@ -353,6 +417,7 @@ jobs:
   cosim_test:
     needs: macro
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
@@ -387,11 +452,12 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
-      - name: Run closed-loop Eurorack co-sim with post-PnR SPEF + Magic PEX (4x 4b + 4x 8b ADC + 8x DAC)
+      - name: Run closed-loop Eurorack & 8 MHz ClkDiv250 co-sim with post-PnR SPEF + Magic PEX (4x 4b + 4x 8b ADC + 8x DAC)
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
           COSIM_CORE_RTL: gen/ishikai/megabytebeat.v
           COSIM_ADC8_RTL: gen/ishikai/adc_ramp_8b.v
+          COSIM_CLK_DIV_RTL: gen/ishikai/clk_div.v
           SPEF_FILE: ishikai/final/spef
           COSIM_OUT_NETS: ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]
           COSIM_ADC8_IN_NETS: ua[12],ua[13],ua[14],ua[15]
@@ -399,6 +465,13 @@ jobs:
           uv run pytest ishikai/test_ishikai_ngspice.py \
             --junitxml=gen/results_ishikai_ngspice.xml \
             -v
+
+      - name: Upload ISHI-KAI co-sim WAV verification outputs
+        if: success() || failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ishikai-cosim-wav-outputs
+          path: gen/output/ishikai_cosim
 
       - name: Test Summary
         if: always()

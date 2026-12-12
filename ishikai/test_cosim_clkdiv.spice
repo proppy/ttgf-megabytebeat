@@ -1,0 +1,48 @@
+* 8.000 MHz Real XLS `ClkDiv250` + `u_icg`/`u_icg_adc` 69 us Cadence, Stagger & Flush Co-Simulation
+* Reuses the compiled real-XLS `gen/ishikai/clk_div.v` (`ClkDiv250`) `d_cosim` `.so` across 552
+* cycles (69 us = >2 full /250 31.25 us periods and 20 /25 3.125 us periods + ena 1->0 flush).
+* Physical 8.000 MHz `R_CLK_PROT` + transistor-level `XPAD_CLK` (`gf180mcu_fd_io__in_s`) fidelity
+* is verified on the exact same `.so` in `ishikai/test_cosim_xpad_clk.spice`.
+.temp 27
+.option klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
+
+.include env.spice
+.include d_cosim_inst.spice
+
+VSUP vdd_pcb 0 5.0
+VGND vss_pcb 0 0.0
+R_BOND_VDD vdd_pcb vdd_core 0.15
+R_BOND_VSS vss_pcb vss_core 0.15
+C_ONCHIP_DECAP vdd_core vss_core 100p
+V_IO_VDD vdd_io 0 5.0
+V_IO_VSS vss_io 0 0.0
+
+* 8.000 MHz core clock (T = 125 ns, 50% duty, matching XPAD_CLK output slew)
+V_CLK clk_core 0 PULSE(0 5.0 62.5n 2n 2n 60.5n 125n)
+
+* Active-low synchronous reset (held low 0..0.5us, released high at 0.55us) and enable
+* (active 0..63.5us, disabled at 63.55us -> 2-FF ena_s0/s1 + 1 flush pulse + quiet through 69.0us).
+V_RST rst_n_core 0 PWL(0 0.0  0.5u 0.0  0.55u 5.0)
+V_ENA ena_core   0 PWL(0 5.0  63.5u 5.0  63.55u 0.0)
+
+* Tie static unused control/comparator inputs cleanly to 0 V
+V_MODE0 adc_mode_0_core 0 0.0
+V_MODE1 adc_mode_1_core 0 0.0
+V_BPM bpm_core 0 0.0
+V_CMP0 cmp_a_0 0 0.0
+V_CMP1 cmp_a_1 0 0.0
+V_CMP2 cmp_a_2 0 0.0
+V_CMP3 cmp_a_3 0 0.0
+V_CMP8_0 cmp8_a_0 0 0.0
+V_CMP8_1 cmp8_a_1 0 0.0
+V_CMP8_2 cmp8_a_2 0 0.0
+V_CMP8_3 cmp8_a_3 0 0.0
+
+.save v(clk_core) v(rst_n_core) v(ena_core) v(a_dbg_gclk) v(a_dbg_gclk_adc) v(vdd_core) v(vss_core)
+
+.control
+tran 25n 69u
+wrdata test_cosim_clkdiv.dat v(clk_core) v(rst_n_core) v(ena_core) v(a_dbg_gclk) v(a_dbg_gclk_adc) v(vdd_core) v(vss_core)
+quit
+.endc
+.end

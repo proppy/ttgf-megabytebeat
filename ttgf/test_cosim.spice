@@ -1,0 +1,87 @@
+* Tiny Tapeout (3.3 V) Mixed-Signal Closed-Loop Co-Simulation with TT Analog Mux (`ua[5:0]`)
+* Expects env.spice (PDK models, canonical 4b ADC + 8b DAC subckts with optional post-PnR SPEF RC,
+* cv_r_src / tt_mux_r_adc / tt_mux_r_dac / tt_mux_c_pf params) and d_cosim_inst.spice in CWD.
+.temp 27
+.option klu method=trap reltol=1e-3 vntol=1e-4 abstol=1e-9
+
+.include env.spice
+.include d_cosim_inst.spice
+
+* Shared 3.30 V Tiny Tapeout supply + lumped bondwire/tile power resistance (0.15 ohm on VDD & VSS)
+VSUP vdd_pcb 0 3.3
+VGND vss_pcb 0 0.0
+R_BOND_VDD vdd_pcb vdd_core 0.15
+R_BOND_VSS vss_pcb vss_core 0.15
+C_ONCHIP_DECAP vdd_core vss_core 100p
+
+* Direct 32.000 kHz core clock (T = 31.25 us -> 2.000 kHz 4-bit ADC refresh & exact 8000.000 Hz audio)
+V_CLK clk_core 0 PULSE(0 3.3 15u 20n 20n 15.625u 31.25u)
+
+* Active-low reset held 0..50us (reset standby check @ 45us), then released HIGH (3.3 V)
+V_RST rst_n_core 0 PWL(0 0.0  50u 0.0  50.1u 3.3)
+
+* Project enable: active 0..2120us, dropped LOW at 2120.2us (ena=0 combinational clamp check @ 2200us
+* with live CVs and quiescent standby current check @ 2320us after CVs return to 0 V)
+V_ENA ena_core 0 PWL(0 3.3  2120u 3.3  2120.2u 0.0)
+
+* Normal playback: dac0_sel=0 (the42melody), dac1_sel=2 (untitled -> full-scale 0..255 step), free-run
+V_STEP_IN   step_in_core   0 0.0
+V_STEP_MODE step_mode_core 0 0.0
+V_T_RESET   t_reset_core   0 0.0
+V_D0S0 dac0_sel_0_core 0 0.0
+V_D0S1 dac0_sel_1_core 0 0.0
+V_D0S2 dac0_sel_2_core 0 0.0
+V_D1S0 dac1_sel_0_core 0 0.0
+V_D1S1 dac1_sel_1_core 0 3.3
+V_D1S2 dac1_sel_2_core 0 0.0
+
+* 4x 0..3.3 V Potentiometer/CV Inputs -> Tiny Tapeout analog mux (R_on = 400 ohm, C_pad = 10 pF) -> ua[3:0]
+*   - Sweep 1 & Sweep 2 (0..1080us): CV = [1.05V (5), 0.13V (1), 0.33V (2), 0.52V (3)]
+*   - Mid-run step at t=1080us:      CV0 fixed at 1.05V (5) while CV1..3 step to [2.05V (10), 0.85V (4), 3.20V (15)]
+*   - Standby leakage window (>2230us): CVs return to 0 V so aoi21_1 has zero mid-rail crowbar
+V_CV0 cv_0 0 PWL(0 1.05  2220u 1.05  2225u 0.00)
+V_CV1 cv_1 0 PWL(0 0.13  1080u 0.13  1080.2u 2.05  2220u 2.05  2225u 0.00)
+V_CV2 cv_2 0 PWL(0 0.33  1080u 0.33  1080.2u 0.85  2220u 0.85  2225u 0.00)
+V_CV3 cv_3 0 PWL(0 0.52  1080u 0.52  1080.2u 3.20  2220u 3.20  2225u 0.00)
+R_CV0 cv_0 pad_adc_0 {cv_r_src}
+R_CV1 cv_1 pad_adc_1 {cv_r_src}
+R_CV2 cv_2 pad_adc_2 {cv_r_src}
+R_CV3 cv_3 pad_adc_3 {cv_r_src}
+
+* Tiny Tapeout analog mux transmission-gate RC on ua[3:0]
+R_MUX_ADC0 pad_adc_0 ua_adc_0 {tt_mux_r_adc}
+C_MUX_ADC0 ua_adc_0  vss_core {tt_mux_c_pf}
+R_MUX_ADC1 pad_adc_1 ua_adc_1 {tt_mux_r_adc}
+C_MUX_ADC1 ua_adc_1  vss_core {tt_mux_c_pf}
+R_MUX_ADC2 pad_adc_2 ua_adc_2 {tt_mux_r_adc}
+C_MUX_ADC2 ua_adc_2  vss_core {tt_mux_c_pf}
+R_MUX_ADC3 pad_adc_3 ua_adc_3 {tt_mux_r_adc}
+C_MUX_ADC3 ua_adc_3  vss_core {tt_mux_c_pf}
+
+XADC0 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 ua_adc_0 cmp_a_0 sc_adc_ramp_1ch_4b_ch0
+XADC1 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 ua_adc_1 cmp_a_1 sc_adc_ramp_1ch_4b_ch1
+XADC2 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 ua_adc_2 cmp_a_2 sc_adc_ramp_1ch_4b_ch2
+XADC3 vdd_core vss_core a_adc_step_3 a_adc_step_2 a_adc_step_1 a_adc_step_0 ua_adc_3 cmp_a_3 sc_adc_ramp_1ch_4b_ch3
+
+* 2x 8-bit R-2R DACs -> Tiny Tapeout analog mux (R_on = 500 ohm, C_pad = 10 pF) -> 100k || 100p line-in load
+XDAC0 vdd_core vss_core a_dac_d_0_7 a_dac_d_0_6 a_dac_d_0_5 a_dac_d_0_4 a_dac_d_0_3 a_dac_d_0_2 a_dac_d_0_1 a_dac_d_0_0 ua_dac_0 sc_r2r_dac_8bit_ch0
+XDAC1 vdd_core vss_core a_dac_d_1_7 a_dac_d_1_6 a_dac_d_1_5 a_dac_d_1_4 a_dac_d_1_3 a_dac_d_1_2 a_dac_d_1_1 a_dac_d_1_0 ua_dac_1 sc_r2r_dac_8bit_ch1
+
+R_MUX_DAC0 ua_dac_0  pad_dac_0 {tt_mux_r_dac}
+C_MUX_DAC0 pad_dac_0 vss_core  {tt_mux_c_pf}
+C_LOAD0    pad_dac_0 0         100p
+R_LOAD0    pad_dac_0 0         100k
+
+R_MUX_DAC1 ua_dac_1  pad_dac_1 {tt_mux_r_dac}
+C_MUX_DAC1 pad_dac_1 vss_core  {tt_mux_c_pf}
+C_LOAD1    pad_dac_1 0         100p
+R_LOAD1    pad_dac_1 0         100k
+
+.save v(vdd_core) v(vss_core) i(VSUP) v(a_dbg_sample_tick) v(a_uio_oe_any) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(pad_dac_0) v(pad_dac_1) v(a_uo_out_7) v(a_uo_out_6) v(a_uo_out_5) v(a_uo_out_4) v(a_uo_out_3) v(a_uo_out_2) v(a_uo_out_1) v(a_uo_out_0)
+
+.control
+tran 1u 2350u
+wrdata test_ttgf_cosim.dat v(vdd_core) v(vss_core) i(VSUP) v(a_dbg_sample_tick) v(a_uio_oe_any) v(a_dbg_a_3) v(a_dbg_a_2) v(a_dbg_a_1) v(a_dbg_a_0) v(a_dbg_b_3) v(a_dbg_b_2) v(a_dbg_b_1) v(a_dbg_b_0) v(a_dbg_c_3) v(a_dbg_c_2) v(a_dbg_c_1) v(a_dbg_c_0) v(a_dbg_d_3) v(a_dbg_d_2) v(a_dbg_d_1) v(a_dbg_d_0) v(pad_dac_0) v(pad_dac_1) v(a_uo_out_7) v(a_uo_out_6) v(a_uo_out_5) v(a_uo_out_4) v(a_uo_out_3) v(a_uo_out_2) v(a_uo_out_1) v(a_uo_out_0)
+quit
+.endc
+.end

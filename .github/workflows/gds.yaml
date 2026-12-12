@@ -66,10 +66,10 @@ jobs:
       - name: Setup Verilator
         uses: ./.github/actions/setup-verilator
 
-      - name: Install ngspice
+      - name: Install ngspice & netgen-lvs
         run: |
           sudo apt-get update
-          sudo apt-get install -y ngspice
+          sudo apt-get install -y ngspice netgen-lvs
 
       - name: Setup uv & Python 3.12
         uses: astral-sh/setup-uv@v5
@@ -87,7 +87,7 @@ jobs:
             --junitxml=gen/results_tt_rtl.xml \
             -v
 
-      - name: Build & verify passive ADC/DAC macros & harden 2x2 analog tile
+      - name: Build & verify ADC/DAC macros & generate TT config
         env:
           PDK_ROOT: ${{ runner.temp }}/pdk
         run: |
@@ -99,6 +99,21 @@ jobs:
             --verilog gen/ttgf/megabytebeat.sv \
             --def-template gen/tt_analog_2x2.def \
             --out gen/tt_config.json
+
+      - name: Run TT pre-PnR 3.3 V closed-loop ngspice d_cosim (w/o SPEF, Magic PEX)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          TT_CORE_RTL: gen/ttgf/megabytebeat.sv
+          SPEF_FILE: "0"
+        run: |
+          uv run pytest ttgf/test_ttgf_ngspice.py \
+            --junitxml=gen/results_tt_ngspice_prepnr.xml \
+            -v
+
+      - name: Harden 2x2 analog tile (LibreLane) & verify post-PnR SPEF/metrics
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
           uv run librelane \
             -m "$PDK_ROOT" \
             -m "$PWD" \
@@ -114,22 +129,75 @@ jobs:
           uv run python -m adc --check-spef gen/final/spef
           uv run python -c '
           import json
+          from pathlib import Path
+          from stuff import chip
+          cfg = json.load(open("gen/tt_config.json"))
+          vsrc = cfg.get("VSRC_LOC_FILES") or {}
+          assert set(vsrc) == {"VPWR", "VGND"}, f"Missing VSRC_LOC_FILES: {vsrc}"
           m = json.load(open("gen/final/metrics.json"))
           for p in ("design__max_slew_violation__count", "design__max_cap_violation__count"):
               vals = {k: v for k, v in m.items() if (k == p or k.startswith(p + "__corner:")) and v is not None}
               assert vals and max(vals.values()) == 0, f"{p} non-zero: {vals}"
               print(f"{p}: 0 across {len(vals)} entries")
+          ir_failures = chip.validate_ir_drop_metrics(m, nets=("VPWR", "VGND"), max_drop_v=0.15)
+          assert not ir_failures, "; ".join(ir_failures)
+          vpwr_drop = chip.get_net_ir_drop_worst(m, "VPWR")
+          vgnd_drop = chip.get_net_ir_drop_worst(m, "VGND")
+          print(f"Static IR drop (calibrated VSRC): VPWR={vpwr_drop * 1e3:.3f} mV, VGND={vgnd_drop * 1e3:.3f} mV")
+          _, decap_pf = chip.parse_netlist_fillcap_decap_pf(Path("gen/final/pnl/tt_um_proppy_megabytebeat.pnl.v"))
+          min_decap = chip.calibrated_pdn_profile("tinytapeout")["min_decap_pf"]
+          assert decap_pf >= min_decap, f"TT on-chip decap {decap_pf:.2f} pF < {min_decap:.1f} pF"
+          print(f"On-chip fillcap decap: {decap_pf:.2f} pF (>= {min_decap:.1f} pF)")
           '
 
-      - name: Upload passive ADC/DAC SPICE, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS co-sim & SDF sim
+      - name: Formal equivalence check (Kepler Formal post-PnR LEC & input_sync RTL-to-Gate SEC)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+        run: |
+          uv run python -m stuff.formal lec \
+            --target tinytapeout \
+            --runs-dir gen/runs \
+            --impl gen/final/nl/tt_um_proppy_megabytebeat.nl.v \
+            --impl gen/final/pnl/tt_um_proppy_megabytebeat.pnl.v \
+            --macro-lib gen/adc/sc_adc_ramp_1ch_4b.lib \
+            --macro-lib gen/dac/r2r_ladder_8bit.lib \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_3v30.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          uv run python -m stuff.formal sec \
+            --top input_sync \
+            --rtl stuff/input_sync.v \
+            --param PULSE_STRETCH=0 \
+            --pdk-lib-name gf180mcu_fd_sc_mcu7t5v0__tt_025C_3v30.lib \
+            --reset rst:high \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload LibreLane signoff reports (STA, IR-drop CSVs, Netgen LVS)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tt-signoff-reports
+          if-no-files-found: warn
+          path: |
+            gen/runs/*/reports/**
+            gen/runs/*/*-openroad-stapostpnr/**/*.rpt
+            gen/runs/*/*-openroad-irdropreport/net-*.csv
+            gen/runs/*/*-netgen-lvs/reports/*
+
+      - name: Upload ADC/DAC SPICE, XLS RTL, Magic PEX, post-PnR SPEF & worst-corner SDF for GL AMS, SDF & d_cosim
         uses: actions/upload-artifact@v7
         with:
           name: dac-spice
           path: |
+            gen/ttgf/megabytebeat.sv
             gen/dac/r2r_ladder_8bit.spice
             gen/dac/r2r_ladder_8bit.pex.spice
-            gen/adc/r2r_ladder_4bit_sum.spice
-            gen/adc/r2r_ladder_4bit_sum.pex.spice
+            gen/adc/sc_adc_ramp_1ch_4b.spice
+            gen/adc/sc_adc_ramp_1ch_4b.pex.spice
             gen/final/spef/**/*.spef
             gen/final/sdf/max_ss_125C_3v00/*.sdf
             gen/final/sdf/min_ff_n40C_3v60/*.sdf
@@ -206,7 +274,7 @@ jobs:
           GATES=yes SIM=icarus uv run pytest \
             ttgf/test_ttgf_cocotb.py \
             ttgf/test_ttgf_cocotb_extams.py \
-            -k "reset or mixed_signal or mode5 or mode6 or mode7 or ui_dac_mux" \
+            -k "reset or mixed_signal or transport or mode5 or mode6 or mode7 or ui_dac_mux or char_mode" \
             --junitxml=gen/results_gl_icarus.xml \
             -v
           AMS_NGSPICE=0 GATES=yes SIM=icarus \
@@ -223,7 +291,9 @@ jobs:
             -k "reset or mixed_signal" \
             --junitxml=gen/results_gl_sdf_min.xml \
             -v
-          GATES=yes SIM=verilator uv run pytest ttgf/ \
+          GATES=yes SIM=verilator uv run pytest \
+            ttgf/test_ttgf_cocotb.py \
+            ttgf/test_ttgf_cocotb_extams.py \
             --junitxml=gen/results.xml \
             -v
 
@@ -243,6 +313,60 @@ jobs:
         uses: test-summary/action@v2.6
         with:
           paths: gen/results*.xml
+
+  cosim_test:
+    needs: gds
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Download ADC/DAC SPICE, XLS RTL & post-PnR SPEF
+        uses: actions/download-artifact@v7
+        with:
+          name: dac-spice
+          path: gen
+
+      - name: Setup GF180MCU PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: gf180mcuD
+          pdk_version: 0fe599b2afb6708d281543108caf8310912f54af
+          pdk_root: ${{ runner.temp }}/pdk
+
+      - name: Setup Verilator
+        uses: ./.github/actions/setup-verilator
+
+      - name: Install ngspice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ngspice
+
+      - name: Setup uv & Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Run TT post-PnR 3.3 V closed-loop ngspice d_cosim (post-PnR SPEF + Magic PEX)
+        env:
+          PDK_ROOT: ${{ runner.temp }}/pdk
+          TT_CORE_RTL: gen/ttgf/megabytebeat.sv
+          SPEF_FILE: gen/final/spef
+        run: |
+          uv run pytest ttgf/test_ttgf_ngspice.py \
+            --junitxml=gen/results_tt_ngspice.xml \
+            -v
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: "gen/results*.xml"
 
   viewer:
     needs: gds

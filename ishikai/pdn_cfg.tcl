@@ -101,3 +101,17 @@ if { $::env(PDN_CORE_RING) == 1 } {
         -core_offset "$::env(PDN_CORE_RING_VOFFSET) $::env(PDN_CORE_RING_HOFFSET)" \
         {*}$arg_list
 }
+
+# Connect self-contained active ADC macros' horizontal Metal3 VDD/VSS stripes to the
+# top-level vertical Metal4 PDN grid (leaving pure-passive r2r_ladder_8bit DACs untouched).
+define_pdn_grid \
+    -macro \
+    -name adc_macro \
+    -cells "sc_adc_ramp_1ch_4b sc_adc_ramp_1ch_8b" \
+    -starts_with POWER \
+    -halo "$::env(PDN_HORIZONTAL_HALO) $::env(PDN_VERTICAL_HALO)"
+
+add_pdn_connect \
+    -grid adc_macro \
+    -layers "Metal3 $::env(PDN_VERTICAL_LAYER)"
+

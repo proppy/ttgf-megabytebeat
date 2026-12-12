@@ -288,9 +288,9 @@ def test_adc8_mc_defaults_and_resistor_mismatch_26_fingers(tmp_path: Path):
     assert sig.parameters["bits"].default == 4
     assert sig.parameters["include_global"].default is False
 
-    s, cell, pins = adc.build_adc(bits=8, name="r2r_ladder_8bit_sum_mc")
-    spice_path = tmp_path / "r2r_ladder_8bit_sum_mc.spice"
-    spice_path.write_text(analog.export_spice(s.netlist(), cell.name, pins=pins), encoding="utf-8")
+    spice_text, cell, _ = adc.build_adc(bits=8, name="sc_adc_ramp_1ch_8b_mc")
+    spice_path = tmp_path / f"{cell.name}.spice"
+    spice_path.write_text(spice_text, encoding="utf-8")
     ng_text = analog.spice_to_ngspice(spice_path)
     perturbed, count = analog.inject_resistor_mismatch(ng_text, random.Random(101))
     assert count == 26
@@ -341,7 +341,7 @@ def test_adc8_fet_mismatch_3stage_comparator_and_drivers():
     # When the GF180MCU PDK stdcell SPICE is installed, verify exact 82-FET count on real subcircuits.
     _, _, sc_pdk = gf180.ngspice_pdk_files()
     if sc_pdk.is_file():
-        subset = adc.macro._extract_sc_subckts(
+        subset = gf180.extract_sc_subckts(
             sc_pdk.read_text(encoding="utf-8"), adc.ADC_8B_TARGET_CELLS
         )
         _, real_count = analog.inject_fet_mismatch(
@@ -439,3 +439,54 @@ def test_verify_rejects_unsupported_bits_before_tool_checks():
     """Verify adc.verify rejects unsupported resolutions before invoking native tool checks."""
     with pytest.raises(ValueError, match="Unsupported ADC resolution"):
         adc.verify(bits=6)
+
+
+def test_fold_parallel_fets_preserves_totals_and_pelgrom_scaling():
+    """Verify fold_parallel_fets merges identical parallel fingers losslessly and keeps Pelgrom scaling."""
+    raw = "\n".join(
+        [
+            ".subckt drv A Z VDD VSS",
+            "X0 Z A VSS VSS nfet_06v0 ad=0.2p pd=1.0u as=0.1p ps=0.8u w=0.47u l=0.6u",
+            "X1 VSS A Z VSS nfet_06v0 ad=0.3p pd=1.2u as=0.4p ps=1.6u w=0.47u l=0.6u",
+            "X2 Z A VSS VSS nfet_06v0 ad=0.1p pd=0.9u as=0.1p ps=0.9u w=0.82u l=0.6u",
+            "X3 Z A VDD VDD pfet_06v0 ad=0.2p pd=1.0u as=0.2p ps=1.0u w=1.22u l=0.5u par=2",
+            ".ends drv",
+            "",
+        ]
+    )
+    folded = analog.fold_parallel_fets(raw)
+    body = [ln for ln in folded.splitlines() if ln.startswith("X")]
+    # X0 + X1 (swapped d/s) merge into m=2; X2 (different w) and X3 (has par=) stay separate.
+    assert len(body) == 3
+    merged = body[0]
+    assert " m=2" in merged and "w=0.47u l=0.6u" in merged
+    # Canonical order has d=VSS < s=Z: X0 swapped (ad=0.1p, as=0.2p), X1 unswapped (ad=0.3p, as=0.4p)
+    # -> average ad = 0.2p (2e-13), average as = 0.3p (3e-13).
+    kv = dict(tok.split("=", 1) for tok in merged.split()[6:])
+    assert math.isclose(float(kv["ad"]), 2.0e-13, rel_tol=1e-5)
+    assert math.isclose(float(kv["as"]), 3.0e-13, rel_tol=1e-5)
+    assert math.isclose(float(kv["pd"]), 1.0e-6, rel_tol=1e-5)
+    assert math.isclose(float(kv["ps"]), 1.3e-6, rel_tol=1e-5)
+    assert "par=2" in body[2]
+
+
+def test_normalize_magic_pex_spice_implicit_vss_and_fail_closed():
+    """Verify passive macros allow implicit VSUBS->VSS substrate pin while signal mismatches fail."""
+    passive_raw = "\n".join(
+        [
+            ".subckt r2r_ladder_8bit in[0] out term",
+            "X0 in[0] out VSUBS ppolyf_u_1k_6p0 r_width=1u r_length=20u",
+            ".ends",
+            "",
+        ]
+    )
+    norm, n_res, _, _ = analog.normalize_magic_pex_spice(
+        passive_raw, "r2r_ladder_8bit", ["term", "in[0]", "out", "VSS"]
+    )
+    assert ".subckt r2r_ladder_8bit term in[0] out VSS" in norm
+    assert n_res == 1
+
+    with pytest.raises(ValueError, match="Magic PEX pin mismatch"):
+        analog.normalize_magic_pex_spice(
+            passive_raw, "r2r_ladder_8bit", ["term", "in[0]", "in[1]", "out", "VSS"]
+        )

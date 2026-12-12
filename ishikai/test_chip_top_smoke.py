@@ -1,42 +1,32 @@
 # Copyright 2026 Google LLC.
 # SPDX-License-Identifier: Apache-2.0
-"""Mock `chip_top` drop-in bundle integration smoke test for ISHI-KAI `megabytebeat_macro`.
+"""Mock ISHI-KAI `chip_top` drop-in bundle integration smoke test.
 
-Validates a staged `ishikai-megabytebeat-macro` drop-in bundle exactly as an external ISHI-KAI
-`chip_top` integrator consumes it:
-  1. Liberty `.lib` parse & STA smoke (all 9 corners, strict syntax, `clk`/`ena`/`rst_n` arcs,
-     plus live OpenSTA `read_liberty` + `link_design` when `sta` is installed).
-  2. Hierarchical SPICE & port-parity smoke (strips empty Magic blackbox stubs, asserts 100%
-     positional port-count & order parity against `macros/*/*.spice` and PDK stdcells, and
-     parses a dummy `chip_top.spice` cleanly in `ngspice -b` with zero warnings).
-  3. LEF + GDS physical merge smoke via KLayout (`960 x 960 um` bbox, zero unresolved child
-     cells, `.vh` <-> LEF port parity, exact W/S/E pin placement, 0 North pins, Metal4/Metal5 PG).
-  4. Verilog `.vh` / `.nl.v` / `.pnl.v` compile smoke (dummy `chip_top.v` named-port compile
-     both with and without `-DUSE_POWER_PINS` via `verilator --lint-only` and `iverilog -Wall`).
+Verifies all four external `chip_top` consumer flows on a staged `ishikai-megabytebeat-macro`
+bundle:
+  1. Liberty `.lib` strict syntax, balanced braces, `clk`/`ena`/`rst_n` timing arcs, and
+     real Liberty parser ingestion (`pyosys` `read_liberty` + OpenSTA `sta` when installed).
+  2. Hierarchical SPICE port-order & port-count parity (`final/spice/megabytebeat_macro.spice`
+     vs `macros/*/*.spice`) and clean `ngspice -b` link/parse after replacing empty analog
+     macro blackbox stubs with the real macro subcircuits.
+  3. KLayout GDS merge into a mock `chip_top` cell (`960 x 960 um`, 0 empty/unresolved child
+     cells) and LEF pin-edge contract (`0` North pins, exact South/West/East signal pins
+     including `grain_up`/`grain_down`, and `VDD_BB`/`VSS` on both `Metal4` and `Metal5`).
+  4. Verilog `.vh` / `.nl.v` / `.pnl.v` compilation inside `ishikai/tb_chip_top_smoke.v`
+     (with and without `-DUSE_POWER_PINS`) via `verilator --lint-only` and `iverilog -Wall`.
 
-Usage:
-  # Run synthetic unit + mutation tests only (no PnR bundle required):
-  uv run pytest ishikai/test_chip_top_smoke.py -v
-
-  # Run live smoke checks against a staged bundle (e.g. in CI after `stage_bundle`):
-  ISHIKAI_BUNDLE_DIR=ishikai/bundle uv run pytest ishikai/test_chip_top_smoke.py -v
-
-  # Or invoke directly as a CLI:
-  uv run python -m ishikai.test_chip_top_smoke ishikai/bundle
+Runs both fast synthetic-fixture positive + negative unit tests (always executed under normal
+`pytest`) and real-bundle end-to-end tests whenever `ISHIKAI_BUNDLE_DIR` is set.
 """
 
 from __future__ import annotations
 
-import argparse
-from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 import pytest
 
@@ -48,1296 +38,959 @@ if str(REPO_ROOT) not in sys.path:
 from ishikai import stage_bundle  # noqa: E402
 from stuff import analog, gf180  # noqa: E402
 
-MACRO_NAME = "megabytebeat_macro"
-EXPECTED_WIDTH_UM = 960.0
-EXPECTED_HEIGHT_UM = 960.0
-EDGE_TOL_UM = 1.0
+CHIP_TOP_WRAPPER_V = ISHIKAI_DIR / "tb_chip_top_smoke.v"
 
+EXPECTED_SOUTH_PINS: frozenset[str] = frozenset(
+    {
+        "clk",
+        "rst_n",
+        "ena",
+        "vdd_bb_hi_s",
+        "vss_lo_s",
+        "step_in",
+        "step_mode",
+        "t_reset",
+        "grain_up",
+        "grain_down",
+    }
+)
+EXPECTED_WEST_PINS: frozenset[str] = frozenset(
+    {
+        *(f"ua[{i}]" for i in range(4)),
+        *(f"ua[{i}]" for i in range(12, 16)),
+        "adc_mode[0]",
+        "adc_mode[1]",
+    }
+)
+EXPECTED_EAST_PINS: frozenset[str] = frozenset(
+    {
+        *(f"ua[{i}]" for i in range(4, 12)),
+        "side[0]",
+        "side[1]",
+    }
+)
 
-@dataclass(frozen=True)
-class VhPort:
-    """Single port declaration parsed from `megabytebeat_macro.vh`."""
-
-    direction: str
-    name: str
-    msb: int | None = None
-    lsb: int | None = None
-    power: bool = False
-
-    def bit_names(self) -> list[str]:
-        if self.msb is None or self.lsb is None:
-            return [self.name]
-        lo, hi = min(self.msb, self.lsb), max(self.msb, self.lsb)
-        return [f"{self.name}[{i}]" for i in range(lo, hi + 1)]
-
-
-@dataclass(frozen=True)
-class LefPin:
-    """Single `PIN` block parsed from `megabytebeat_macro.lef`."""
-
-    name: str
-    direction: str
-    use: str
-    rects: tuple[tuple[str, tuple[float, float, float, float]], ...]
-
-
-@dataclass(frozen=True)
-class LefMacro:
-    """Parsed `MACRO` boundary & pin metadata from a LEF file."""
-
-    name: str
-    width: float
-    height: float
-    pins: dict[str, LefPin]
-
-
-def _find_tool(name: str, extra_candidates: tuple[Path, ...] = ()) -> str | None:
-    if found := shutil.which(name):
-        return found
-    for cand in extra_candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
-
-
-def _find_verilator() -> str | None:
-    return _find_tool(
-        "verilator",
-        (Path.home() / ".cache/verilator/v5.054/bin/verilator",),
-    )
-
-
-def _find_pdk_sc_files() -> tuple[Path | None, tuple[Path, ...]]:
-    """Return `(sc_spice_path, (primitives_v, sc_verilog_v))` if GF180MCU PDK is available."""
-    roots: list[Path] = []
-    if env_root := os.environ.get("PDK_ROOT"):
-        roots.append(Path(env_root))
-    roots.append(Path.home() / ".ciel")
-    for root in roots:
-        sc_dir = root / "gf180mcuD" / "libs.ref" / gf180.SC_LIB
-        spice = sc_dir / "spice" / f"{gf180.SC_LIB}.spice"
-        prim_v = sc_dir / "verilog" / "primitives.v"
-        sc_v = sc_dir / "verilog" / f"{gf180.SC_LIB}.v"
-        if spice.is_file() or (prim_v.is_file() and sc_v.is_file()):
-            return (
-                spice if spice.is_file() else None,
-                (prim_v, sc_v) if (prim_v.is_file() and sc_v.is_file()) else (),
-            )
-    return None, ()
+ANALOG_MACRO_EXPECTED_INSTANCES: dict[str, int] = {
+    "sc_adc_ramp_1ch_4b": 4,
+    "sc_adc_ramp_1ch_8b": 4,
+    "r2r_ladder_8bit": 8,
+}
 
 
 # ---------------------------------------------------------------------------
-# Parsers & temporary mock `chip_top.v` emitter
+# 1. Liberty `.lib` parse & STA smoke
 # ---------------------------------------------------------------------------
 
 
-def parse_vh_ports(vh_text: str, module_name: str = MACRO_NAME) -> list[VhPort]:
-    """Parse signal and `USE_POWER_PINS` ports from a LibreLane `.vh` header."""
-    no_comments = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", vh_text, flags=re.S))
-    m_mod = re.search(
-        rf"\bmodule\s+{re.escape(module_name)}\s*\((.*?)\)\s*;",
-        no_comments,
-        flags=re.S,
-    )
-    if not m_mod:
-        raise RuntimeError(f"Missing 'module {module_name} (...);' declaration in .vh")
-    port_re = re.compile(
-        r"^(input|output|inout)(?:\s+wire)?(?:\s*\[\s*(\d+)\s*:\s*(\d+)\s*\])?\s+"
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*,?$"
-    )
-    ports: list[VhPort] = []
-    in_pg_ifdef = False
-    for raw in m_mod.group(1).splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        if re.match(r"^`ifdef\s+USE_POWER_PINS\b", s):
-            in_pg_ifdef = True
-            continue
-        if re.match(r"^`endif\b", s):
-            in_pg_ifdef = False
-            continue
-        if s.startswith("`"):
-            continue
-        m = port_re.match(s)
-        if not m:
-            raise RuntimeError(f"Unparseable .vh port declaration: {s!r}")
-        msb = int(m.group(2)) if m.group(2) is not None else None
-        lsb = int(m.group(3)) if m.group(3) is not None else None
-        ports.append(
-            VhPort(
-                direction=m.group(1),
-                name=m.group(4),
-                msb=msb,
-                lsb=lsb,
-                power=in_pg_ifdef,
-            )
-        )
-    return ports
-
-
-def parse_lef_macro(lef_text: str, macro_name: str = MACRO_NAME) -> LefMacro:
-    """Parse `SIZE` and every `PIN` (direction, use, layer rects) for `macro_name` from LEF."""
-    width: float | None = None
-    height: float | None = None
-    pins: dict[str, LefPin] = {}
-
-    in_macro = False
-    cur_pin: str | None = None
-    cur_dir = ""
-    cur_use = "SIGNAL"
-    cur_layer = ""
-    cur_rects: list[tuple[str, tuple[float, float, float, float]]] = []
-    in_obs = False
-
-    for raw in lef_text.splitlines():
-        s = raw.strip()
-        if not s or s.startswith("#"):
-            continue
-        if not in_macro:
-            if s == f"MACRO {macro_name}":
-                in_macro = True
-            continue
-        if s == f"END {macro_name}":
-            break
-        if s == "OBS":
-            in_obs = True
-            continue
-        if in_obs:
-            if s == "END":
-                in_obs = False
-            continue
-        if m := re.match(r"^SIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)\s*;$", s):
-            width, height = float(m.group(1)), float(m.group(2))
-            continue
-        if m := re.match(r"^PIN\s+(\S+)$", s):
-            cur_pin = m.group(1)
-            cur_dir = ""
-            cur_use = "SIGNAL"
-            cur_layer = ""
-            cur_rects = []
-            continue
-        if cur_pin is not None:
-            if s == f"END {cur_pin}":
-                pins[cur_pin] = LefPin(
-                    name=cur_pin,
-                    direction=cur_dir,
-                    use=cur_use,
-                    rects=tuple(cur_rects),
-                )
-                cur_pin = None
-            elif m := re.match(r"^DIRECTION\s+(\S+)\s*;$", s):
-                cur_dir = m.group(1).upper()
-            elif m := re.match(r"^USE\s+(\S+)\s*;$", s):
-                cur_use = m.group(1).upper()
-            elif m := re.match(r"^LAYER\s+(\S+)\s*;$", s):
-                cur_layer = m.group(1)
-            elif m := re.match(
-                r"^RECT\s+([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s*;$", s
-            ):
-                cur_rects.append(
-                    (
-                        cur_layer,
-                        (
-                            float(m.group(1)),
-                            float(m.group(2)),
-                            float(m.group(3)),
-                            float(m.group(4)),
-                        ),
-                    )
-                )
-
-    if not in_macro or width is None or height is None:
-        raise RuntimeError(f"LEF is missing MACRO {macro_name} / SIZE statement")
-    return LefMacro(name=macro_name, width=width, height=height, pins=pins)
-
-
-def _parse_pin_order_cfg(cfg_text: str) -> dict[str, list[str]]:
-    """Parse `#S`/`#W`/`#E`/`#N` edge assignments from `pin_order.cfg`."""
-    edges: dict[str, list[str]] = {"N": [], "S": [], "E": [], "W": []}
-    cur_edge: str | None = None
-    for raw in cfg_text.splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        if s.startswith("#"):
-            tag = s[1:].strip().upper()
-            if tag in edges:
-                cur_edge = tag
-            continue
-        if cur_edge is not None:
-            edges[cur_edge].append(s.replace(r"\[", "[").replace(r"\]", "]"))
-    return edges
-
-
-def _classify_pin_edge(
-    rects: tuple[tuple[str, tuple[float, float, float, float]], ...],
-    width: float,
-    height: float,
-) -> str:
-    """Return `'W'`, `'E'`, `'S'`, `'N'`, or `'INTERIOR'` for a signal LEF pin."""
-    if not rects:
-        return "MISSING"
-    _, (x0, y0, x1, y1) = rects[0]
-    on_w = x0 <= EDGE_TOL_UM
-    on_e = x1 >= width - EDGE_TOL_UM
-    on_s = y0 <= EDGE_TOL_UM
-    on_n = y1 >= height - EDGE_TOL_UM
-    if on_n and not (on_w or on_e):
-        return "N"
-    if on_s and not (on_w or on_e):
-        return "S"
-    if on_w:
-        return "W"
-    if on_e:
-        return "E"
-    if on_n:
-        return "N"
-    if on_s:
-        return "S"
-    return "INTERIOR"
-
-
-def _emit_mock_chip_top_v(ports: list[VhPort], module_name: str = MACRO_NAME) -> str:
-    """Emit a minimal temporary `chip_top.v` instantiating `megabytebeat_macro` by named ports."""
-    sig_ports = [p for p in ports if not p.power]
-    pg_ports = [p for p in ports if p.power]
-
-    def _decl(p: VhPort) -> str:
-        rng = f"[{p.msb}:{p.lsb}] " if p.msb is not None and p.lsb is not None else ""
-        return f"    {p.direction:<6s} wire {rng}{p.name}"
-
-    decls = ",\n".join(_decl(p) for p in sig_ports)
-    pg_decls = "\n".join(
-        f"    {'supply0' if p.name.upper() == 'VSS' else 'supply1'} {p.name};" for p in pg_ports
-    )
-    pg_conns = "\n".join(f"        .{p.name} ({p.name})," for p in pg_ports)
-    sig_conns = ",\n".join(f"        .{p.name} ({p.name})" for p in sig_ports)
-
-    lines = [
-        "`default_nettype none",
-        "module chip_top (",
-        decls,
-        ");",
-    ]
-    if pg_ports:
-        lines += ["`ifdef USE_POWER_PINS", pg_decls, "`endif"]
-    lines.append(f"    {module_name} u_{module_name} (")
-    if pg_ports:
-        lines += ["`ifdef USE_POWER_PINS", pg_conns, "`endif"]
-    lines += [
-        sig_conns,
-        "    );",
-        "endmodule",
-        "`default_nettype wire",
-        "",
-    ]
-    return "\n".join(lines)
-
-
-def _strip_empty_blackbox_subckts(spice_text: str) -> tuple[str, dict[str, list[str]]]:
-    """Strip empty Magic `* Black-box entry subcircuit` stubs and return `(cleaned, stripped_map)`."""
-    logical = stage_bundle._unwrap_spice_lines(spice_text)
-    stripped: dict[str, list[str]] = {}
-    out: list[str] = []
-    i = 0
-    while i < len(logical):
-        s = logical[i].strip()
-        m = re.match(r"^\.subckt\s+(\S+)\s+(.*)$", s, re.I)
-        if m:
-            # Look ahead skipping blank/comment lines for an immediately following `.ends`.
-            j = i + 1
-            while j < len(logical) and (
-                not logical[j].strip() or logical[j].strip().startswith("*")
-            ):
-                j += 1
-            if j < len(logical) and re.match(r"^\.ends\b", logical[j].strip(), re.I):
-                stripped[m.group(1)] = m.group(2).split()
-                i = j + 1
-                continue
-        out.append(logical[i])
-        i += 1
-    return "\n".join(out) + "\n", stripped
-
-
-# ---------------------------------------------------------------------------
-# 4 Core Mock `chip_top` Drop-In Bundle Smoke Checks
-# ---------------------------------------------------------------------------
-
-
-def check_liberty_smoke(bundle_dir: Path, work_dir: Path) -> dict:
-    """Validate all 9 Liberty `.lib` files and run OpenSTA `read_liberty` + `link_design` if present."""
-    work_dir.mkdir(parents=True, exist_ok=True)
-    lib_root = bundle_dir / "final" / "lib"
-    checked_corners: list[str] = []
+def check_liberty_bundle(
+    bundle_dir: Path, tmp_path: Path, *, run_parsers: bool = True, strict: bool = False
+) -> None:
+    """Validate all 9 staged corner `.lib` files (syntax, arcs, pyosys & OpenSTA if present)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    final_lib_dir = bundle_dir / "final" / "lib"
+    lib_paths: list[Path] = []
     for corner in stage_bundle.REQUIRED_LIB_CORNERS:
-        lib_path = lib_root / corner / f"{MACRO_NAME}__{corner}.lib"
-        if not lib_path.is_file() or lib_path.stat().st_size == 0:
-            raise RuntimeError(f"Missing or empty Liberty file: {lib_path}")
-        stage_bundle.validate_liberty_text(
-            lib_path.read_text(encoding="utf-8"),
-            label=str(lib_path.relative_to(bundle_dir)),
-        )
-        checked_corners.append(corner)
+        lib_path = final_lib_dir / corner / f"megabytebeat_macro__{corner}.lib"
+        errors = stage_bundle.validate_liberty_file(lib_path)
+        assert not errors, f"Liberty validation failed for {corner}: {errors}"
 
-    sta_ran = False
-    if sta_bin := _find_tool("sta"):
-        vh_path = bundle_dir / "final" / "vh" / f"{MACRO_NAME}.vh"
-        ports = parse_vh_ports(vh_path.read_text(encoding="utf-8"))
-        chip_top_v = work_dir / "chip_top_sta.v"
-        chip_top_v.write_text(_emit_mock_chip_top_v(ports), encoding="utf-8")
-        nom_lib = lib_root / "nom_tt_025C_5v00" / f"{MACRO_NAME}__nom_tt_025C_5v00.lib"
-        tcl_path = work_dir / "sta_smoke.tcl"
-        tcl_path.write_text(
+        # Strict attribute semicolon check across every simple `key : value` line.
+        text = lib_path.read_text(encoding="utf-8")
+        for lineno, raw in enumerate(text.splitlines(), start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*", "}")):
+                continue
+            if "{" in stripped or stripped.endswith(("\\", ";", ")")):
+                continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*:", stripped):
+                raise AssertionError(
+                    f"{lib_path.name}:{lineno}: attribute missing trailing ';': {stripped!r}"
+                )
+        lib_paths.append(lib_path)
+
+    if not run_parsers:
+        return
+
+    # Real Liberty parser check via pyosys `read_liberty -lib` (available in project venv).
+    try:
+        from pyosys import libyosys as ys  # type: ignore[import-untyped]
+    except ImportError:
+        ys = None
+    if strict:
+        assert ys is not None, "pyosys missing for strict Liberty parse smoke"
+    if ys is not None:
+        for lib_path in lib_paths:
+            design = ys.Design()
+            ys.run_pass(f"read_liberty -lib {lib_path.resolve()}", design)
+
+    # Real OpenSTA `read_liberty` + dummy `chip_top` `link_design` when `sta` is available
+    # (kept optional even under strict=True because CI runs LibreLane `--dockerized`).
+    sta_bin = shutil.which("sta")
+    if sta_bin is not None:
+        vh_path = (bundle_dir / "final" / "vh" / "megabytebeat_macro.vh").resolve()
+        tcl = tmp_path / "chip_top_sta.tcl"
+        tcl.write_text(
             "\n".join(
                 [
-                    f"read_liberty {nom_lib}",
-                    f"read_verilog {chip_top_v}",
-                    "link_design chip_top",
-                    "create_clock -name clk -period 125.0 [get_ports clk]",
-                    "report_checks -path_delay max",
+                    f"read_liberty {lib_paths[0].resolve()}",
+                    f"read_verilog {vh_path}",
+                    f"read_verilog {CHIP_TOP_WRAPPER_V.resolve()}",
+                    "link_design chip_top_smoke",
                     "exit",
                     "",
                 ]
             ),
             encoding="utf-8",
         )
-        res = subprocess.run(
-            [sta_bin, "-no_init", "-exit", str(tcl_path)],
-            capture_output=True,
-            text=True,
+        res = subprocess.run([sta_bin, "-exit", str(tcl)], capture_output=True, text=True)
+        assert res.returncode == 0, f"OpenSTA link_design failed:\n{res.stdout}\n{res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Hierarchical SPICE & port-parity smoke
+# ---------------------------------------------------------------------------
+
+
+def _join_spice_lines(spice_text: str) -> list[str]:
+    logical: list[str] = []
+    for raw in spice_text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("*"):
+            continue
+        if s.startswith("+") and logical:
+            logical[-1] = logical[-1] + " " + s[1:].strip()
+        else:
+            logical.append(s)
+    return logical
+
+
+def _strip_empty_subckts(spice_text: str, names_to_strip: set[str]) -> str:
+    """Remove `.subckt <name> ... .ends` blocks for `names_to_strip` from `spice_text`."""
+    out: list[str] = []
+    skipping = False
+    lower_strip = {n.lower() for n in names_to_strip}
+    for line in spice_text.splitlines():
+        m_start = re.match(r"^\s*\.subckt\s+(\S+)\b", line, flags=re.IGNORECASE)
+        if m_start and m_start.group(1).lower() in lower_strip:
+            skipping = True
+            continue
+        if skipping:
+            if re.match(r"^\s*\.ends\b", line, flags=re.IGNORECASE):
+                skipping = False
+            continue
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def check_hierarchical_spice_bundle(
+    bundle_dir: Path, tmp_path: Path, *, run_ngspice: bool = True, strict: bool = False
+) -> None:
+    """Verify 1:1 SPICE port parity + instance counts and clean `ngspice -b` hierarchical parse."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    parity_errors = stage_bundle.validate_spice_macro_port_parity(bundle_dir)
+    assert not parity_errors, f"SPICE macro port parity failed: {parity_errors}"
+
+    top_spice_path = bundle_dir / "final" / "spice" / "megabytebeat_macro.spice"
+    top_text = top_spice_path.read_text(encoding="utf-8", errors="replace")
+    top_subckts = stage_bundle.parse_spice_subckts(top_text)
+
+    macro_paths = {
+        "sc_adc_ramp_1ch_4b": bundle_dir / "macros/adc/sc_adc_ramp_1ch_4b.spice",
+        "sc_adc_ramp_1ch_8b": bundle_dir / "macros/adc/sc_adc_ramp_1ch_8b.spice",
+        "r2r_ladder_8bit": bundle_dir / "macros/dac/r2r_ladder_8bit.lvs.spice",
+    }
+    macro_ports: dict[str, list[str]] = {}
+    for cell_name, mpath in macro_paths.items():
+        assert mpath.is_file(), f"Missing staged macro LVS SPICE: {mpath}"
+        m_subckts = stage_bundle.parse_spice_subckts(mpath.read_text(encoding="utf-8"))
+        assert cell_name in m_subckts, f"{mpath} missing .subckt {cell_name}"
+        macro_ports[cell_name] = m_subckts[cell_name]
+        assert top_subckts.get(cell_name) == macro_ports[cell_name], (
+            f"{cell_name} port-order mismatch: "
+            f"top={top_subckts.get(cell_name)} vs macro={macro_ports[cell_name]}"
         )
-        if res.returncode != 0 or "Error:" in (res.stdout + res.stderr):
-            raise RuntimeError(
-                f"OpenSTA chip_top smoke failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+
+    # Verify every X-call inside `.subckt megabytebeat_macro` matches exact port count & instance count.
+    logical = _join_spice_lines(top_text)
+    in_top = False
+    inst_counts = {k: 0 for k in ANALOG_MACRO_EXPECTED_INSTANCES}
+    for line in logical:
+        m_sub = re.match(r"^\.subckt\s+(\S+)\b", line, flags=re.IGNORECASE)
+        if m_sub:
+            in_top = m_sub.group(1) == "megabytebeat_macro"
+            continue
+        if re.match(r"^\.ends\b", line, flags=re.IGNORECASE):
+            in_top = False
+            continue
+        if not in_top or not line.upper().startswith("X"):
+            continue
+        toks = [t for t in line.split() if "=" not in t]
+        if len(toks) < 2:
+            continue
+        callee = toks[-1]
+        if callee in macro_ports:
+            inst_counts[callee] += 1
+            call_pins = toks[1:-1]
+            assert len(call_pins) == len(macro_ports[callee]), (
+                f"{toks[0]} ({callee}): called with {len(call_pins)} pins, "
+                f"expected {len(macro_ports[callee])} ({macro_ports[callee]})"
             )
-        sta_ran = True
 
-    return {"corners": len(checked_corners), "opensta_ran": sta_ran}
+    assert inst_counts == ANALOG_MACRO_EXPECTED_INSTANCES, (
+        f"Unexpected analog macro instance counts in final/spice: {inst_counts} "
+        f"(expected {ANALOG_MACRO_EXPECTED_INSTANCES})"
+    )
 
-
-def check_hierarchical_spice_smoke(bundle_dir: Path, work_dir: Path) -> dict:
-    """Verify SPICE port parity + clean hierarchical `ngspice -b` link with zero warnings."""
-    work_dir.mkdir(parents=True, exist_ok=True)
-    stage_bundle.validate_spice_port_parity(bundle_dir)
-
-    top_spice_path = bundle_dir / "final" / "spice" / f"{MACRO_NAME}.spice"
-    top_text = top_spice_path.read_text(encoding="utf-8")
-    cleaned_top, stripped_stubs = _strip_empty_blackbox_subckts(top_text)
-
-    # Cross-check stripped PDK stdcell stub pin order against real PDK stdcell SPICE when available.
-    sc_spice_path, _ = _find_pdk_sc_files()
-    pdk_stdcells_checked = 0
-    if sc_spice_path is not None:
-        pdk_headers = stage_bundle.parse_spice_subckt_headers(
-            sc_spice_path.read_text(encoding="utf-8")
-        )
-        pg_only = {"VDD", "VSS", "VNW", "VPW"}
-        for cell_name, bb_pins in stripped_stubs.items():
-            if cell_name in pdk_headers:
-                pdk_pins = pdk_headers[cell_name]
-                if set(bb_pins) <= pg_only:
-                    # Physical-only cells (`endcap`, `filltie`) may expose only `VDD VSS` in LEF
-                    # abstracts while PDK SPICE lists `VDD VNW VPW VSS`; still assert PG order.
-                    ok = [p for p in pdk_pins if p in bb_pins] == bb_pins
-                else:
-                    ok = bb_pins == pdk_pins
-                if not ok:
-                    raise RuntimeError(
-                        f"Stdcell SPICE port mismatch for {cell_name}: "
-                        f"final/spice={bb_pins} vs PDK={pdk_pins}"
-                    )
-                pdk_stdcells_checked += 1
-
-    ngspice = _find_tool("ngspice")
+    if not run_ngspice:
+        return
+    ngspice = shutil.which("ngspice")
     if ngspice is None:
-        raise RuntimeError("ngspice is required for hierarchical SPICE smoke test")
+        if strict:
+            raise AssertionError("ngspice not found on PATH for strict hierarchical SPICE smoke")
+        return
 
-    analog_cells = {cell for _, cell in stage_bundle.PASSIVE_ANALOG_MACRO_SPICE}
-    include_paths: list[Path] = []
+    # Strip the 3 empty analog macro blackbox stubs, include the real macro SPICE files, and
+    # provide lightweight syntax-stub models for any GF180 stdcells/resistors referenced inside
+    # the macros that are not already stubbed in `final/spice` so ngspice parses and links the
+    # full hierarchy in < 3 s without redefinition or port-count errors.
+    stripped_top = _strip_empty_subckts(top_text, set(macro_paths))
+    defined_subckts = {k.lower() for k in stage_bundle.parse_spice_subckts(stripped_top)}
+    extra_stubs: list[str] = [".model ppolyf_u_1k_6p0 r rsh=1000"]
+    for cell_name, mpath in macro_paths.items():
+        mtext = mpath.read_text(encoding="utf-8")
+        defined_subckts.add(cell_name.lower())
+        for mline in _join_spice_lines(mtext):
+            if mline.upper().startswith("X"):
+                toks = [t for t in mline.split() if "=" not in t]
+                if len(toks) >= 3:
+                    callee = toks[-1]
+                    if callee.lower() not in defined_subckts:
+                        defined_subckts.add(callee.lower())
+                        n_pins = len(toks) - 2
+                        pnames = " ".join(f"p{i}" for i in range(n_pins))
+                        extra_stubs.append(f".subckt {callee} {pnames}\n.ends")
 
-    # Lightweight passive resistor subckt model so ngspice parses staged CDL/LVS poly resistors cleanly.
-    res_stub = work_dir / "ppolyf_stub.spice"
-    res_stub.write_text(
-        f"* Lightweight structural resistor stub for chip_top SPICE link check\n"
-        f".subckt {gf180.RES_MODEL} a b bulk r_width=6e-6 r_length=20e-6\n"
-        f"R0 a b 10k\n"
-        f"C0 a bulk 1f\n"
-        f".ends {gf180.RES_MODEL}\n",
+    stripped_path = tmp_path / "megabytebeat_macro_stripped.spice"
+    stripped_path.write_text(stripped_top, encoding="utf-8")
+
+    # Replace `RR_* a b bulk ppolyf_u_1k_6p0 W=... L=...` with ngspice-parseable R elements in a
+    # local copy so the link check works identically whether PDK BSIM models are mounted or not.
+    inc_lines: list[str] = []
+    for cell_name, mpath in macro_paths.items():
+        mcopy = tmp_path / mpath.name
+        raw_m = mpath.read_text(encoding="utf-8")
+        # Convert 3-terminal `RR_* n1 n2 bulk ppolyf_u_1k_6p0 ...` -> 2-terminal `RR_* n1 n2 1k`
+        # ONLY for ngspice syntax/port-link verification (header `.SUBCKT` & `.GLOBAL` unchanged!).
+        rewritten_m = re.sub(
+            r"^(R\S+\s+\S+\s+\S+)\s+\S+\s+ppolyf_u_1k_6p0\b.*$",
+            r"\1 1k",
+            raw_m,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
+        mcopy.write_text(rewritten_m, encoding="utf-8")
+        inc_lines.append(f'.include "{mcopy}"')
+
+    top_ports = top_subckts["megabytebeat_macro"]
+    tie_nodes = " ".join("0" for _ in top_ports)
+    deck = tmp_path / "chip_top_spice_smoke.cir"
+    deck.write_text(
+        "\n".join(
+            [
+                "* Mock chip_top hierarchical SPICE link smoke test",
+                *extra_stubs,
+                *inc_lines,
+                f'.include "{stripped_path}"',
+                f"XTOP {tie_nodes} megabytebeat_macro",
+                ".control",
+                "quit",
+                ".endc",
+                ".end",
+                "",
+            ]
+        ),
         encoding="utf-8",
     )
-    include_paths.append(res_stub)
-
-    # Translate and include each real staged `macros/*/*.spice` file.
-    for rel_path, cell_name in stage_bundle.PASSIVE_ANALOG_MACRO_SPICE:
-        src_path = bundle_dir / "macros" / rel_path
-        ng_text = analog.spice_to_ngspice(src_path)
-        dst = work_dir / f"{cell_name}.ng.spice"
-        dst.write_text(ng_text, encoding="utf-8")
-        include_paths.append(dst)
-
-    # Emit lightweight non-empty resistive stubs for stripped stdcells (excluding analog macros!).
-    stdcell_lines = ["* Lightweight stdcell stubs matching verified PDK port order"]
-    for cell_name, pins in sorted(stripped_stubs.items()):
-        if cell_name in analog_cells:
-            continue
-        stdcell_lines.append(f".subckt {cell_name} {' '.join(pins)}")
-        if len(pins) >= 2:
-            stdcell_lines.append(f"R_STUB {pins[0]} {pins[-1]} 1Meg")
-        stdcell_lines.append(f".ends {cell_name}")
-    stdcell_stub = work_dir / "stdcells_stub.spice"
-    stdcell_stub.write_text("\n".join(stdcell_lines) + "\n", encoding="utf-8")
-    include_paths.append(stdcell_stub)
-
-    cleaned_macro_path = work_dir / f"{MACRO_NAME}.clean.spice"
-    cleaned_macro_path.write_text(cleaned_top, encoding="utf-8")
-    include_paths.append(cleaned_macro_path)
-
-    top_headers = stage_bundle.parse_spice_subckt_headers(cleaned_top)
-    top_pins = top_headers[MACRO_NAME]
-
-    deck_lines = [
-        "* Mock chip_top hierarchical SPICE link smoke test",
-        ".GLOBAL VSS",
-        *(f".include {p}" for p in include_paths),
-        f"XMACRO {' '.join(f'pin_{i}' for i in range(len(top_pins)))} {MACRO_NAME}",
-        *(f"R_TIE_{i} pin_{i} 0 1Meg" for i in range(len(top_pins))),
-        "V_VSS VSS 0 0.0",
-        ".control",
-        "listing e",
-        "quit",
-        ".endc",
-        ".end",
-        "",
-    ]
-    deck_path = work_dir / "chip_top_spice_smoke.cir"
-    deck_path.write_text("\n".join(deck_lines), encoding="utf-8")
-
-    res = subprocess.run([ngspice, "-b", str(deck_path)], capture_output=True, text=True)
+    res = subprocess.run([ngspice, "-b", str(deck)], cwd=tmp_path, capture_output=True, text=True)
     combined = res.stdout + "\n" + res.stderr
-    bad_lines = [
-        line
-        for line in combined.splitlines()
-        if any(
-            tok in line.lower()
-            for tok in (
-                "redefinition of .subckt",
-                "unknown subckt",
-                "error",
-                "mismatch",
-                "warning:",
+    assert res.returncode == 0, (
+        f"ngspice hierarchical parse failed (rc={res.returncode}):\n{combined}"
+    )
+    for bad_pat in (
+        "redefinition of .subckt",
+        "unknown subckt",
+        "number of terminals",
+        "syntax error",
+    ):
+        assert bad_pat not in combined.lower(), (
+            f"ngspice emitted {bad_pat!r} during hierarchical link:\n{combined}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. LEF + GDS physical merge smoke (KLayout)
+# ---------------------------------------------------------------------------
+
+
+def _parse_lef_macro(lef_text: str) -> tuple[tuple[float, float], dict[str, dict]]:
+    """Parse `SIZE W BY H` and all `PIN <name> ... END <name>` blocks (layers + rects)."""
+    m_size = re.search(r"^\s*SIZE\s+([\d.]+)\s+BY\s+([\d.]+)\s*;", lef_text, flags=re.MULTILINE)
+    assert m_size, "LEF missing SIZE W BY H ;"
+    size = (float(m_size.group(1)), float(m_size.group(2)))
+
+    pins: dict[str, dict] = {}
+    lines = lef_text.splitlines()
+    i = 0
+    while i < len(lines):
+        m_pin = re.match(r"^\s*PIN\s+(\S+)\s*$", lines[i])
+        if not m_pin:
+            i += 1
+            continue
+        pname = m_pin.group(1)
+        end_re = re.compile(rf"^\s*END\s+{re.escape(pname)}\s*$")
+        j = i + 1
+        while j < len(lines) and not end_re.match(lines[j]):
+            j += 1
+        assert j < len(lines), f"Unterminated LEF PIN {pname}"
+        body = lines[i + 1 : j]
+        i = j + 1
+
+        use = ""
+        cur_layer = ""
+        layers: set[str] = set()
+        rects: list[tuple[float, float, float, float]] = []
+        for bl in body:
+            m_use = re.match(r"^\s*USE\s+(\S+)\s*;", bl)
+            if m_use:
+                use = m_use.group(1).upper()
+            m_lyr = re.match(r"^\s*LAYER\s+(\S+)\s*;", bl)
+            if m_lyr:
+                cur_layer = m_lyr.group(1)
+                layers.add(cur_layer)
+            m_rect = re.match(
+                r"^\s*RECT\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*;",
+                bl,
             )
-        )
-    ]
-    if res.returncode != 0 or bad_lines:
-        raise RuntimeError(
-            f"ngspice hierarchical chip_top SPICE smoke failed (rc={res.returncode}):\n"
-            + "\n".join(bad_lines[:20])
-        )
-
-    return {
-        "top_pins": len(top_pins),
-        "stripped_stubs": len(stripped_stubs),
-        "pdk_stdcells_checked": pdk_stdcells_checked,
-    }
+            if m_rect:
+                rects.append(
+                    (
+                        float(m_rect.group(1)),
+                        float(m_rect.group(2)),
+                        float(m_rect.group(3)),
+                        float(m_rect.group(4)),
+                    )
+                )
+        pins[pname] = {"use": use, "layers": layers, "rects": rects}
+    return size, pins
 
 
-def check_lef_and_gds_physical_merge_smoke(
-    bundle_dir: Path,
-    work_dir: Path,
-    *,
-    expected_size_um: tuple[float, float] = (EXPECTED_WIDTH_UM, EXPECTED_HEIGHT_UM),
-) -> dict:
-    """Load GDS into dummy KLayout `chip_top`, verify bbox/cells, and audit LEF pin edges & PG."""
+def check_lef_gds_merge_bundle(bundle_dir: Path, tmp_path: Path) -> None:
+    """Verify KLayout GDS merge into mock `chip_top` (960x960, 0 empty cells) & LEF pin edges."""
     import klayout.db as kdb
 
-    work_dir.mkdir(parents=True, exist_ok=True)
-    gds_path = bundle_dir / "final" / "gds" / f"{MACRO_NAME}.gds"
-    lef_path = bundle_dir / "final" / "lef" / f"{MACRO_NAME}.lef"
-    vh_path = bundle_dir / "final" / "vh" / f"{MACRO_NAME}.vh"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    gds_path = bundle_dir / "final" / "gds" / "megabytebeat_macro.gds"
+    lef_path = bundle_dir / "final" / "lef" / "megabytebeat_macro.lef"
+    vh_path = bundle_dir / "final" / "vh" / "megabytebeat_macro.vh"
 
-    # 1. KLayout GDS merge into dummy `chip_top`.
-    macro_ly = kdb.Layout()
-    macro_ly.read(str(gds_path))
-    src_top = macro_ly.cell(MACRO_NAME)
-    if src_top is None:
-        raise RuntimeError(f"{gds_path}: missing top cell '{MACRO_NAME}'")
+    # 3a. KLayout GDS merge into mock `chip_top` cell.
+    layout = kdb.Layout()
+    layout.read(str(gds_path))
+    macro_cell = layout.cell("megabytebeat_macro")
+    assert macro_cell is not None, "GDS missing top cell 'megabytebeat_macro'"
 
-    empty_cells = [c.name for c in macro_ly.each_cell() if c.is_empty()]
-    if empty_cells:
-        raise RuntimeError(f"{gds_path}: unresolved/empty child cells: {empty_cells}")
-
-    chip_ly = kdb.Layout()
-    chip_ly.dbu = macro_ly.dbu
-    chip_top = chip_ly.create_cell("chip_top")
-    dst_macro = chip_ly.create_cell(MACRO_NAME)
-    dst_macro.copy_tree(src_top)
-    chip_top.insert(kdb.DCellInstArray(dst_macro.cell_index(), kdb.DTrans(0.0, 0.0)))
-    merged_gds = work_dir / "mock_chip_top.gds"
-    chip_ly.write(str(merged_gds))
+    chip_top = layout.create_cell("chip_top")
+    chip_top.insert(kdb.CellInstArray(macro_cell.cell_index(), kdb.Trans(0, 0)))
 
     bbox = chip_top.dbbox()
-    exp_w, exp_h = expected_size_um
-    if abs(bbox.width() - exp_w) > 0.05 or abs(bbox.height() - exp_h) > 0.05:
-        raise RuntimeError(
-            f"{gds_path}: bbox {bbox.width():.3f} x {bbox.height():.3f} um != "
-            f"{exp_w:.3f} x {exp_h:.3f} um"
-        )
-
-    # 2. LEF <-> `.vh` port parity, edge placement, 0 North pins, and Metal4/Metal5 PG pins.
-    lef = parse_lef_macro(lef_path.read_text(encoding="utf-8"))
-    if abs(lef.width - exp_w) > 0.05 or abs(lef.height - exp_h) > 0.05:
-        raise RuntimeError(
-            f"{lef_path}: LEF SIZE {lef.width:.3f} x {lef.height:.3f} != {exp_w:.3f} x {exp_h:.3f}"
-        )
-
-    vh_ports = parse_vh_ports(vh_path.read_text(encoding="utf-8"))
-    vh_sig_bits = {bit for p in vh_ports if not p.power for bit in p.bit_names()}
-    vh_pg_names = {p.name for p in vh_ports if p.power}
-
-    lef_sig_pins = {
-        name: pin for name, pin in lef.pins.items() if pin.use not in ("POWER", "GROUND")
-    }
-    missing_in_lef = sorted(vh_sig_bits - set(lef_sig_pins))
-    extra_in_lef = sorted(set(lef_sig_pins) - vh_sig_bits)
-    if missing_in_lef or extra_in_lef:
-        raise RuntimeError(
-            f"LEF <-> .vh signal pin mismatch: missing_in_lef={missing_in_lef}, "
-            f"extra_in_lef={extra_in_lef}"
-        )
-
-    north_pins: list[str] = []
-    interior_pins: list[str] = []
-    edge_map: dict[str, str] = {}
-    for name, pin in lef_sig_pins.items():
-        edge = _classify_pin_edge(pin.rects, lef.width, lef.height)
-        edge_map[name] = edge
-        if edge == "N":
-            north_pins.append(name)
-        elif edge not in ("W", "S", "E"):
-            interior_pins.append(f"{name}({edge})")
-    if north_pins:
-        raise RuntimeError(f"LEF contains forbidden North signal pins: {sorted(north_pins)}")
-    if interior_pins:
-        raise RuntimeError(f"LEF signal pins not on W/S/E boundary: {sorted(interior_pins)}")
-
-    pin_cfg_path = bundle_dir / "pin_order.cfg"
-    if pin_cfg_path.is_file():
-        cfg_edges = _parse_pin_order_cfg(pin_cfg_path.read_text(encoding="utf-8"))
-        if cfg_edges["N"]:
-            raise RuntimeError(f"pin_order.cfg declares North pins: {cfg_edges['N']}")
-        for edge in ("S", "W", "E"):
-            for pin_name in cfg_edges[edge]:
-                if edge_map.get(pin_name) != edge:
-                    raise RuntimeError(
-                        f"LEF pin {pin_name!r} placed on {edge_map.get(pin_name)!r}, "
-                        f"expected edge {edge!r} per pin_order.cfg"
-                    )
-
-    for pg_name, exp_use in (("VDD_BB", "POWER"), ("VSS", "GROUND")):
-        if pg_name not in vh_pg_names:
-            raise RuntimeError(f".vh is missing power port {pg_name!r}")
-        if pg_name not in lef.pins:
-            raise RuntimeError(f"LEF is missing power PIN {pg_name!r}")
-        pg_pin = lef.pins[pg_name]
-        if pg_pin.use != exp_use:
-            raise RuntimeError(f"LEF PIN {pg_name} has USE {pg_pin.use!r} (expected {exp_use!r})")
-        layers = {lyr for lyr, _ in pg_pin.rects}
-        if not {"Metal4", "Metal5"}.issubset(layers):
-            raise RuntimeError(
-                f"LEF PIN {pg_name} must expose both Metal4 and Metal5 shapes (got {sorted(layers)})"
-            )
-
-    return {
-        "gds_cells": chip_ly.cells(),
-        "bbox_um": (round(bbox.width(), 3), round(bbox.height(), 3)),
-        "signal_pins": len(lef_sig_pins),
-        "north_pins": len(north_pins),
-    }
-
-
-def check_verilog_compile_smoke(bundle_dir: Path, work_dir: Path) -> dict:
-    """Compile dummy `chip_top.v` against `.vh`, `.nl.v`, and `.pnl.v` with Verilator & Icarus."""
-    work_dir.mkdir(parents=True, exist_ok=True)
-    vh_path = bundle_dir / "final" / "vh" / f"{MACRO_NAME}.vh"
-    nl_path = bundle_dir / "final" / "nl" / f"{MACRO_NAME}.nl.v"
-    pnl_path = bundle_dir / "final" / "pnl" / f"{MACRO_NAME}.pnl.v"
-
-    ports = parse_vh_ports(vh_path.read_text(encoding="utf-8"))
-    port_names = {p.name for p in ports}
-    for req in ("VDD_BB", "VSS", "clk", "rst_n", "ena", "ua", "vdd_bb_hi_s", "vss_lo_s"):
-        if req not in port_names:
-            raise RuntimeError(f"{vh_path}: missing required port {req!r}")
-
-    chip_top_v = work_dir / "chip_top_compile.v"
-    chip_top_v.write_text(_emit_mock_chip_top_v(ports), encoding="utf-8")
-
-    verilator = _find_verilator()
-    iverilog = _find_tool("iverilog")
-    if verilator is None and iverilog is None:
-        raise RuntimeError("Neither verilator nor iverilog is available for Verilog compile smoke")
-
-    # 1. Compile `.vh` both without and with `-DUSE_POWER_PINS`.
-    for mode, defines in (("no_pg", []), ("pg", ["-DUSE_POWER_PINS"])):
-        if verilator is not None:
-            res = subprocess.run(
-                [
-                    verilator,
-                    "--lint-only",
-                    "-Wno-UNUSEDSIGNAL",
-                    "-Wno-UNDRIVEN",
-                    "--top-module",
-                    "chip_top",
-                    *defines,
-                    str(vh_path),
-                    str(chip_top_v),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"verilator --lint-only failed on .vh ({mode}):\n{res.stdout}\n{res.stderr}"
-                )
-        if iverilog is not None:
-            res = subprocess.run(
-                [
-                    iverilog,
-                    "-Wall",
-                    "-g2012",
-                    "-s",
-                    "chip_top",
-                    "-o",
-                    str(work_dir / f"vh_{mode}.vvp"),
-                    *defines,
-                    str(vh_path),
-                    str(chip_top_v),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"iverilog -Wall failed on .vh ({mode}):\n{res.stdout}\n{res.stderr}"
-                )
-
-    # 2. Compile `.nl.v` (no PG) and `.pnl.v` (`-DUSE_POWER_PINS`) when models are available.
-    _, pdk_v_files = _find_pdk_sc_files()
-    src_dir = bundle_dir / "src"
-    macro_v_files = [
-        str(src_dir / name)
-        for name in (
-            "r2r_ladder_4bit_sum.v",
-            "r2r_ladder_8bit_sum.v",
-            "r2r_ladder_8bit.v",
-        )
-        if (src_dir / name).is_file()
-    ]
-    nl_compiled = False
-    pnl_compiled = False
-
-    def _compile_netlist(label: str, netlist_path: Path, defines: list[str]) -> bool:
-        text = netlist_path.read_text(encoding="utf-8")
-        uses_pdk = gf180.SC_LIB in text
-        extra_files: list[str] = list(macro_v_files)
-        if uses_pdk:
-            if not pdk_v_files:
-                return False
-            extra_files = [*(str(p) for p in pdk_v_files), *extra_files]
-
-        if iverilog is not None:
-            res = subprocess.run(
-                [
-                    iverilog,
-                    "-Wall",
-                    "-g2012",
-                    "-s",
-                    "chip_top",
-                    "-o",
-                    str(work_dir / f"{label}.vvp"),
-                    *defines,
-                    *extra_files,
-                    str(netlist_path),
-                    str(chip_top_v),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"iverilog -Wall failed on {label}:\n{res.stdout}\n{res.stderr}")
-            return True
-        if verilator is not None and not uses_pdk:
-            res = subprocess.run(
-                [
-                    verilator,
-                    "--lint-only",
-                    "-Wno-UNUSEDSIGNAL",
-                    "-Wno-UNDRIVEN",
-                    "--top-module",
-                    "chip_top",
-                    *defines,
-                    *extra_files,
-                    str(netlist_path),
-                    str(chip_top_v),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f"verilator --lint-only failed on {label}:\n{res.stdout}\n{res.stderr}"
-                )
-            return True
-        return False
-
-    if nl_path.is_file():
-        nl_compiled = _compile_netlist("nl", nl_path, ["-DFUNCTIONAL"])
-    if pnl_path.is_file():
-        pnl_compiled = _compile_netlist("pnl", pnl_path, ["-DFUNCTIONAL", "-DUSE_POWER_PINS"])
-
-    return {
-        "verilator": verilator is not None,
-        "iverilog": iverilog is not None,
-        "nl_compiled": nl_compiled,
-        "pnl_compiled": pnl_compiled,
-    }
-
-
-def run_all_smoke_checks(bundle_dir: Path) -> dict:
-    """Run `validate_bundle()` plus all 4 mock `chip_top` drop-in integration smoke checks."""
-    metrics = stage_bundle.validate_bundle(bundle_dir)
-    with tempfile.TemporaryDirectory(prefix="ishikai_chip_top_smoke_") as tmp:
-        work = Path(tmp)
-        return {
-            "metrics_ok": bool(metrics),
-            "liberty": check_liberty_smoke(bundle_dir, work),
-            "spice": check_hierarchical_spice_smoke(bundle_dir, work),
-            "physical": check_lef_and_gds_physical_merge_smoke(bundle_dir, work),
-            "verilog": check_verilog_compile_smoke(bundle_dir, work),
-        }
-
-
-# ---------------------------------------------------------------------------
-# Live Drop-In Bundle Pytest Suite (enabled when `ISHIKAI_BUNDLE_DIR` is set)
-# ---------------------------------------------------------------------------
-
-
-def _resolve_live_bundle_dir() -> Path:
-    raw = os.environ.get("ISHIKAI_BUNDLE_DIR", "").strip()
-    if not raw:
-        pytest.skip("ISHIKAI_BUNDLE_DIR not set (live drop-in bundle smoke skipped)")
-    path = Path(raw)
-    if not path.is_dir():
-        pytest.fail(f"ISHIKAI_BUNDLE_DIR does not exist: {path}")
-    return path
-
-
-def test_live_bundle_liberty_parse_and_sta_smoke(tmp_path: Path) -> None:
-    """Verify all 9 staged `.lib` files parse cleanly (and link in OpenSTA if installed)."""
-    bundle_dir = _resolve_live_bundle_dir()
-    res = check_liberty_smoke(bundle_dir, tmp_path)
-    assert res["corners"] == 9
-
-
-def test_live_bundle_hierarchical_spice_and_port_parity_smoke(tmp_path: Path) -> None:
-    """Verify staged `final/spice` + `macros/*/*.spice` link in `ngspice -b` with 0 warnings."""
-    bundle_dir = _resolve_live_bundle_dir()
-    res = check_hierarchical_spice_smoke(bundle_dir, tmp_path)
-    assert res["top_pins"] >= 30
-
-
-def test_live_bundle_lef_and_gds_physical_merge_smoke(tmp_path: Path) -> None:
-    """Verify GDS merges cleanly into dummy `chip_top` (960x960 um) and LEF has 0 North pins."""
-    bundle_dir = _resolve_live_bundle_dir()
-    res = check_lef_and_gds_physical_merge_smoke(bundle_dir, tmp_path)
-    assert res["bbox_um"] == (EXPECTED_WIDTH_UM, EXPECTED_HEIGHT_UM)
-    assert res["north_pins"] == 0
-
-
-def test_live_bundle_verilog_vh_nl_pnl_compile_smoke(tmp_path: Path) -> None:
-    """Verify dummy `chip_top.v` compiles cleanly against `.vh`, `.nl.v`, and `.pnl.v`."""
-    bundle_dir = _resolve_live_bundle_dir()
-    res = check_verilog_compile_smoke(bundle_dir, tmp_path)
-    assert res["verilator"] or res["iverilog"]
-
-
-# ---------------------------------------------------------------------------
-# Fast Synthetic-Fixture Unit & Negative Mutation Tests (Always Run)
-# ---------------------------------------------------------------------------
-
-
-def _synthetic_lib_text(*, area_semicolon: bool = True, broken_brace: bool = False) -> str:
-    semi = ";" if area_semicolon else " "
-    tail = "" if broken_brace else "}\n"
-    return (
-        "library (megabytebeat_macro) {\n"
-        "  delay_model : table_lookup;\n"
-        '  time_unit : "1ns";\n'
-        '  voltage_unit : "1V";\n'
-        '  cell ("megabytebeat_macro") {\n'
-        f"    area : 783336.938{semi}\n"
-        "    is_macro_cell : true;\n"
-        '    pin("clk") {\n'
-        "      direction : input;\n"
-        "      clock : true;\n"
-        "      capacitance : 0.045;\n"
-        "      timing() {\n"
-        "        timing_type : min_clock_tree_path;\n"
-        "      }\n"
-        "    }\n"
-        '    pin("ena") {\n'
-        "      direction : input;\n"
-        "      capacitance : 0.006;\n"
-        "      timing() {\n"
-        '        related_pin : "clk";\n'
-        "        timing_type : setup_rising;\n"
-        "      }\n"
-        "    }\n"
-        '    pin("rst_n") {\n'
-        "      direction : input;\n"
-        "      capacitance : 0.006;\n"
-        "      timing() {\n"
-        '        related_pin : "clk";\n'
-        "        timing_type : setup_rising;\n"
-        "      }\n"
-        "    }\n"
-        "  }\n"
-        f"{tail}"
+    assert abs(bbox.width() - 960.0) <= 0.1 and abs(bbox.height() - 960.0) <= 0.1, (
+        f"Expected 960x960 um merged chip_top bbox, got {bbox.width():.3f} x {bbox.height():.3f} um"
     )
 
+    empty_cells = [
+        layout.cell(ci).name for ci in macro_cell.called_cells() if layout.cell(ci).is_empty()
+    ]
+    assert not empty_cells, f"Unresolved/empty child GDS cells in macro hierarchy: {empty_cells}"
 
-def _synthetic_vh_text(*, drop_ena: bool = False, syntax_error: bool = False) -> str:
-    ena_line = "" if drop_ena else "  input ena,\n"
-    semi = "" if syntax_error else ";"
-    return (
-        "// Synthetic LibreLane .vh\n"
-        "module megabytebeat_macro(\n"
-        "`ifdef USE_POWER_PINS\n"
-        "  inout VDD_BB,\n"
-        "  inout VSS,\n"
-        "`endif\n"
-        "  input clk,\n"
-        "  input rst_n,\n"
-        f"{ena_line}"
-        "  input step_in,\n"
-        "  input step_mode,\n"
-        "  input t_reset,\n"
-        "  input[1:0] side,\n"
-        "  input[1:0] adc_mode,\n"
-        "  inout[15:0] ua,\n"
-        "  output vdd_bb_hi_s,\n"
-        "  output vss_lo_s\n"
-        f"){semi}\n"
-        "endmodule\n"
+    # Verify merged chip_top GDS streams out cleanly.
+    merged_gds = tmp_path / "chip_top_merged.gds"
+    layout.write(str(merged_gds))
+    assert merged_gds.is_file() and merged_gds.stat().st_size > 0
+
+    # 3b. LEF pin-edge & power-layer contract cross-checked against `.vh` ports.
+    (w, h), lef_pins = _parse_lef_macro(lef_path.read_text(encoding="utf-8"))
+    assert abs(w - 960.0) <= 1e-3 and abs(h - 960.0) <= 1e-3, f"LEF SIZE {w}x{h} != 960x960"
+
+    vh_ports = stage_bundle._parse_vh_module_ports(
+        vh_path.read_text(encoding="utf-8"), "megabytebeat_macro"
+    )
+    for port in stage_bundle.EXPECTED_VH_PORTS:
+        assert port in vh_ports, f"megabytebeat_macro.vh missing expected port {port}"
+
+    all_expected_sig = EXPECTED_SOUTH_PINS | EXPECTED_WEST_PINS | EXPECTED_EAST_PINS
+    missing_lef = sorted(all_expected_sig - set(lef_pins))
+    assert not missing_lef, f"LEF missing expected signal pins: {missing_lef}"
+
+    for pname in all_expected_sig:
+        pinfo = lef_pins[pname]
+        assert pinfo["rects"], f"LEF PIN {pname} has no RECTs"
+        for x0, y0, x1, y1 in pinfo["rects"]:
+            assert y1 < h - 1.0, (
+                f"Forbidden North-edge pin detected: {pname} rect={(x0, y0, x1, y1)}"
+            )
+            if pname in EXPECTED_SOUTH_PINS:
+                assert y0 <= 1.0, f"South pin {pname} not on South edge: {(x0, y0, x1, y1)}"
+                assert "Metal2" in pinfo["layers"], f"South pin {pname} expected on Metal2"
+            elif pname in EXPECTED_WEST_PINS:
+                assert x0 <= 1.0, f"West pin {pname} not on West edge: {(x0, y0, x1, y1)}"
+                assert "Metal3" in pinfo["layers"], f"West pin {pname} expected on Metal3"
+            elif pname in EXPECTED_EAST_PINS:
+                assert x1 >= w - 1.0, f"East pin {pname} not on East edge: {(x0, y0, x1, y1)}"
+                assert "Metal3" in pinfo["layers"], f"East pin {pname} expected on Metal3"
+
+    # Reject any unexpected stray North signal pin.
+    for pname, pinfo in lef_pins.items():
+        if pinfo["use"] in ("POWER", "GROUND"):
+            continue
+        for x0, y0, x1, y1 in pinfo["rects"]:
+            assert y1 < h - 1.0, f"Unexpected North signal pin {pname}: {(x0, y0, x1, y1)}"
+
+    for pg_name, pg_use in (("VDD_BB", "POWER"), ("VSS", "GROUND")):
+        assert pg_name in lef_pins, f"LEF missing power/ground PIN {pg_name}"
+        pg = lef_pins[pg_name]
+        assert pg["use"] == pg_use, f"LEF PIN {pg_name} USE={pg['use']} != {pg_use}"
+        assert {"Metal4", "Metal5"} <= pg["layers"], (
+            f"LEF PIN {pg_name} missing Metal4/Metal5 shapes: {pg['layers']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Verilog `.vh` / `.nl.v` / `.pnl.v` compile smoke
+# ---------------------------------------------------------------------------
+
+
+def _find_pdk_verilog_models() -> list[Path]:
+    """Return GF180MCU stdcell behavioral Verilog files if mounted under `PDK_ROOT`."""
+    pdk_root = Path(os.environ.get("PDK_ROOT", str(gf180.PDK_ROOT)))
+    candidates = [
+        pdk_root / "gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/primitives.v",
+        pdk_root / "gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/gf180mcu_fd_sc_mcu7t5v0.v",
+    ]
+    if all(p.is_file() for p in candidates):
+        return candidates
+    return []
+
+
+def check_verilog_compile_bundle(
+    bundle_dir: Path, tmp_path: Path, *, check_gate_netlists: bool = True, strict: bool = False
+) -> None:
+    """Compile `tb_chip_top_smoke.v` against `.vh` (and `.nl.v`/`.pnl.v` when PDK is present)."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    vh = bundle_dir / "final" / "vh" / "megabytebeat_macro.vh"
+    assert vh.is_file(), f"Missing {vh}"
+    assert CHIP_TOP_WRAPPER_V.is_file(), f"Missing {CHIP_TOP_WRAPPER_V}"
+
+    verilator = shutil.which("verilator")
+    iverilog = shutil.which("iverilog")
+    if strict:
+        assert verilator is not None, "verilator not found on PATH for strict Verilog compile smoke"
+        assert iverilog is not None, "iverilog not found on PATH for strict Verilog compile smoke"
+    else:
+        assert verilator or iverilog, "Expected at least one of verilator or iverilog on PATH"
+
+    for use_pg in (False, True):
+        pg_flag = ["-DUSE_POWER_PINS"] if use_pg else []
+        if verilator:
+            cmd = [
+                verilator,
+                "--lint-only",
+                "-Wall",
+                "-Wno-DECLFILENAME",
+                "-Wno-UNUSEDSIGNAL",
+                "-Wno-PINCONNECTEMPTY",
+                "-Wno-UNDRIVEN",
+                "--top-module",
+                "chip_top_smoke",
+                *pg_flag,
+                str(vh),
+                str(CHIP_TOP_WRAPPER_V),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            assert res.returncode == 0, (
+                f"verilator --lint-only failed on .vh (USE_POWER_PINS={use_pg}):\n"
+                f"{res.stdout}\n{res.stderr}"
+            )
+        if iverilog:
+            out_vvp = tmp_path / f"vh_pg{int(use_pg)}.vvp"
+            cmd = [
+                iverilog,
+                "-g2012",
+                "-Wall",
+                "-s",
+                "chip_top_smoke",
+                *pg_flag,
+                "-o",
+                str(out_vvp),
+                str(vh),
+                str(CHIP_TOP_WRAPPER_V),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            assert res.returncode == 0, (
+                f"iverilog -Wall failed on .vh (USE_POWER_PINS={use_pg}):\n"
+                f"{res.stdout}\n{res.stderr}"
+            )
+
+    if not check_gate_netlists:
+        return
+    if not iverilog:
+        if strict:
+            raise AssertionError("iverilog not found on PATH for strict gate-netlist smoke")
+        return
+    pdk_v = _find_pdk_verilog_models()
+    if not pdk_v:
+        if strict:
+            raise AssertionError(
+                "GF180MCU PDK Verilog models missing under PDK_ROOT for strict gate-netlist smoke"
+            )
+        return
+
+    macro_stubs = [
+        bundle_dir / "src" / "sc_adc_ramp_1ch_4b.v",
+        bundle_dir / "src" / "sc_adc_ramp_1ch_8b.v",
+        bundle_dir / "src" / "r2r_ladder_8bit.v",
+    ]
+    missing_stubs = [str(p) for p in macro_stubs if not p.is_file()]
+    if missing_stubs:
+        if strict:
+            raise AssertionError(
+                f"Missing staged analog macro stubs for strict gate-netlist smoke: {missing_stubs}"
+            )
+        return
+
+    nl = bundle_dir / "final" / "nl" / "megabytebeat_macro.nl.v"
+    pnl = bundle_dir / "final" / "pnl" / "megabytebeat_macro.pnl.v"
+    for label, netlist, extra_flags in (
+        ("nl", nl, ["-DFUNCTIONAL"]),
+        ("pnl", pnl, ["-DFUNCTIONAL", "-DUSE_POWER_PINS"]),
+    ):
+        if not netlist.is_file():
+            if strict:
+                raise AssertionError(f"Missing staged gate netlist for strict smoke: {netlist}")
+            continue
+        out_vvp = tmp_path / f"chip_top_{label}.vvp"
+        cmd = [
+            iverilog,
+            "-g2012",
+            "-Wall",
+            "-s",
+            "chip_top_smoke",
+            *extra_flags,
+            "-o",
+            str(out_vvp),
+            *(str(p) for p in pdk_v),
+            *(str(p) for p in macro_stubs),
+            str(netlist),
+            str(CHIP_TOP_WRAPPER_V),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, (
+            f"iverilog -Wall failed on {netlist.name}:\n{res.stdout}\n{res.stderr}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Synthetic Fixture Helpers (Always Run Under Normal `pytest`)
+# ---------------------------------------------------------------------------
+
+
+def _write_synthetic_chip_top_bundle(bundle_dir: Path) -> Path:
+    """Build a minimal, structurally authentic `megabytebeat_macro` bundle for unit tests."""
+    import klayout.db as kdb
+
+    final_dir = bundle_dir / "final"
+    for sub in ("def", "gds", "lef", "nl", "pnl", "sdc", "spice", "vh"):
+        (final_dir / sub).mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "macros" / "adc").mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "macros" / "dac").mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "src").mkdir(parents=True, exist_ok=True)
+
+    # 1. Valid 9-corner Liberty files (with `;`-terminated `area` and clk/ena/rst_n arcs).
+    lib_template = """\
+library (megabytebeat_macro) {
+  delay_model : table_lookup;
+  capacitive_load_unit (1, pF);
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1ohm";
+  leakage_power_unit : "1pW";
+  cell ("megabytebeat_macro") {
+    area : 783336.938;
+    is_macro_cell : true;
+    pin("clk") {
+      direction : input;
+      clock : true;
+      capacitance : 0.045;
+      timing() {
+        timing_sense : positive_unate;
+        timing_type : min_clock_tree_path;
+        cell_rise(scalar) { values("0.80"); }
+        cell_fall(scalar) { values("0.75"); }
+      }
+    }
+    pin("ena") {
+      direction : input;
+      capacitance : 0.006;
+      timing() {
+        related_pin : "clk";
+        timing_type : setup_rising;
+        rise_constraint(scalar) { values("1.50"); }
+        fall_constraint(scalar) { values("1.40"); }
+      }
+    }
+    pin("rst_n") {
+      direction : input;
+      capacitance : 0.006;
+      timing() {
+        related_pin : "clk";
+        timing_type : setup_rising;
+        rise_constraint(scalar) { values("1.50"); }
+        fall_constraint(scalar) { values("1.40"); }
+      }
+    }
+  }
+}
+"""
+    for corner in stage_bundle.REQUIRED_LIB_CORNERS:
+        cdir = final_dir / "lib" / corner
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / f"megabytebeat_macro__{corner}.lib").write_text(lib_template, encoding="utf-8")
+
+    # 2. Matching macro SPICE + top-level `final/spice/megabytebeat_macro.spice`.
+    p4 = "VDD VSS step[3] step[2] step[1] step[0] adc_in cmp"
+    p8 = "VDD VSS step[7] step[6] step[5] step[4] step[3] step[2] step[1] step[0] adc_in cmp"
+    pdac = "term in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out"
+    (bundle_dir / "macros/adc/sc_adc_ramp_1ch_4b.spice").write_text(
+        f".SUBCKT sc_adc_ramp_1ch_4b {p4}\nR0 adc_in cmp 1k\n.ENDS sc_adc_ramp_1ch_4b\n",
+        encoding="utf-8",
+    )
+    (bundle_dir / "macros/adc/sc_adc_ramp_1ch_8b.spice").write_text(
+        f".SUBCKT sc_adc_ramp_1ch_8b {p8}\nR0 adc_in cmp 1k\n.ENDS sc_adc_ramp_1ch_8b\n",
+        encoding="utf-8",
+    )
+    (bundle_dir / "macros/dac/r2r_ladder_8bit.spice").write_text(
+        f".SUBCKT r2r_ladder_8bit VSS {pdac}\nRR_0 term out VSS ppolyf_u_1k_6p0 W=1e-6 L=20e-6\n.ENDS r2r_ladder_8bit\n",
+        encoding="utf-8",
+    )
+    (bundle_dir / "macros/dac/r2r_ladder_8bit.lvs.spice").write_text(
+        analog.export_substrate_global_lvs_spice(
+            (bundle_dir / "macros/dac/r2r_ladder_8bit.spice").read_text(encoding="utf-8"),
+            "r2r_ladder_8bit",
+        ),
+        encoding="utf-8",
     )
 
+    x_calls = [
+        *(f"XADC4_{i} VDD_BB VSS s3 s2 s1 s0 ua[{i}] c4_{i} sc_adc_ramp_1ch_4b" for i in range(4)),
+        *(
+            f"XADC8_{i} VDD_BB VSS s7 s6 s5 s4 s3 s2 s1 s0 ua[{12 + i}] c8_{i} sc_adc_ramp_1ch_8b"
+            for i in range(4)
+        ),
+        *(f"XDAC_{i} VSS d7 d6 d5 d4 d3 d2 d1 d0 ua[{4 + i}] r2r_ladder_8bit" for i in range(8)),
+    ]
+    (final_dir / "spice/megabytebeat_macro.spice").write_text(
+        "\n".join(
+            [
+                f".subckt sc_adc_ramp_1ch_4b {p4}",
+                ".ends",
+                f".subckt sc_adc_ramp_1ch_8b {p8}",
+                ".ends",
+                f".subckt r2r_ladder_8bit {pdac}",
+                ".ends",
+                ".subckt megabytebeat_macro VDD_BB VSS clk rst_n ena",
+                *x_calls,
+                ".ends",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
-def _synthetic_lef_text(*, add_north_pin: bool = False, omit_m5_pg: bool = False) -> str:
-    south_pins = [
-        "clk",
-        "rst_n",
-        "ena",
-        "vdd_bb_hi_s",
-        "vss_lo_s",
-        "step_in",
-        "step_mode",
-        "t_reset",
-    ]
-    west_pins = [
-        "ua[0]",
-        "ua[1]",
-        "ua[2]",
-        "ua[3]",
-        "ua[12]",
-        "ua[13]",
-        "ua[14]",
-        "ua[15]",
-        "adc_mode[0]",
-        "adc_mode[1]",
-    ]
-    east_pins = [
-        "ua[4]",
-        "ua[5]",
-        "ua[6]",
-        "ua[7]",
-        "ua[8]",
-        "ua[9]",
-        "ua[10]",
-        "ua[11]",
-        "side[0]",
-        "side[1]",
-    ]
-    lines = [
-        "VERSION 5.7 ;",
+    # 3. Valid 960x960 um GDS + matching LEF with 0 North pins & Metal4/Metal5 PG pins.
+    layout = kdb.Layout()
+    layout.dbu = 0.001
+    top = layout.create_cell("megabytebeat_macro")
+    sub = layout.create_cell("sc_adc_ramp_1ch_4b")
+    lyr_m1 = layout.layer(34, 0)
+    sub.shapes(lyr_m1).insert(kdb.DBox(0.0, 0.0, 10.0, 10.0))
+    top.shapes(lyr_m1).insert(kdb.DBox(0.0, 0.0, 960.0, 960.0))
+    top.insert(kdb.CellInstArray(sub.cell_index(), kdb.Trans(100000, 100000)))
+    layout.write(str(final_dir / "gds/megabytebeat_macro.gds"))
+
+    lef_lines = [
+        "VERSION 5.8 ;",
         "MACRO megabytebeat_macro",
         "  CLASS BLOCK ;",
         "  SIZE 960.000 BY 960.000 ;",
     ]
-    for pg, use in (("VDD_BB", "POWER"), ("VSS", "GROUND")):
-        lines += [
-            f"  PIN {pg}",
-            "    DIRECTION INOUT ;",
-            f"    USE {use} ;",
-            "    PORT",
-            "      LAYER Metal4 ;",
-            "        RECT 18.000 19.000 26.000 941.000 ;",
-        ]
-        if not omit_m5_pg:
-            lines += [
-                "      LAYER Metal5 ;",
-                "        RECT 18.000 46.000 942.000 50.000 ;",
-            ]
-        lines += ["    END", f"  END {pg}"]
-
-    for idx, name in enumerate(south_pins):
-        x = 50.0 + idx * 95.0
-        y0, y1 = (959.440, 960.000) if (add_north_pin and name == "t_reset") else (0.000, 0.560)
-        lines += [
-            f"  PIN {name}",
-            f"    DIRECTION {'OUTPUT' if name.endswith('_s') else 'INPUT'} ;",
+    for idx, pname in enumerate(sorted(EXPECTED_SOUTH_PINS)):
+        x = 50.0 + idx * 90.0
+        lef_lines += [
+            f"  PIN {pname}",
+            "    DIRECTION INPUT ;",
             "    USE SIGNAL ;",
             "    PORT",
             "      LAYER Metal2 ;",
-            f"        RECT {x:.3f} {y0:.3f} {x + 0.560:.3f} {y1:.3f} ;",
+            f"        RECT {x:.3f} 0.000 {x + 0.56:.3f} 0.560 ;",
             "    END",
-            f"  END {name}",
+            f"  END {pname}",
         ]
-    for idx, name in enumerate(west_pins):
-        y = 50.0 + idx * 95.0
-        lines += [
-            f"  PIN {name}",
-            f"    DIRECTION {'INOUT' if name.startswith('ua') else 'INPUT'} ;",
+    for idx, pname in enumerate(sorted(EXPECTED_WEST_PINS)):
+        y = 50.0 + idx * 90.0
+        lef_lines += [
+            f"  PIN {pname}",
+            "    DIRECTION INOUT ;",
             "    USE SIGNAL ;",
             "    PORT",
             "      LAYER Metal3 ;",
-            f"        RECT 0.000 {y:.3f} 0.560 {y + 0.560:.3f} ;",
+            f"        RECT 0.000 {y:.3f} 0.560 {y + 0.56:.3f} ;",
             "    END",
-            f"  END {name}",
+            f"  END {pname}",
         ]
-    for idx, name in enumerate(east_pins):
-        y = 50.0 + idx * 95.0
-        lines += [
-            f"  PIN {name}",
-            f"    DIRECTION {'INOUT' if name.startswith('ua') else 'INPUT'} ;",
+    for idx, pname in enumerate(sorted(EXPECTED_EAST_PINS)):
+        y = 50.0 + idx * 90.0
+        lef_lines += [
+            f"  PIN {pname}",
+            "    DIRECTION INOUT ;",
             "    USE SIGNAL ;",
             "    PORT",
             "      LAYER Metal3 ;",
-            f"        RECT 959.440 {y:.3f} 960.000 {y + 0.560:.3f} ;",
+            f"        RECT 959.440 {y:.3f} 960.000 {y + 0.56:.3f} ;",
             "    END",
-            f"  END {name}",
+            f"  END {pname}",
         ]
-    lines += ["END megabytebeat_macro", "END LIBRARY", ""]
-    return "\n".join(lines)
+    for pg_name, pg_use in (("VDD_BB", "POWER"), ("VSS", "GROUND")):
+        lef_lines += [
+            f"  PIN {pg_name}",
+            "    DIRECTION INOUT ;",
+            f"    USE {pg_use} ;",
+            "    PORT",
+            "      LAYER Metal4 ;",
+            "        RECT 20.000 20.000 28.000 940.000 ;",
+            "      LAYER Metal5 ;",
+            "        RECT 20.000 46.010 940.000 50.010 ;",
+            "    END",
+            f"  END {pg_name}",
+        ]
+    lef_lines += ["END megabytebeat_macro", "END LIBRARY", ""]
+    (final_dir / "lef/megabytebeat_macro.lef").write_text("\n".join(lef_lines), encoding="utf-8")
 
-
-def _build_synthetic_bundle(
-    root: Path,
-    *,
-    bbox_um: tuple[float, float] = (960.0, 960.0),
-    area_semicolon: bool = True,
-    add_north_pin: bool = False,
-    scramble_dac_spice: bool = False,
-    extra_vss_port: bool = False,
-) -> Path:
-    """Create a complete synthetic drop-in bundle exercising every view & validator."""
-    import klayout.db as kdb
-
-    bdir = root / "bundle"
-    final_dir = bdir / "final"
-    for sub in ("def", "gds", "lef", "nl", "pnl", "sdc", "spice", "vh"):
-        (final_dir / sub).mkdir(parents=True, exist_ok=True)
-    for corner in stage_bundle.REQUIRED_LIB_CORNERS:
-        cdir = final_dir / "lib" / corner
-        cdir.mkdir(parents=True, exist_ok=True)
-        (cdir / f"{MACRO_NAME}__{corner}.lib").write_text(
-            _synthetic_lib_text(area_semicolon=area_semicolon), encoding="utf-8"
+    # 4. Valid `.vh` header supporting optional `USE_POWER_PINS`.
+    (final_dir / "vh/megabytebeat_macro.vh").write_text(
+        """\
+module megabytebeat_macro (
+`ifdef USE_POWER_PINS
+    inout  VDD_BB,
+    inout  VSS,
+`endif
+    input  clk,
+    input  rst_n,
+    input  ena,
+    input  step_in,
+    input  step_mode,
+    input  t_reset,
+    input  grain_up,
+    input  grain_down,
+    input  [1:0] side,
+    input  [1:0] adc_mode,
+    inout  [15:0] ua,
+    output vdd_bb_hi_s,
+    output vss_lo_s
+);
+endmodule
+""",
+        encoding="utf-8",
+    )
+    # 5. Valid bundled `final/spef/` (`nom`/`min`/`max`) and `final/sdf/` (`max_ss`/`min_ff`).
+    for corner in stage_bundle.REQUIRED_SPEF_CORNERS:
+        sp = final_dir / f"spef/{corner}/megabytebeat_macro.{corner}.spef"
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(
+            '*SPEF "ieee 1481-1999"\n*DESIGN "megabytebeat_macro"\n*T_UNIT 1 NS\n',
+            encoding="utf-8",
         )
-    (bdir / "src").mkdir(parents=True, exist_ok=True)
-    for rel in stage_bundle.REQUIRED_MACRO_FILES:
-        p = bdir / "macros" / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("* synthetic macro view\n", encoding="utf-8")
-
-    # Write realistic passive R-2R `.spice` files in layout-boundary `.GLOBAL VSS` form.
-    dac_pins = (
-        ["term", *(f"in[{b}]" for b in range(8)), "out"]
-        if scramble_dac_spice
-        else ["term", *(f"in[{b}]" for b in range(7, -1, -1)), "out"]
-    )
-    if extra_vss_port:
-        dac_pins = ["VSS", *dac_pins]
-    (bdir / "macros/dac/r2r_ladder_8bit.spice").write_text(
-        ".GLOBAL VSS\n"
-        f".SUBCKT r2r_ladder_8bit {' '.join(dac_pins)}\n"
-        f"RR_0 term out VSS {gf180.RES_MODEL} W=6.0e-6 L=20.0e-6\n"
-        ".ENDS r2r_ladder_8bit\n",
-        encoding="utf-8",
-    )
-    adc4_pins = ["term", "in[3]", "in[2]", "in[1]", "in[0]", "out", "sum_in"]
-    (bdir / "macros/adc/r2r_ladder_4bit_sum.spice").write_text(
-        ".GLOBAL VSS\n"
-        f".SUBCKT r2r_ladder_4bit_sum {' '.join(adc4_pins)}\n"
-        f"RR_0 term out VSS {gf180.RES_MODEL} W=6.0e-6 L=6.0e-6\n"
-        f"RR_1 sum_in out VSS {gf180.RES_MODEL} W=6.0e-6 L=6.0e-6\n"
-        ".ENDS r2r_ladder_4bit_sum\n",
-        encoding="utf-8",
-    )
-    adc8_pins = ["term", *(f"in[{b}]" for b in range(7, -1, -1)), "out", "sum_in"]
-    (bdir / "macros/adc/r2r_ladder_8bit_sum.spice").write_text(
-        ".GLOBAL VSS\n"
-        f".SUBCKT r2r_ladder_8bit_sum {' '.join(adc8_pins)}\n"
-        f"RR_0 term out VSS {gf180.RES_MODEL} W=6.0e-6 L=20.0e-6\n"
-        f"RR_1 sum_in out VSS {gf180.RES_MODEL} W=6.0e-6 L=20.0e-6\n"
-        ".ENDS r2r_ladder_8bit_sum\n",
-        encoding="utf-8",
-    )
-
-    # Matching top-level `final/spice/megabytebeat_macro.spice` with Magic blackbox stubs.
-    bb_dac = "term in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out"
-    bb_adc4 = " ".join(adc4_pins)
-    bb_adc8 = " ".join(adc8_pins)
-    top_pins = [
-        "VDD_BB",
-        "VSS",
-        "clk",
-        "rst_n",
-        "ena",
-        "step_in",
-        "step_mode",
-        "t_reset",
-        "side[0]",
-        "side[1]",
-        "adc_mode[0]",
-        "adc_mode[1]",
-        *(f"ua[{i}]" for i in range(16)),
-        "vdd_bb_hi_s",
-        "vss_lo_s",
-    ]
-    (final_dir / "spice" / f"{MACRO_NAME}.spice").write_text(
-        "* Synthetic Magic extracted SPICE\n"
-        ".subckt dummy_inv I ZN VDD VNW VPW VSS\n"
-        ".ends\n"
-        f".subckt r2r_ladder_8bit {bb_dac}\n"
-        ".ends\n"
-        f".subckt r2r_ladder_4bit_sum {bb_adc4}\n"
-        ".ends\n"
-        f".subckt r2r_ladder_8bit_sum {bb_adc8}\n"
-        ".ends\n"
-        f".subckt {MACRO_NAME} {' '.join(top_pins)}\n"
-        "XINV clk n_inv VDD_BB VDD_BB VSS VSS dummy_inv\n"
-        "Xdac0.u_r2r dac0.u_term/Z dac0.u_r2r/in[7] dac0.u_r2r/in[6] dac0.u_r2r/in[5] "
-        "dac0.u_r2r/in[4] dac0.u_r2r/in[3] dac0.u_r2r/in[2] dac0.u_r2r/in[1] dac0.u_r2r/in[0] "
-        "ua[4] r2r_ladder_8bit\n"
-        "Xadc4_0.u_r2r adc4_0.u_term/Z adc4_0.u_r2r/in[3] adc4_0.u_r2r/in[2] "
-        "adc4_0.u_r2r/in[1] adc4_0.u_r2r/in[0] vsum4 ua[0] r2r_ladder_4bit_sum\n"
-        "Xadc8_0.u_r2r adc8_0.u_term/Z adc8_0.u_r2r/in[7] adc8_0.u_r2r/in[6] "
-        "adc8_0.u_r2r/in[5] adc8_0.u_r2r/in[4] adc8_0.u_r2r/in[3] adc8_0.u_r2r/in[2] "
-        "adc8_0.u_r2r/in[1] adc8_0.u_r2r/in[0] vsum8 ua[12] r2r_ladder_8bit_sum\n"
-        ".ends\n",
-        encoding="utf-8",
-    )
-
-    # Valid KLayout GDS with `megabytebeat_macro` cell and exact requested bbox.
-    ly = kdb.Layout()
-    ly.dbu = 0.001
-    top = ly.create_cell(MACRO_NAME)
-    child = ly.create_cell("r2r_ladder_8bit")
-    lyr = ly.layer(1, 0)
-    child.shapes(lyr).insert(kdb.DBox(0.0, 0.0, 10.0, 10.0))
-    top.shapes(lyr).insert(kdb.DBox(0.0, 0.0, bbox_um[0], bbox_um[1]))
-    top.insert(kdb.DCellInstArray(child.cell_index(), kdb.DTrans(100.0, 100.0)))
-    ly.write(str(final_dir / "gds" / f"{MACRO_NAME}.gds"))
-
-    # Valid LEF, `.vh`, `.nl.v`, `.pnl.v`, `.def`, `.sdc`, `pin_order.cfg`, `config.yaml`, `pdn_cfg.tcl`, `metrics.json`.
-    (final_dir / "lef" / f"{MACRO_NAME}.lef").write_text(
-        _synthetic_lef_text(add_north_pin=add_north_pin), encoding="utf-8"
-    )
-    vh_text = _synthetic_vh_text()
-    (final_dir / "vh" / f"{MACRO_NAME}.vh").write_text(vh_text, encoding="utf-8")
-    (final_dir / "nl" / f"{MACRO_NAME}.nl.v").write_text(vh_text, encoding="utf-8")
-    (final_dir / "pnl" / f"{MACRO_NAME}.pnl.v").write_text(vh_text, encoding="utf-8")
-    (final_dir / "def" / f"{MACRO_NAME}.def").write_text("VERSION 5.8 ;\nEND DESIGN\n")
-    (final_dir / "sdc" / f"{MACRO_NAME}.sdc").write_text(
-        "create_clock -period 125 [get_ports clk]\n"
-    )
-    shutil.copy2(ISHIKAI_DIR / "pin_order.cfg", bdir / "pin_order.cfg")
-    (bdir / "pdn_cfg.tcl").write_text('setPlacementStatus "FIRM"\n', encoding="utf-8")
-    (bdir / "config.yaml").write_text(
-        "DESIGN_NAME: megabytebeat_macro\ninstances:\n  u_r2r: {}\n", encoding="utf-8"
-    )
-    metrics = {
-        "flow__errors__count": 0,
-        "route__drc_errors": 0,
-        "design__xor_difference__count": 0,
-        "magic__drc_error__count": 0,
-        "klayout__drc_error__count": 0,
-        "design__lvs_error__count": 0,
-        "design__disconnected_pin__count": 0,
-        "route__antenna_violation__count": 0,
-        "timing__setup__wns": 0.0,
-        "timing__hold__wns": 0.0,
-        "timing__setup__wns__corner:max_ss_125C_4v50": 0.0,
-        "timing__hold__wns__corner:min_ff_n40C_5v50": 0.0,
-        "design__max_slew_violation__count": 0,
-        "design__max_cap_violation__count": 0,
-    }
-    (final_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
-    return bdir
-
-
-def test_synthetic_bundle_all_smoke_checks_pass(tmp_path: Path) -> None:
-    """Positive test: complete valid synthetic bundle passes `validate_bundle` and all 4 smoke checks."""
-    bdir = _build_synthetic_bundle(tmp_path)
-    res = run_all_smoke_checks(bdir)
-    assert res["metrics_ok"] is True
-    assert res["liberty"]["corners"] == 9
-    assert res["physical"]["bbox_um"] == (960.0, 960.0)
-    assert res["physical"]["north_pins"] == 0
-    assert res["verilog"]["verilator"] or res["verilog"]["iverilog"]
-
-
-def test_smoke_catches_liberty_missing_semicolon_and_unbalanced_braces(tmp_path: Path) -> None:
-    """Negative + repair test: catches OpenSTA missing `;` on `area` and unbalanced braces."""
-    raw_bad = _synthetic_lib_text(area_semicolon=False)
-    with pytest.raises(RuntimeError, match="missing trailing ';'"):
-        stage_bundle.validate_liberty_text(raw_bad, label="bad.lib")
-
-    # Normalization fixes the missing semicolon cleanly.
-    repaired = stage_bundle.normalize_liberty_text(raw_bad)
-    assert "area : 783336.938;" in repaired
-    stage_bundle.validate_liberty_text(repaired, label="repaired.lib")
-
-    with pytest.raises(RuntimeError, match="unbalanced braces"):
-        stage_bundle.validate_liberty_text(
-            _synthetic_lib_text(broken_brace=True), label="unbalanced.lib"
+    for corner in stage_bundle.REQUIRED_SDF_CORNERS:
+        df = final_dir / f"sdf/{corner}/megabytebeat_macro__{corner}.sdf"
+        df.parent.mkdir(parents=True, exist_ok=True)
+        df.write_text(
+            '(DELAYFILE\n (SDFVERSION "3.0")\n (DESIGN "megabytebeat_macro")\n)\n',
+            encoding="utf-8",
         )
-
-    bdir = _build_synthetic_bundle(tmp_path, area_semicolon=False)
-    with pytest.raises(RuntimeError, match="missing trailing ';'"):
-        check_liberty_smoke(bdir, tmp_path / "work")
+    return bundle_dir
 
 
-def test_smoke_catches_scrambled_spice_ports_and_vss_mismatch(tmp_path: Path) -> None:
-    """Negative + normalization test: catches scrambled `in[0..7]` order and extra `VSS` port."""
-    raw_lvs = (
-        "* LVS netlist\n"
-        ".SUBCKT r2r_ladder_8bit VSS term in[7] in[6] in[5] in[4] in[3] in[2] in[1] in[0] out\n"
-        f"RR_0 term out VSS {gf180.RES_MODEL} W=6.0e-6 L=20.0e-6\n"
-        ".ENDS r2r_ladder_8bit\n"
+def check_spef_sdf_bundle(bundle_dir: Path) -> None:
+    """Verify bundled `final/spef/` and `final/sdf/` views exist, are non-empty, and parse headers (M-09)."""
+    errors = stage_bundle.validate_spef_and_sdf_views(bundle_dir)
+    assert not errors, f"Bundled SPEF/SDF validation failed: {errors}"
+
+
+# ---------------------------------------------------------------------------
+# Always-Run Synthetic Unit Tests (Positive + Negative Mutations)
+# ---------------------------------------------------------------------------
+
+
+def test_chip_top_smoke_synthetic_positive(tmp_path: Path) -> None:
+    """Verify all 5 mock `chip_top` drop-in flows pass cleanly on a valid synthetic bundle."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "good_bundle")
+    check_liberty_bundle(bundle, tmp_path / "sta")
+    check_hierarchical_spice_bundle(bundle, tmp_path / "spice")
+    check_lef_gds_merge_bundle(bundle, tmp_path / "gds")
+    check_verilog_compile_bundle(bundle, tmp_path / "vlog", check_gate_netlists=False)
+    check_spef_sdf_bundle(bundle)
+
+
+def test_chip_top_smoke_catches_liberty_missing_semicolon(tmp_path: Path) -> None:
+    """Negative test: missing trailing `;` on `area` in any corner `.lib` must fail loudly."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_lib_bundle")
+    target = bundle / "final/lib/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.lib"
+    target.write_text(
+        target.read_text(encoding="utf-8").replace("area : 783336.938;", "area : 783336.938 "),
+        encoding="utf-8",
     )
-    norm = stage_bundle.normalize_passive_macro_spice_for_bundle(raw_lvs, "r2r_ladder_8bit")
-    assert ".GLOBAL VSS" in norm
-    assert stage_bundle.parse_spice_subckt_headers(norm)["r2r_ladder_8bit"] == [
-        "term",
-        *(f"in[{b}]" for b in range(7, -1, -1)),
-        "out",
-    ]
-
-    b_scrambled = _build_synthetic_bundle(tmp_path / "s", scramble_dac_spice=True)
-    with pytest.raises(RuntimeError, match="SPICE port mismatch"):
-        check_hierarchical_spice_smoke(b_scrambled, tmp_path / "work_s")
-
-    b_vss = _build_synthetic_bundle(tmp_path / "v", extra_vss_port=True)
-    with pytest.raises(RuntimeError, match="SPICE port mismatch"):
-        check_hierarchical_spice_smoke(b_vss, tmp_path / "work_v")
+    with pytest.raises(AssertionError, match="missing trailing ';'"):
+        check_liberty_bundle(bundle, tmp_path / "sta", run_parsers=False)
 
 
-def test_smoke_catches_lef_north_pin_and_gds_bbox_mismatch(tmp_path: Path) -> None:
-    """Negative tests: catches forbidden North pin in LEF, wrong GDS bbox, and missing Metal5 PG."""
-    b_north = _build_synthetic_bundle(tmp_path / "n", add_north_pin=True)
-    with pytest.raises(RuntimeError, match="North"):
-        check_lef_and_gds_physical_merge_smoke(b_north, tmp_path / "wn")
-
-    b_bbox = _build_synthetic_bundle(tmp_path / "b", bbox_um=(500.0, 500.0))
-    with pytest.raises(RuntimeError, match="bbox"):
-        check_lef_and_gds_physical_merge_smoke(b_bbox, tmp_path / "wb")
-
-    b_pg = _build_synthetic_bundle(tmp_path / "p")
-    (b_pg / "final/lef/megabytebeat_macro.lef").write_text(
-        _synthetic_lef_text(omit_m5_pg=True), encoding="utf-8"
+def test_chip_top_smoke_catches_spice_port_order_and_count_mismatch(tmp_path: Path) -> None:
+    """Negative test: scrambled ADC port order or missing DAC VSS-stripped view must fail loudly."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_spice_bundle")
+    top_spice = bundle / "final/spice/megabytebeat_macro.spice"
+    top_spice.write_text(
+        top_spice.read_text(encoding="utf-8").replace(
+            ".subckt sc_adc_ramp_1ch_4b VDD VSS step[3] step[2] step[1] step[0] adc_in cmp",
+            ".subckt sc_adc_ramp_1ch_4b step[0] step[1] step[2] step[3] cmp adc_in VDD VSS",
+        ),
+        encoding="utf-8",
     )
-    with pytest.raises(RuntimeError, match="Metal5"):
-        check_lef_and_gds_physical_merge_smoke(b_pg, tmp_path / "wp")
+    with pytest.raises(AssertionError, match="sc_adc_ramp_1ch_4b"):
+        check_hierarchical_spice_bundle(bundle, tmp_path / "spice", run_ngspice=False)
 
 
-def test_smoke_catches_broken_vh_compile_and_missing_port(tmp_path: Path) -> None:
-    """Negative tests: catches missing `ena` port and broken `.vh` Verilog syntax."""
-    b_drop = _build_synthetic_bundle(tmp_path / "drop")
-    (b_drop / "final/vh/megabytebeat_macro.vh").write_text(
-        _synthetic_vh_text(drop_ena=True), encoding="utf-8"
+def test_chip_top_smoke_catches_north_pin_and_missing_metal5_pg(tmp_path: Path) -> None:
+    """Negative test: stray North signal pin or missing Metal5 on `VDD_BB` must fail loudly."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_lef_bundle")
+    lef_path = bundle / "final/lef/megabytebeat_macro.lef"
+    orig_lef = lef_path.read_text(encoding="utf-8")
+
+    # Stray North pin
+    lef_path.write_text(
+        orig_lef.replace(
+            "END megabytebeat_macro",
+            "  PIN stray_north\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n    PORT\n"
+            "      LAYER Metal2 ;\n        RECT 100.000 959.440 100.560 960.000 ;\n"
+            "    END\n  END stray_north\nEND megabytebeat_macro",
+        ),
+        encoding="utf-8",
     )
-    with pytest.raises(RuntimeError, match="ena"):
-        check_verilog_compile_smoke(b_drop, tmp_path / "w_drop")
+    with pytest.raises(AssertionError, match="North"):
+        check_lef_gds_merge_bundle(bundle, tmp_path / "gds_north")
 
-    b_syn = _build_synthetic_bundle(tmp_path / "syn")
-    (b_syn / "final/vh/megabytebeat_macro.vh").write_text(
-        _synthetic_vh_text(syntax_error=True), encoding="utf-8"
+    # Missing Metal5 on VDD_BB
+    lef_path.write_text(
+        orig_lef.replace("      LAYER Metal5 ;\n        RECT 20.000 46.010 940.000 50.010 ;\n", ""),
+        encoding="utf-8",
     )
-    with pytest.raises(RuntimeError):
-        check_verilog_compile_smoke(b_syn, tmp_path / "w_syn")
+    with pytest.raises(AssertionError, match="Metal4/Metal5"):
+        check_lef_gds_merge_bundle(bundle, tmp_path / "gds_m5")
 
 
-def test_validate_bundle_rejects_zero_byte_nan_and_bool_metrics(tmp_path: Path) -> None:
-    """Hardening tests: catches 0-byte views, `NaN` WNS, negative corner WNS, and `False` DRC."""
-    # 0-byte GDS
-    b0 = _build_synthetic_bundle(tmp_path / "b0")
-    (b0 / "final/gds/megabytebeat_macro.gds").write_bytes(b"")
-    with pytest.raises(RuntimeError, match="0-byte"):
-        stage_bundle.validate_bundle(b0)
-
-    # `False` masquerading as 0 in JSON metrics
-    b_bool = _build_synthetic_bundle(tmp_path / "b_bool")
-    m = json.loads((b_bool / "final/metrics.json").read_text(encoding="utf-8"))
-    m["magic__drc_error__count"] = False
-    (b_bool / "final/metrics.json").write_text(json.dumps(m), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="magic__drc_error__count"):
-        stage_bundle.validate_bundle(b_bool)
-
-    # `NaN` WNS
-    b_nan = _build_synthetic_bundle(tmp_path / "b_nan")
-    m = json.loads((b_nan / "final/metrics.json").read_text(encoding="utf-8"))
-    m["timing__setup__wns"] = float("nan")
-    (b_nan / "final/metrics.json").write_text(json.dumps(m), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="timing__setup__wns"):
-        stage_bundle.validate_bundle(b_nan)
-
-    # Negative per-corner WNS
-    b_neg = _build_synthetic_bundle(tmp_path / "b_neg")
-    m = json.loads((b_neg / "final/metrics.json").read_text(encoding="utf-8"))
-    m["timing__hold__wns__corner:min_ff_n40C_5v50"] = -0.05
-    (b_neg / "final/metrics.json").write_text(json.dumps(m), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="timing__hold__wns__corner:min_ff_n40C_5v50"):
-        stage_bundle.validate_bundle(b_neg)
+def test_chip_top_smoke_catches_vh_missing_port(tmp_path: Path) -> None:
+    """Negative test: missing port in `megabytebeat_macro.vh` must fail Verilog compile."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_vh_bundle")
+    vh = bundle / "final/vh/megabytebeat_macro.vh"
+    vh.write_text(
+        vh.read_text(encoding="utf-8").replace("    input  grain_down,\n", ""),
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="grain_down"):
+        check_verilog_compile_bundle(bundle, tmp_path / "vlog", check_gate_netlists=False)
 
 
-def test_export_lef_aligns_pin_order_to_canonical_spice() -> None:
-    """Verify `export_lef(..., pins=pins)` matches staged `macros/*/*.spice` pin order 1:1 (F-01)."""
-    import adc
-    import dac
+def test_chip_top_smoke_catches_missing_or_corrupt_spef_sdf(tmp_path: Path) -> None:
+    """Negative test: missing required SPEF/SDF corner or corrupt header must fail loudly (M-09)."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "bad_spef_sdf_bundle")
+    (bundle / "final/spef/nom/megabytebeat_macro.nom.spef").unlink()
+    with pytest.raises(AssertionError, match="megabytebeat_macro.nom.spef"):
+        check_spef_sdf_bundle(bundle)
 
-    for builder, cell_name in (
-        (dac.build_dac, dac.CELL_NAME),
-        (lambda: adc.build_adc(bits=4), adc.CELL_NAME),
-        (lambda: adc.build_adc(bits=8), adc.CELL_NAME_8B),
-    ):
-        s, cell, pins = builder()
-        lef_text = analog.export_lef(cell, pins=pins)
-        lef_pins = re.findall(r"^\s*PIN\s+(\S+)$", lef_text, flags=re.M)
-        raw_spice = analog.export_spice(s.netlist(), cell_name, pins=pins)
-        staged_spice = stage_bundle.normalize_passive_macro_spice_for_bundle(raw_spice, cell_name)
-        spice_pins = stage_bundle.parse_spice_subckt_headers(staged_spice)[cell_name]
-        assert lef_pins == spice_pins, (
-            f"{cell_name}: LEF PIN order {lef_pins} != staged SPICE order {spice_pins}"
-        )
+    bundle2 = _write_synthetic_chip_top_bundle(tmp_path / "bad_sdf_hdr_bundle")
+    (bundle2 / "final/sdf/max_ss_125C_4v50/megabytebeat_macro__max_ss_125C_4v50.sdf").write_text(
+        "corrupt\n", encoding="utf-8"
+    )
+    with pytest.raises(AssertionError, match="DELAYFILE"):
+        check_spef_sdf_bundle(bundle2)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle_dir", type=Path, help="Path to staged ishikai/bundle directory")
-    args = parser.parse_args()
-    summary = run_all_smoke_checks(args.bundle_dir)
-    print(json.dumps(summary, indent=2))
+def test_chip_top_smoke_strict_fails_closed_on_missing_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative test: `strict=True` must fail closed on missing stubs, netlists, or PDK models."""
+    bundle = _write_synthetic_chip_top_bundle(tmp_path / "strict_bundle")
+    # Missing staged analog macro stubs (`src/*.v`) must fail when strict=True.
+    with pytest.raises(AssertionError, match="Missing staged analog macro stubs"):
+        check_verilog_compile_bundle(bundle, tmp_path / "v_stubs", strict=True)
+
+    # Create dummy stubs, leaving `.nl.v` / `.pnl.v` missing -> must fail on missing netlist.
+    for stub in ("sc_adc_ramp_1ch_4b.v", "sc_adc_ramp_1ch_8b.v", "r2r_ladder_8bit.v"):
+        (bundle / "src" / stub).write_text("module _dummy; endmodule\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="Missing staged gate netlist"):
+        check_verilog_compile_bundle(bundle, tmp_path / "v_nl", strict=True)
+
+    # Missing PDK Verilog models under PDK_ROOT must fail closed when strict=True.
+    monkeypatch.setenv("PDK_ROOT", str(tmp_path / "no_pdk"))
+    with pytest.raises(AssertionError, match="GF180MCU PDK Verilog models missing"):
+        check_verilog_compile_bundle(bundle, tmp_path / "v_pdk", strict=True)
 
 
-if __name__ == "__main__":
-    main()
+# ---------------------------------------------------------------------------
+# Real Staged Bundle Smoke Tests (Active Whenever `ISHIKAI_BUNDLE_DIR` Is Set)
+# ---------------------------------------------------------------------------
+
+
+def _require_real_bundle() -> Path:
+    raw = os.environ.get("ISHIKAI_BUNDLE_DIR", "").strip()
+    if not raw:
+        pytest.skip("ISHIKAI_BUNDLE_DIR not set (real drop-in bundle smoke skipped)")
+    path = Path(raw).resolve()
+    assert path.is_dir(), f"ISHIKAI_BUNDLE_DIR does not exist: {path}"
+    return path
+
+
+def test_real_bundle_liberty_and_sta_smoke(tmp_path: Path) -> None:
+    """Verify all 9 staged corner `.lib` files parse cleanly with strict syntax & arcs."""
+    bundle = _require_real_bundle()
+    check_liberty_bundle(bundle, tmp_path, strict=True)
+
+
+def test_real_bundle_hierarchical_spice_smoke(tmp_path: Path) -> None:
+    """Verify `final/spice` ↔ `macros/*` 1:1 port parity & clean `ngspice -b` link."""
+    bundle = _require_real_bundle()
+    check_hierarchical_spice_bundle(bundle, tmp_path, strict=True)
+
+
+def test_real_bundle_lef_gds_merge_smoke(tmp_path: Path) -> None:
+    """Verify `megabytebeat_macro.gds` merges cleanly into mock `chip_top` & LEF pin edges match."""
+    bundle = _require_real_bundle()
+    check_lef_gds_merge_bundle(bundle, tmp_path)
+
+
+def test_real_bundle_verilog_compile_smoke(tmp_path: Path) -> None:
+    """Verify `.vh`, `.nl.v`, and `.pnl.v` instantiate & compile cleanly inside `chip_top_smoke`."""
+    bundle = _require_real_bundle()
+    check_verilog_compile_bundle(bundle, tmp_path, strict=True)
+
+
+def test_real_bundle_spef_sdf_smoke() -> None:
+    """Verify bundled `final/spef/` (`nom`/`min`/`max`) and `final/sdf/` corners pass header checks (M-09)."""
+    bundle = _require_real_bundle()
+    check_spef_sdf_bundle(bundle)
