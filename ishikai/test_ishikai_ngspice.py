@@ -1075,15 +1075,15 @@ def test_reset_standby_power_gating(cosim_run: CosimRun):
 
 def test_closed_loop_adc_sweep_alignment(cosim_run: CosimRun):
     """Verify Sweep 1 & Sweep 2 settle identically to [5, 1, 2, 0] with 0 LSB skew."""
-    sw1 = cosim_run.decode_abcd(cosim_run.row_at(590.0))
-    sw2 = cosim_run.decode_abcd(cosim_run.row_at(1095.0))
+    sw1 = cosim_run.decode_abcd(cosim_run.row_at(715.0))
+    sw2 = cosim_run.decode_abcd(cosim_run.row_at(1220.0))
     assert sw1 == sw2 == [5, 1, 2, 0], f"Sweep1={sw1}, Sweep2={sw2} (expected [5, 1, 2, 0])"
 
 
 def test_dynamic_cv_step_and_zero_crosstalk(cosim_run: CosimRun):
     """Verify Ch0 stays pinned at 5 (zero crosstalk) while Ch1..3 slam to [9..10, 4, 15]."""
-    sw1 = cosim_run.decode_abcd(cosim_run.row_at(590.0))
-    sw3 = cosim_run.decode_abcd(cosim_run.row_at(2095.0))
+    sw1 = cosim_run.decode_abcd(cosim_run.row_at(715.0))
+    sw3 = cosim_run.decode_abcd(cosim_run.row_at(2220.0))
     assert sw3[0] == sw1[0] == 5, f"Ch0 crosstalk: expected 5, got {sw3[0]}"
     assert sw3[1] in (9, 10) and sw3[2] == 4 and sw3[3] == 15, f"Dynamic step tracking: {sw3}"
 
@@ -1110,7 +1110,7 @@ def test_end_to_end_bytebeat_analog_waveform(cosim_run: CosimRun):
     worst_info = ""
     for sample_t, t_tick in enumerate(tick_times_us[:-2]):
         t_measure = t_tick + 85.0
-        if t_measure > 2100.0:
+        if t_measure > 2225.0:
             break
         r_m = cosim_run.row_at(t_measure)
         a, b, c, d = cosim_run.decode_abcd(cosim_run.row_at(t_tick + 5.0))

@@ -172,6 +172,95 @@ async def cocotb_ena_flush_clears_syncs(dut):
 
 
 @cocotb.test()
+async def cocotb_async_rst_n_and_ena_cdc(dut):
+    """Verify 2-FF `rst_n`/`ena` CDC: `clk==1` `rst_n` release (no Sweep-1 corruption), async `ena`, and 20 ns `rst_n` glitch."""
+    h = TransportHarness(dut, VARIANTS["ishikai"], enable=True)
+    await h.adapter.init_in_reset(side=0, adc_mode=0, ena_during_reset=True)
+    h.set_knobs((5, 1, 3, 2))
+    h.adc.start()
+    assert h.adc8 is not None
+    h.adc8.set_codes([0, 0, 0, 0])
+    h.adc8.start()
+    try:
+        # 1. Release `rst_n` mid-HIGH (`clk == 1`) with `ena == 1` already asserted:
+        #    2-FF reset bridge + 2-FF `ena` sync must start cleanly with zero Sweep-1 corruption.
+        await RisingEdge(dut.clk)
+        await Timer(15, unit="ns")
+        dut.rst_n.value = 1
+        for _ in range(5):
+            await RisingEdge(dut.clk)
+        await h.run_ticks(24)
+
+        # Advance grain to 1 in DMM mode so non-zero state must be cleared by subsequent flush/glitch.
+        await h.run_ticks(8, step_mode=True, step_in=True, side=3)
+        assert (h.t >> 8) == 1
+        assert h.dac.codes() == [1] * 8
+
+        # 2. Async `ena 1 -> 0` mid-HIGH (`clk == 1`): must emit exactly 1 flush pulse on both
+        #    `gclk` and `gclk_adc`, clamp all ladders, and cleanly reset downstream sync state.
+        flush_gclk = 0
+        flush_gadc = 0
+
+        async def _count_flush():
+            nonlocal flush_gclk, flush_gadc
+            while True:
+                await RisingEdge(dut.clk)
+                await Timer(25, unit="ns")
+                if int(dut.u_dut.gclk.value) == 1:
+                    flush_gclk += 1
+                if int(dut.u_dut.gclk_adc.value) == 1:
+                    flush_gadc += 1
+
+        mon = cocotb.start_soon(_count_flush())
+        await RisingEdge(dut.clk)
+        await Timer(20, unit="ns")
+        dut.ena.value = 0
+        dut.step_in.value = 0
+        dut.step_mode.value = 0
+        for _ in range(600):
+            await RisingEdge(dut.clk)
+        await Timer(30, unit="ns")
+        mon.cancel()
+        assert flush_gclk == 1, f"Expected 1 flush gclk pulse on async ena 1->0, got {flush_gclk}"
+        assert flush_gadc == 1, (
+            f"Expected 1 flush gclk_adc pulse on async ena 1->0, got {flush_gadc}"
+        )
+        assert h.adc.ladder_codes() == [0] * 4
+        assert h.adc8.ladder_codes() == [0] * 4
+        assert h.dac.codes() == [0] * 8
+
+        # 3. Async `ena 0 -> 1` mid-HIGH (`clk == 1`), advance to grain 1, then inject a narrow
+        #    20 ns `rst_n` low glitch strictly inside `clk == 1`: async-assert 2-FF bridge must
+        #    capture it and synchronously reset the entire core back to `t=0` (no async/sync split).
+        await RisingEdge(dut.clk)
+        await Timer(20, unit="ns")
+        dut.ena.value = 1
+        h.reset_golden_state()
+        h.set_knobs((5, 1, 3, 2))
+        await h.run_ticks(8, step_mode=True, step_in=True, side=3)
+        assert (h.t >> 8) == 1
+        assert h.dac.codes() == [1] * 8
+
+        await RisingEdge(dut.clk)
+        await Timer(15, unit="ns")
+        dut.rst_n.value = 0
+        dut.step_in.value = 0
+        dut.step_mode.value = 0
+        await Timer(20, unit="ns")
+        dut.rst_n.value = 1
+        for _ in range(5):
+            await RisingEdge(dut.clk)
+        h.reset_golden_state()
+        h.set_knobs((5, 1, 3, 2))
+        await h.run_ticks(8, side=3)
+        assert (h.t >> 8) == 0
+        assert h.dac.codes() == [0] * 8
+    finally:
+        h.adc.stop()
+        h.adc8.stop()
+
+
+@cocotb.test()
 async def cocotb_sides_and_live_lut_sweep(dut):
     """Verify all 4 `Side` banks (SIDE_A, SIDE_B, BONUS, DMM) and live ADC LUT sweeps."""
     async with TransportHarness(dut, VARIANTS["ishikai"]) as h:
@@ -365,15 +454,15 @@ def test_ishikai_transport() -> None:
 
 
 def test_ishikai_ties_and_div250() -> None:
-    """Verify ISHI-KAI tie outputs, `/25`+`/250` half-phase clock gates, quiet/active/flush & sync clear."""
+    """Verify ISHI-KAI tie outputs, `/25`+`/250` half-phase clock gates, quiet/active/flush & 2-FF CDC."""
     run_cocotb_test(
         "ishikai",
         test_module="ishikai.test_ishikai_cocotb",
         test_filter=(
             "cocotb_(standby_ties_and_clamp|div250_quiet_when_disabled|"
-            "div250_active_and_flush|ena_flush_clears_syncs)"
+            "div250_active_and_flush|ena_flush_clears_syncs|async_rst_n_and_ena_cdc)"
         ),
-        min_tests=4,
+        min_tests=5,
     )
 
 

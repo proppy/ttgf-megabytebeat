@@ -124,7 +124,7 @@ def add_m2_pin(
     add_label(c, port.name, cx, cy, tech.LAYER.metal1_label)
 
 
-def export_lef(c: kf.DKCell, tech=gf180) -> str:
+def export_lef(c: kf.DKCell, tech=gf180, pins: list[str] | None = None) -> str:
     """Return OpenROAD CLASS BLOCK LEF abstract with Metal2 signal pins and M1-M2 obstructions."""
     layer = tech.LAYER
     cell_name = c.name
@@ -136,8 +136,16 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
     def _layer_reg(lyr: int) -> kdb.Region:
         return kdb.Region(kcell.begin_shapes_rec(lyr)).merged()
 
+    port_list = list(c.ports)
+    if pins is not None:
+        by_name = {p.name: p for p in port_list}
+        ordered = [by_name[name] for name in pins if name in by_name]
+        seen = {p.name for p in ordered}
+        ordered.extend(p for p in port_list if p.name not in seen)
+        port_list = ordered
+
     pin_m2 = kdb.Region()
-    for p in c.ports:
+    for p in port_list:
         pin_m2.insert(kdb.DBox(*p.info["rect"]).to_itype(dbu))
     obs_m2 = _layer_reg(layer.metal2).not_interacting(pin_m2)
 
@@ -152,7 +160,7 @@ def export_lef(c: kf.DKCell, tech=gf180) -> str:
         f"  SIZE {total_w:.3f} BY {total_h:.3f} ;",
         "  SYMMETRY X Y ;",
     ]
-    for p in c.ports:
+    for p in port_list:
         x0, y0, x1, y1 = p.info["rect"]
         direction = str(p.info["direction"]).upper()
         lines += [
@@ -326,7 +334,7 @@ def emit_macro(
     lib = out_dir / f"{cell.name}.lib"
     spice = out_dir / f"{cell.name}.spice"
     cell.write(gds, set_meta_data=False)
-    lef.write_text(export_lef(cell, tech=tech))
+    lef.write_text(export_lef(cell, tech=tech, pins=pins))
     lib.write_text(export_lib(cell))
     spice.write_text(export_spice(s.netlist(), cell.name, pins=pins, tech=tech))
     return gds, lef, lib, spice

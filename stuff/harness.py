@@ -88,8 +88,14 @@ class TopDutAdapter:
         await FallingEdge(self.dut.clk)
         self.dut.rst_n.value = 1
         if self.variant.name == "ishikai":
+            # Settle 2-FF `rst_n_s0/s1` reset bridge before asserting `ena` or starting edge monitors.
+            await ClockCycles(self.dut.clk, 2)
             await FallingEdge(self.dut.clk)
             self.dut.ena.value = 1 if enable else 0
+            if enable:
+                # Settle 2-FF `ena_s0/s1` synchronizer so `u_clk_div` starts cleanly on next `posedge clk`.
+                await ClockCycles(self.dut.clk, 2)
+                await FallingEdge(self.dut.clk)
         elif not enable:
             self.dut.ena.value = 0
 
